@@ -1,0 +1,122 @@
+export type Role = 'admin' | 'servant';
+export type Gender = 'male' | 'female';
+export type ThemeMode = 'light' | 'dark';
+
+export type TabId =
+  | 'attendance'
+  | 'today_attendance'
+  | 'visitation'
+  | 'absence_tracking'
+  | 'attendance_by_date'
+  | 'attendance_archive'
+  | 'master_database'
+  | 'admin_analytics'
+  | 'servants_manager';
+
+export type AbsenceDurationUnit = 'day' | 'week' | 'month' | 'year';
+export type VisitationMode = 'general' | 'special';
+
+export interface UserAccount {
+  id: string;
+  fullName: string; // الاسم الثلاثي
+  password: string;
+  role: Role;
+  gender: Gender;
+  canTakeAttendance: boolean; // صلاحية الحضور
+  canDoVisitation: boolean; // صلاحية الافتقاد
+  phone?: string;
+}
+
+export interface Member {
+  id: string;
+  fullName: string; // الاسم
+  phone: string; // رقم التليفون
+  birthDate: string; // YYYY-MM-DD
+  gender: Gender; // 'male' | 'female'
+  stage?: string; // الكلية / الخريجين
+  responsibleServantId?: string;
+  isVisited: boolean; // Current visitation cycle status (General system)
+  visitedAtUTC?: string;
+  visitedByServantId?: string;
+  visitedByServantName?: string;
+}
+
+export interface AttendanceRecord {
+  id: string;
+  memberId: string;
+  dateUTC: string; // YYYY-MM-DD (UTC)
+  timestampUTC: string; // Full ISO UTC string
+  recordedById: string;
+  recordedByName: string;
+}
+
+export type AssignmentPeriodType = 'fixed' | 'open';
+
+export interface VisitationAssignment {
+  id: string;
+  memberId: string;
+  servantId: string;
+  servantName: string;
+  gender: Gender;
+  periodType: AssignmentPeriodType;
+  startDate?: string; // YYYY-MM-DD
+  endDate?: string; // YYYY-MM-DD
+  assignedAtUTC: string;
+  completed: boolean;
+  completedAtUTC?: string;
+}
+
+export interface SpecialAssignmentMember {
+  memberId: string;
+  memberName: string;
+  phone: string;
+  isVisited: boolean;
+  visitedBy?: string;
+  visitTimestampUTC?: string;
+}
+
+export interface SpecialVisitationAssignment {
+  id: string;
+  servantId?: string;
+  servantName: string;
+  gender: Gender;
+  assignedCount: number;
+  durationDays: number;
+  startDate: string; // YYYY-MM-DD
+  createdAtUTC: string;
+  members: SpecialAssignmentMember[];
+}
+
+export interface VisitLog {
+  id: string;
+  memberId: string;
+  memberName: string;
+  servantName: string;
+  mode: 'general' | 'special';
+  visitDate: string; // YYYY-MM-DD
+  timestampUTC: string; // ISO string
+  assignmentId?: string;
+}
+
+export interface ConfidentialNote {
+  id: string;
+  memberId: string;
+  servantId: string;
+  servantName: string;
+  category: 'visitation' | 'attendance';
+  text: string;
+  timestampUTC: string;
+  reviewedByAdmin: boolean;
+}
+
+export interface ToastMessage {
+  id: string;
+  text: string;
+  tone: 'success' | 'info' | 'warning' | 'error';
+}
+
+export interface CloudSyncConfig {
+  webAppUrl: string;
+  lastSyncedAtUTC?: string;
+  autoSync: boolean;
+}

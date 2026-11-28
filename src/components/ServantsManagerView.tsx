@@ -1,0 +1,640 @@
+import React, { useState } from 'react';
+import {
+  Cloud,
+  Copy,
+  Pencil,
+  Plus,
+  RefreshCw,
+  ShieldCheck,
+  Trash2,
+  UserCheck,
+  X,
+} from 'lucide-react';
+import { useApp } from '../context/AppContext';
+import type { Gender, Role, UserAccount } from '../types/app';
+
+const APPS_SCRIPT_SNIPPET = `function doPost(e) {
+  var data = JSON.parse(e.postData.contents);
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var sheet = ss.getSheetByName('SyncBackup') || ss.insertSheet('SyncBackup');
+  sheet.clear();
+  sheet.appendRow(['SyncedAtUTC', 'MembersCount', 'AttendanceCount', 'NotesCount', 'RawJSON']);
+  sheet.appendRow([
+    data.syncedAtUTC,
+    (data.members || []).length,
+    (data.attendanceRecords || []).length,
+    (data.confidentialNotes || []).length,
+    JSON.stringify(data)
+  ]);
+  return ContentService.createTextOutput(JSON.stringify({ ok: true }))
+    .setMimeType(ContentService.MimeType.JSON);
+}`;
+
+export const ServantsManagerView: React.FC = () => {
+  const {
+    users,
+    currentUser,
+    addUser,
+    updateUser,
+    deleteUser,
+    cloudSync,
+    updateCloudSync,
+    syncNowToCloud,
+    pushToast,
+  } = useApp();
+
+  const [modalOpen, setModalOpen] = useState(false);
+  const [editingUser, setEditingUser] = useState<UserAccount | null>(null);
+  const [fullName, setFullName] = useState('');
+  const [phone, setPhone] = useState('');
+  const [password, setPassword] = useState('');
+  const [role, setRole] = useState<Role>('servant');
+  const [gender, setGender] = useState<Gender>('male');
+  const [canTakeAttendance, setCanTakeAttendance] = useState(true);
+  const [canDoVisitation, setCanDoVisitation] = useState(true);
+  const [formError, setFormError] = useState('');
+
+  const [cloudModalOpen, setCloudModalOpen] = useState(false);
+  const [syncing, setSyncing] = useState(false);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+
+  const openAddModal = () => {
+    setEditingUser(null);
+    setFullName('');
+    setPhone('');
+    setPassword('1234');
+    setRole('servant');
+    setGender('male');
+    setCanTakeAttendance(true);
+    setCanDoVisitation(true);
+    setFormError('');
+    setModalOpen(true);
+  };
+
+  const openEditModal = (u: UserAccount) => {
+    setEditingUser(u);
+    setFullName(u.fullName);
+    setPhone(u.phone || '');
+    setPassword(u.password);
+    setRole(u.role);
+    setGender(u.gender);
+    setCanTakeAttendance(u.canTakeAttendance);
+    setCanDoVisitation(u.canDoVisitation);
+    setFormError('');
+    setModalOpen(true);
+  };
+
+  const handleSaveUser = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (fullName.trim().length < 3 || password.trim().length < 3) {
+      setFormError('يرجى إدخال الاسم الثلاثي وكلمة مرور (3 أحرف على الأقل)');
+      return;
+    }
+
+    if (editingUser) {
+      updateUser({
+        ...editingUser,
+        fullName: fullName.trim(),
+        phone: phone.trim(),
+        password: password.trim(),
+        role,
+        gender,
+        canTakeAttendance: role === 'admin' ? true : canTakeAttendance,
+        canDoVisitation: role === 'admin' ? true : canDoVisitation,
+      });
+      setModalOpen(false);
+    } else {
+      const res = addUser({
+        fullName: fullName.trim(),
+        phone: phone.trim(),
+        password: password.trim(),
+        role,
+        gender,
+        canTakeAttendance: role === 'admin' ? true : canTakeAttendance,
+        canDoVisitation: role === 'admin' ? true : canDoVisitation,
+      });
+      if (!res.ok) {
+        setFormError(res.error);
+        return;
+      }
+      setModalOpen(false);
+    }
+  };
+
+  const handleToggleAdminRole = (u: UserAccount) => {
+    if (u.id === currentUser?.id) return;
+    const promoting = u.role !== 'admin';
+    updateUser({
+      ...u,
+      role: promoting ? 'admin' : 'servant',
+      canTakeAttendance: promoting ? true : u.canTakeAttendance,
+      canDoVisitation: promoting ? true : u.canDoVisitation,
+    });
+  };
+
+  const handleCloudSync = async () => {
+    setSyncing(true);
+    await syncNowToCloud();
+    setSyncing(false);
+  };
+
+  const handleCopySnippet = () => {
+    navigator.clipboard?.writeText(APPS_SCRIPT_SNIPPET);
+    pushToast('تم نسخ كود Google Apps Script بنجاح', 'info');
+  };
+
+  return (
+    <div className="space-y-6">
+      {/* Header */}
+      <div className="bg-gradient-to-l from-[#0E2A47] via-[#163B6B] to-[#1E3A8A] text-white rounded-2xl p-5 sm:p-6 shadow-md flex flex-wrap items-center justify-between gap-4">
+        <div>
+          <h2 className="text-xl sm:text-2xl font-bold">الخدام المسجلين وإدارة الصلاحيات</h2>
+          <p className="text-xs sm:text-sm text-blue-100/90 mt-1">
+            عرض جميع الخدام المسجلين عبر «تسجيل عضوية» مع التحكم الفوري بصلاحيات الحضور والافتقاد
+            وترقية المسؤولين
+          </p>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setCloudModalOpen(true)}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-bold bg-white/15 hover:bg-white/25 text-white border border-white/20 rounded-xl cursor-pointer whitespace-nowrap"
+          >
+            <Cloud className="w-4 h-4 text-[#F2D17B]" aria-hidden="true" />
+            <span>إعدادات الربط السحابي (Google Sheets)</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={openAddModal}
+            className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-bold bg-[#C99B3B] hover:bg-[#D9AE4E] text-[#0E2A47] rounded-xl shadow-xs cursor-pointer whitespace-nowrap"
+          >
+            <Plus className="w-4 h-4" aria-hidden="true" />
+            <span>إضافة مسؤول / خادم</span>
+          </button>
+        </div>
+      </div>
+
+      {/* Users & Permissions Table */}
+      <div className="bg-white dark:bg-slate-900 border border-amber-200/70 dark:border-slate-800 rounded-2xl shadow-sm overflow-hidden">
+        {users.filter((u) => u.role === 'servant').length === 0 && (
+          <div className="px-4 py-3 bg-amber-50/70 dark:bg-slate-950/70 border-b border-amber-200/60 dark:border-slate-800 text-xs text-slate-600 dark:text-slate-400">
+            لم يسجّل أي خادم عضويته بعد عبر صفحة «تسجيل عضوية». سيظهر كل خادم جديد هنا تلقائياً مع
+            إمكانية تعديل صلاحياته أو ترقيته إلى مسؤول.
+          </div>
+        )}
+
+        <div className="overflow-x-auto">
+          <table className="w-full text-sm border-collapse">
+            <thead>
+              <tr className="bg-amber-50/70 dark:bg-slate-950/70 border-b border-amber-200/60 dark:border-slate-800 text-xs font-bold text-[#0E2A47] dark:text-amber-200">
+                <th className="py-3.5 px-4 text-start">الاسم الثلاثي</th>
+                <th className="py-3.5 px-4 text-start">رقم التليفون</th>
+                <th className="py-3.5 px-4 text-start">النوع والدور</th>
+                <th className="py-3.5 px-4 text-center">صلاحية الحضور</th>
+                <th className="py-3.5 px-4 text-center">صلاحية الافتقاد</th>
+                <th className="py-3.5 px-4 text-center">صلاحية مسؤول</th>
+                <th className="py-3.5 px-4 text-end">إدارة</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+              {users.map((u) => {
+                const isAdminAccount = u.role === 'admin';
+                const isSelf = u.id === currentUser?.id;
+                const isConfirming = confirmDeleteId === u.id;
+
+                return (
+                  <tr
+                    key={u.id}
+                    className="hover:bg-amber-50/30 dark:hover:bg-slate-800/40 transition-colors"
+                  >
+                    <td className="py-3.5 px-4">
+                      <p className="font-bold text-[#0E2A47] dark:text-slate-100 flex items-center gap-1.5">
+                        {isAdminAccount ? (
+                          <ShieldCheck className="w-4 h-4 text-[#C99B3B] shrink-0" aria-hidden="true" />
+                        ) : (
+                          <UserCheck className="w-4 h-4 text-indigo-600 shrink-0" aria-hidden="true" />
+                        )}
+                        <span>{u.fullName}</span>
+                      </p>
+                    </td>
+
+                    <td className="py-3.5 px-4 font-mono tabular-nums text-xs text-slate-600 dark:text-slate-300">
+                      {u.phone || '—'}
+                    </td>
+
+                    <td className="py-3.5 px-4 text-xs">
+                      <span className="font-bold text-slate-700 dark:text-slate-200">
+                        {isAdminAccount ? 'مسؤول' : u.gender === 'male' ? 'خادم' : 'خادمة'}
+                      </span>
+                      <span className="mx-1.5 text-slate-300">·</span>
+                      <span className="text-slate-500 dark:text-slate-400">
+                        {u.gender === 'male' ? 'ذكر' : 'أنثى'}
+                      </span>
+                    </td>
+
+                    <td className="py-3.5 px-4 text-center">
+                      {isAdminAccount ? (
+                        <span className="text-xs font-bold text-emerald-700 dark:text-emerald-400">
+                          مفعّلة
+                        </span>
+                      ) : (
+                        <button
+                          type="button"
+                          role="switch"
+                          aria-checked={u.canTakeAttendance}
+                          aria-label={`صلاحية الحضور لـ ${u.fullName}`}
+                          onClick={() =>
+                            updateUser({ ...u, canTakeAttendance: !u.canTakeAttendance })
+                          }
+                          className={`relative inline-flex h-6 w-11 items-center rounded-full transition-colors cursor-pointer ${
+                            u.canTakeAttendance
+                              ? 'bg-emerald-600'
+                              : 'bg-slate-300 dark:bg-slate-700'
+                          }`}
+                        >
+                          <span
+                            className={`inline-block h-4 w-4 transform rounded-full bg-white transition-transform ${
+                              u.canTakeAttendance ? '-translate-x-6' : '-translate-x-1'
+                            }`}
+                          />
+                        </button>
+                      )}
+                    </td>
+
+                    <td className="py-3.5 px-4 text-center">
+                      {isAdminAccount ? (
+                        <span className="text-xs font-bold text-emerald-700 dark:text-emerald-400">
+                          مفعّلة
+                        </span>
+                      ) : (
+                        <button
+                          type="button"
+                          role="switch"
+                          aria-checked={u.canDoVisitation}
+                          aria-label={`صلاحية الافتقاد لـ ${u.fullName}`}
+                          onClick={() =>
+                            updateUser({ ...u, canDoVisitation: !u.canDoVisitation })
+                          }
+                          className={`relative inline-flex h-6 w-11 items-center rounded-full transition-colors cursor-pointer ${
+                            u.canDoVisitation ? 'bg-[#C99B3B]' : 'bg-slate-300 dark:bg-slate-700'
+                          }`}
+                        >
+                          <span
+                            className={`inline-block h-4 w-4 transform rounded-full bg-white transition-transform ${
+                              u.canDoVisitation ? '-translate-x-6' : '-translate-x-1'
+                            }`}
+                          />
+                        </button>
+                      )}
+                    </td>
+
+                    <td className="py-3.5 px-4 text-center">
+                      {isSelf ? (
+                        <span className="text-xs font-bold text-[#0E2A47] dark:text-amber-300">
+                          مسؤول حالي
+                        </span>
+                      ) : (
+                        <button
+                          type="button"
+                          role="switch"
+                          aria-checked={isAdminAccount}
+                          aria-label={`صلاحية مسؤول لـ ${u.fullName}`}
+                          onClick={() => handleToggleAdminRole(u)}
+                          className={`relative inline-flex h-6 w-11 items-center rounded-full transition-colors cursor-pointer ${
+                            isAdminAccount ? 'bg-[#0E2A47]' : 'bg-slate-300 dark:bg-slate-700'
+                          }`}
+                        >
+                          <span
+                            className={`inline-block h-4 w-4 transform rounded-full bg-white transition-transform ${
+                              isAdminAccount ? '-translate-x-6' : '-translate-x-1'
+                            }`}
+                          />
+                        </button>
+                      )}
+                    </td>
+
+                    <td className="py-3.5 px-4">
+                      <div className="flex items-center justify-end gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => openEditModal(u)}
+                          aria-label={`تعديل ${u.fullName}`}
+                          className="p-1.5 text-slate-500 hover:text-[#0E2A47] dark:hover:text-white rounded-lg hover:bg-amber-50 dark:hover:bg-slate-800 cursor-pointer"
+                        >
+                          <Pencil className="w-4 h-4" aria-hidden="true" />
+                        </button>
+
+                        {!isSelf &&
+                          (isConfirming ? (
+                            <div className="flex items-center gap-1">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  deleteUser(u.id);
+                                  setConfirmDeleteId(null);
+                                }}
+                                className="px-2 py-1 text-xs font-bold bg-red-600 text-white rounded-lg cursor-pointer"
+                              >
+                                حذف
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeleteId(null)}
+                                aria-label="إلغاء"
+                                className="p-1 text-slate-500"
+                              >
+                                <X className="w-3.5 h-3.5" aria-hidden="true" />
+                              </button>
+                            </div>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteId(u.id)}
+                              aria-label={`حذف ${u.fullName}`}
+                              className="p-1.5 text-slate-400 hover:text-red-700 rounded-lg hover:bg-red-50 dark:hover:bg-red-950/40 cursor-pointer"
+                            >
+                              <Trash2 className="w-4 h-4" aria-hidden="true" />
+                            </button>
+                          ))}
+                      </div>
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      {/* Add/Edit Servant/Admin Modal */}
+      {modalOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/60 backdrop-blur-xs"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="user-modal-title"
+        >
+          <div className="w-full max-w-md bg-white dark:bg-slate-900 border border-amber-200 dark:border-slate-700 rounded-2xl shadow-2xl p-6">
+            <div className="flex items-center justify-between mb-4">
+              <h3
+                id="user-modal-title"
+                className="text-base font-bold text-[#0E2A47] dark:text-slate-100"
+              >
+                {editingUser ? 'تعديل حساب وصلاحيات' : 'إضافة خادم أو مسؤول جديد'}
+              </h3>
+              <button
+                type="button"
+                onClick={() => setModalOpen(false)}
+                aria-label="إغلاق"
+                className="p-1 text-slate-400 hover:text-slate-700"
+              >
+                <X className="w-5 h-5" aria-hidden="true" />
+              </button>
+            </div>
+
+            <form onSubmit={handleSaveUser} className="space-y-4">
+              <div>
+                <label
+                  htmlFor="srv-fullname"
+                  className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1"
+                >
+                  الاسم الثلاثي
+                </label>
+                <input
+                  id="srv-fullname"
+                  type="text"
+                  value={fullName}
+                  onChange={(e) => setFullName(e.target.value)}
+                  className="w-full px-3.5 py-2 text-sm bg-[#FCF9F2]/60 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-xl"
+                />
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label
+                    htmlFor="srv-phone"
+                    className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1"
+                  >
+                    رقم التليفون
+                  </label>
+                  <input
+                    id="srv-phone"
+                    type="tel"
+                    value={phone}
+                    onChange={(e) => setPhone(e.target.value)}
+                    placeholder="01XXXXXXXXX"
+                    className="w-full px-3.5 py-2 text-sm font-mono bg-[#FCF9F2]/60 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-xl"
+                  />
+                </div>
+                <div>
+                  <label
+                    htmlFor="srv-password"
+                    className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1"
+                  >
+                    كلمة المرور
+                  </label>
+                  <input
+                    id="srv-password"
+                    type="text"
+                    value={password}
+                    onChange={(e) => setPassword(e.target.value)}
+                    className="w-full px-3.5 py-2 text-sm font-mono bg-[#FCF9F2]/60 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-xl"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label
+                    htmlFor="srv-role"
+                    className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1"
+                  >
+                    الدور
+                  </label>
+                  <select
+                    id="srv-role"
+                    value={role}
+                    onChange={(e) => setRole(e.target.value as Role)}
+                    className="w-full px-3 py-2 text-sm bg-[#FCF9F2]/60 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-xl"
+                  >
+                    <option value="servant">خادم / خادمة</option>
+                    <option value="admin">مسؤول (Admin)</option>
+                  </select>
+                </div>
+
+                <div>
+                  <label
+                    htmlFor="srv-gender"
+                    className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1"
+                  >
+                    النوع / القطاع
+                  </label>
+                  <select
+                    id="srv-gender"
+                    value={gender}
+                    onChange={(e) => setGender(e.target.value as Gender)}
+                    className="w-full px-3 py-2 text-sm bg-[#FCF9F2]/60 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-xl"
+                  >
+                    <option value="male">ذكر (شباب)</option>
+                    <option value="female">أنثى (شابات)</option>
+                  </select>
+                </div>
+              </div>
+
+              {role === 'servant' && (
+                <div className="p-3.5 rounded-xl bg-amber-50/70 dark:bg-slate-950 border border-amber-200/70 dark:border-slate-800 space-y-2.5">
+                  <p className="text-xs font-bold text-[#0E2A47] dark:text-amber-200">
+                    صلاحيات التبويبات المخصصة للخادم:
+                  </p>
+                  <label className="flex items-center gap-2 text-xs font-semibold cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={canTakeAttendance}
+                      onChange={(e) => setCanTakeAttendance(e.target.checked)}
+                    />
+                    <span>صلاحية الحضور (تسجيل الحضور + حضور اليوم)</span>
+                  </label>
+                  <label className="flex items-center gap-2 text-xs font-semibold cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={canDoVisitation}
+                      onChange={(e) => setCanDoVisitation(e.target.checked)}
+                    />
+                    <span>صلاحية الافتقاد (الافتقاد والمتابعة)</span>
+                  </label>
+                </div>
+              )}
+
+              {formError && (
+                <p role="alert" className="text-xs font-semibold text-red-700 dark:text-red-400">
+                  {formError}
+                </p>
+              )}
+
+              <div className="flex justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setModalOpen(false)}
+                  className="px-4 py-2 text-xs font-semibold border border-slate-300 dark:border-slate-700 rounded-xl cursor-pointer"
+                >
+                  إلغاء
+                </button>
+                <button
+                  type="submit"
+                  className="px-4 py-2 text-xs font-bold bg-[#0E2A47] hover:bg-[#1E3A8A] text-white rounded-xl cursor-pointer"
+                >
+                  حفظ الحساب
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Google Sheets Cloud Sync Modal */}
+      {cloudModalOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/60 backdrop-blur-xs"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="cloud-sync-title"
+        >
+          <div className="w-full max-w-xl bg-white dark:bg-slate-900 border border-amber-200 dark:border-slate-700 rounded-2xl shadow-2xl p-6 space-y-4 max-h-[90vh] overflow-y-auto">
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <Cloud className="w-5 h-5 text-[#C99B3B]" aria-hidden="true" />
+                <h3
+                  id="cloud-sync-title"
+                  className="text-base font-bold text-[#0E2A47] dark:text-slate-100"
+                >
+                  إعدادات الربط السحابي (Google Sheets API)
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setCloudModalOpen(false)}
+                aria-label="إغلاق"
+                className="p-1 text-slate-400 hover:text-slate-700"
+              >
+                <X className="w-5 h-5" aria-hidden="true" />
+              </button>
+            </div>
+
+            <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
+              قم بلصق رابط Google Apps Script Web App هنا لمزامنة جميع الجداول (المخدومين،
+              الحضور، الافتقاد، الملاحظات) عبر الأجهزة بصيغة{' '}
+              <span className="font-mono">text/plain;charset=utf-8</span> بدون أخطاء CORS.
+            </p>
+
+            <div>
+              <label
+                htmlFor="gsheets-url"
+                className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1"
+              >
+                رابط Google Apps Script Web App URL
+              </label>
+              <input
+                id="gsheets-url"
+                type="url"
+                dir="ltr"
+                value={cloudSync.webAppUrl}
+                onChange={(e) => updateCloudSync({ webAppUrl: e.target.value })}
+                placeholder="https://script.google.com/macros/s/.../exec"
+                className="w-full px-3.5 py-2 text-xs font-mono bg-[#FCF9F2]/60 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-xl"
+              />
+              {cloudSync.lastSyncedAtUTC && (
+                <p className="mt-1 text-[11px] text-emerald-700 dark:text-emerald-400">
+                  آخر مزامنة ناجحة:{' '}
+                  <span className="font-mono">{cloudSync.lastSyncedAtUTC}</span>
+                </p>
+              )}
+            </div>
+
+            <div className="space-y-2">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-bold text-slate-700 dark:text-slate-300">
+                  كود Google Apps Script الجاهز للنسخ:
+                </span>
+                <button
+                  type="button"
+                  onClick={handleCopySnippet}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold text-indigo-700 dark:text-amber-300 hover:bg-indigo-50 dark:hover:bg-slate-800 rounded-lg cursor-pointer"
+                >
+                  <Copy className="w-3.5 h-3.5" aria-hidden="true" />
+                  <span>نسخ الكود</span>
+                </button>
+              </div>
+              <pre
+                dir="ltr"
+                className="p-3 rounded-xl bg-slate-950 text-emerald-300 text-[11px] font-mono overflow-x-auto leading-relaxed"
+              >
+                {APPS_SCRIPT_SNIPPET}
+              </pre>
+            </div>
+
+            <div className="flex items-center justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setCloudModalOpen(false)}
+                className="px-4 py-2 text-xs font-semibold border border-slate-300 dark:border-slate-700 rounded-xl cursor-pointer"
+              >
+                إغلاق
+              </button>
+              <button
+                type="button"
+                disabled={syncing}
+                onClick={handleCloudSync}
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-bold bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl disabled:opacity-50 cursor-pointer"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${syncing ? 'animate-spin' : ''}`} aria-hidden="true" />
+                <span>{syncing ? 'جاري المزامنة...' : 'مزامنة الآن مع Google Sheets'}</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};

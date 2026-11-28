@@ -1,0 +1,6 @@
+{
+  "name": "St. Augustine Fellowship Operations & Analytics",
+  "description": "Real-time inventory, attendance, visitation follow-up, and analytics platform for St. Augustine University Youth & Graduates Fellowship.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

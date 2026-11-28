@@ -1,0 +1,308 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  autoDistributeVisitation,
+  computeTodayAttendanceStats,
+  convertAbsenceDurationToDays,
+  filterMembersByAbsenceDuration,
+  findDatabaseSheetName,
+  getAllowedTabsForUser,
+  getDaysSinceLastAttendance,
+  getUpcomingBirthdays,
+  getVisibleMembersForUser,
+  groupAttendanceDatesHierarchy,
+  matchesArabicSearch,
+  matchesMemberSearch,
+  normalizeArabic,
+  parseAttendanceSheetMatrix,
+  parseImportedMemberRows,
+  parseSheetMatrixToMembers,
+  resetVisitationCycle,
+  selectMembersForSpecialAssignment,
+  sortMembersUnvisitedFirst,
+  toggleMemberAttendance,
+} from './augustineLogic';
+import type { AttendanceRecord, Member, UserAccount, VisitationAssignment } from '../types/app';
+
+const users: UserAccount[] = [
+  { id: 'a1', fullName: 'مسؤول الأسرة الرئيسي', password: '1234', role: 'admin', gender: 'male', canTakeAttendance: true, canDoVisitation: true },
+  { id: 'm1', fullName: 'أبانوب جرجس', password: '1234', role: 'servant', gender: 'male', canTakeAttendance: true, canDoVisitation: true },
+  { id: 'm2', fullName: 'كيرلس مجدي', password: '1234', role: 'servant', gender: 'male', canTakeAttendance: true, canDoVisitation: false },
+  { id: 'f1', fullName: 'مريم هاني', password: '1234', role: 'servant', gender: 'female', canTakeAttendance: false, canDoVisitation: true },
+];
+
+const members: Member[] = [
+  { id: '1', fullName: 'أحمد إبراهيم', phone: '0120001', birthDate: '2000-11-30', gender: 'male', isVisited: false },
+  { id: '2', fullName: 'مينا شنودة', phone: '0120002', birthDate: '2001-05-10', gender: 'male', isVisited: true },
+  { id: '3', fullName: 'مارينا صبحي', phone: '0100003', birthDate: '2000-11-28', gender: 'female', isVisited: false },
+  { id: '4', fullName: 'مونيكا فايز', phone: '0100004', birthDate: '2002-01-15', gender: 'female', isVisited: false },
+];
+
+test('Arabic normalization matches hamza, taa marbuta, and alef maqsura seamlessly', () => {
+  assert.equal(normalizeArabic('أحمد إبراهيم'), normalizeArabic('احمد ابراهيم'));
+  assert.equal(normalizeArabic('فاطمة'), normalizeArabic('فاطمه'));
+  assert.equal(normalizeArabic('مصطفى'), normalizeArabic('مصطفي'));
+  assert.equal(matchesArabicSearch('أبانوب جرجس', 'ابانوب'), true);
+});
+
+test('Real-time member search matches Arabic names and phone numbers including Arabic-Indic digits', () => {
+  assert.equal(matchesMemberSearch(members[0], 'احمد'), true);
+  assert.equal(matchesMemberSearch(members[0], '0120001'), true);
+  assert.equal(matchesMemberSearch(members[0], '٠١٢٠٠٠١'), true);
+  assert.equal(matchesMemberSearch(members[0], '0100003'), false);
+});
+
+test('Strict gender isolation prevents servants from ever seeing opposite gender members', () => {
+  const maleVisible = getVisibleMembersForUser(members, users[1]);
+  assert.equal(maleVisible.every((m) => m.gender === 'male'), true);
+  assert.equal(maleVisible.length, 2);
+
+  const femaleVisible = getVisibleMembersForUser(members, users[3]);
+  assert.equal(femaleVisible.every((m) => m.gender === 'female'), true);
+  assert.equal(femaleVisible.length, 2);
+
+  const adminAll = getVisibleMembersForUser(members, users[0], 'all');
+  assert.equal(adminAll.length, 4);
+});
+
+test('Strict permission-based tab visibility hides unauthorized tabs', () => {
+  const attendanceOnlyTabs = getAllowedTabsForUser(users[2]);
+  assert.deepEqual(attendanceOnlyTabs, ['attendance', 'today_attendance']);
+
+  const visitationOnlyTabs = getAllowedTabsForUser(users[3]);
+  assert.deepEqual(visitationOnlyTabs, ['visitation', 'absence_tracking']);
+
+  const adminTabs = getAllowedTabsForUser(users[0]);
+  assert.ok(adminTabs.includes('admin_analytics'));
+  assert.ok(adminTabs.includes('absence_tracking'));
+  assert.ok(adminTabs.includes('servants_manager'));
+  assert.ok(adminTabs.includes('master_database'));
+});
+
+test('Smart auto-distribution enforces strict anti-repetition and gender matching', () => {
+  const existing: VisitationAssignment[] = [
+    {
+      id: 'ex-1',
+      memberId: '3',
+      servantId: 'f1',
+      servantName: 'مريم هاني',
+      gender: 'female',
+      periodType: 'open',
+      assignedAtUTC: '2026-11-27T10:00:00Z',
+      completed: false,
+    },
+  ];
+
+  // Male sector: member 2 is already visited (MUST be skipped!), only member 1 is eligible, and only m1 has canDoVisitation
+  const maleDist = autoDistributeVisitation({
+    members,
+    users,
+    existingAssignments: existing,
+    targetGender: 'male',
+    countPerServant: 5,
+    periodType: 'fixed',
+    startDate: '2026-11-28',
+    endDate: '2026-12-05',
+    randomFn: () => 0.5,
+  });
+  assert.equal(maleDist.assignedCount, 1);
+  assert.equal(maleDist.newAssignments[0].memberId, '1');
+  assert.equal(maleDist.newAssignments[0].servantId, 'm1');
+
+  // Female sector: member 3 is already actively assigned (MUST be skipped!), so only member 4 is assigned
+  const femaleDist = autoDistributeVisitation({
+    members,
+    users,
+    existingAssignments: existing,
+    targetGender: 'female',
+    countPerServant: 5,
+    periodType: 'open',
+    randomFn: () => 0.5,
+  });
+  assert.equal(femaleDist.assignedCount, 1);
+  assert.equal(femaleDist.newAssignments[0].memberId, '4');
+  assert.equal(femaleDist.newAssignments[0].servantId, 'f1');
+
+  // Reset cycle makes member 2 eligible again
+  const reset = resetVisitationCycle(members);
+  assert.equal(reset.every((m) => m.isVisited === false), true);
+});
+
+test('Attendance toggle, absence days, birthdays, and Excel/CSV parser ignore Responsible Servant column', () => {
+  const recs: AttendanceRecord[] = [];
+  const step1 = toggleMemberAttendance(recs, '1', '2026-11-10', users[1], () => 'att-1');
+  assert.equal(step1.added, true);
+  assert.equal(getDaysSinceLastAttendance('1', step1.nextRecords, '2026-11-28'), 18);
+
+  const step2 = toggleMemberAttendance(step1.nextRecords, '1', '2026-11-10', users[1]);
+  assert.equal(step2.added, false);
+  assert.equal(step2.nextRecords.length, 0);
+
+  const bdays = getUpcomingBirthdays(members, 10, '2026-11-28');
+  assert.equal(bdays.length, 2);
+  assert.equal(bdays[0].member.id, '3');
+  assert.equal(bdays[0].isToday, true);
+
+  assert.equal(
+    findDatabaseSheetName(['ملخص', 'قاعدة\u00A0البيانات', 'الحضور']),
+    'قاعدة\u00A0البيانات'
+  );
+
+  const imported = parseImportedMemberRows([
+    {
+      'اسم الخادم المسؤول': 'خادم يجب تجاهله',
+      'الاسم': 'مارك مجدي',
+      'رقم التليفون': '1299998888',
+      'تاريخ الميلاد': '15/04/2001',
+      'النوع': 'ذكر',
+    },
+    {
+      'الخادم المسؤول': 'خادمة يجب تجاهلها',
+      'الاسم': 'ناردين سامي',
+      'رقم التليفون': '01088887777',
+      'تاريخ الميلاد': 37449,
+      'النوع': 'أنثى',
+    },
+  ]);
+  assert.equal(imported.length, 2);
+  assert.equal(imported[0].fullName, 'مارك مجدي');
+  assert.equal(imported[0].phone, '01299998888');
+  assert.equal(imported[0].birthDate, '2001-04-15');
+  assert.equal(imported[0].gender, 'male');
+  assert.equal(imported[0].responsibleServantId, undefined);
+  assert.equal(imported[1].fullName, 'ناردين سامي');
+  assert.equal(imported[1].gender, 'female');
+  assert.equal(imported[1].birthDate, '2002-07-12');
+});
+
+test('Matrix parser skips banner/summary rows above header row, cleans scientific phones, and handles blank genders', () => {
+  const matrix: unknown[][] = [
+    ['قاعدة بيانات شباب القديس أغسطينوس (الأساسية)', '', '', '', '', ''],
+    ['', '', '', '', '', ''],
+    ['العدد الكلي للأشخاص', 262, '', '', '', ''],
+    ['م', 'الاسم', 'رقم التليفون', 'تاريخ الميلاد', 'النوع', 'الخادم المسؤول'],
+    [1, 'انجي امير وصفي', '1555866031', '', 'أنثى', 'خادم يتم تجاهله'],
+    [2, 'بريسكلا بشري', '2.49923E+11', '', 'أنثى', ''],
+    [3, 'مارينا نشات', '01559448438', '', '', ''],
+    [4, 'كيرلس باخوم', '', '', '', ''],
+    [61, '', '', '', '', ''],
+  ];
+  const parsed = parseSheetMatrixToMembers(matrix);
+  assert.equal(parsed.length, 4);
+  assert.equal(parsed[0].phone, '01555866031');
+  assert.equal(parsed[0].gender, 'female');
+  assert.equal(parsed[1].phone, '+249923000000');
+  assert.equal(parsed[2].gender, 'female');
+  assert.equal(parsed[3].gender, 'male');
+  assert.equal(parsed[3].phone, '—');
+});
+
+test('Attendance sheet matrix parser extracts ✔ marks under column dates and groups by Year/Month/Day', () => {
+  const matrix: unknown[][] = [
+    ['سجل حضور شهر أكتوبر 2026', '', '', '', ''],
+    ['م', 'الاسم', '2026-10-13', '20/10/2026', '27'],
+    [1, 'ابادير امجد', '✔', '', '✓'],
+    [2, 'اردينا حداد', '', '✅', '✔'],
+    ['الإجمالي', '', 1, 1, 2],
+  ];
+  const parsed = parseAttendanceSheetMatrix(matrix, 'أكتوبر 2026');
+  assert.deepEqual(parsed.datesFound, ['2026-10-13', '2026-10-20', '2026-10-27']);
+  assert.equal(parsed.hits.length, 4);
+  assert.deepEqual(parsed.hits[0], { memberName: 'ابادير امجد', dateUTC: '2026-10-13' });
+  assert.deepEqual(parsed.hits[1], { memberName: 'ابادير امجد', dateUTC: '2026-10-27' });
+  assert.deepEqual(parsed.hits[2], { memberName: 'اردينا حداد', dateUTC: '2026-10-20' });
+
+  const hierarchy = groupAttendanceDatesHierarchy([
+    { id: '1', memberId: 'm1', dateUTC: '2026-10-13', timestampUTC: '2026-10-13T17:00:00Z', recordedById: 'a1', recordedByName: 'admin' },
+    { id: '2', memberId: 'm2', dateUTC: '2026-10-13', timestampUTC: '2026-10-13T17:00:00Z', recordedById: 'a1', recordedByName: 'admin' },
+    { id: '3', memberId: 'm1', dateUTC: '2026-11-03', timestampUTC: '2026-11-03T17:00:00Z', recordedById: 'a1', recordedByName: 'admin' },
+  ]);
+  assert.equal(hierarchy.length, 1);
+  assert.equal(hierarchy[0].year, '2026');
+  assert.equal(hierarchy[0].months.length, 2);
+  assert.equal(hierarchy[0].months[0].monthLabel, 'أكتوبر 2026');
+  assert.equal(hierarchy[0].months[0].totalCheckins, 2);
+  assert.equal(hierarchy[0].months[1].monthLabel, 'نوفمبر 2026');
+});
+
+test('Live today KPI stats and absentee duration presets compute accurately', () => {
+  const recs: AttendanceRecord[] = [
+    { id: 'r1', memberId: '1', dateUTC: '2026-11-28', timestampUTC: '2026-11-28T10:00:00Z', recordedById: 'a1', recordedByName: 'admin' },
+    { id: 'r2', memberId: '2', dateUTC: '2026-11-10', timestampUTC: '2026-11-10T10:00:00Z', recordedById: 'a1', recordedByName: 'admin' }, // 18 days absent
+    { id: 'r3', memberId: '3', dateUTC: '2026-10-20', timestampUTC: '2026-10-20T10:00:00Z', recordedById: 'a1', recordedByName: 'admin' }, // 39 days absent
+    // member 4 has never attended
+  ];
+
+  const stats = computeTodayAttendanceStats(members, recs, '2026-11-28');
+  assert.equal(stats.total, 4);
+  assert.equal(stats.totalPresent, 1);
+  assert.equal(stats.attendanceRate, 25);
+  assert.equal(stats.maleCount, 2);
+  assert.equal(stats.presentMaleCount, 1);
+  assert.equal(stats.maleRate, 50);
+  assert.equal(stats.femaleCount, 2);
+  assert.equal(stats.presentFemaleCount, 0);
+  assert.equal(stats.femaleRate, 0);
+
+  // 2 weeks (14 days): includes member 4 (never), member 3 (39d), member 2 (18d); excludes member 1 (0d)
+  const twoWeeks = filterMembersByAbsenceDuration(members, recs, 14, '2026-11-28');
+  assert.equal(twoWeeks.length, 3);
+  assert.equal(twoWeeks[0].member.id, '4');
+  assert.equal(twoWeeks[1].member.id, '3');
+  assert.equal(twoWeeks[1].daysAbsent, 39);
+  assert.equal(twoWeeks[1].weeksAbsent, 5);
+  assert.equal(twoWeeks[2].member.id, '2');
+
+  // 1 month (30 days): includes member 4 (never) and member 3 (39d) only
+  const oneMonth = filterMembersByAbsenceDuration(members, recs, 30, '2026-11-28');
+  assert.equal(oneMonth.length, 2);
+  assert.deepEqual(oneMonth.map((x) => x.member.id), ['4', '3']);
+});
+
+test('Absence duration unit converter and special assignment selection work accurately', () => {
+  assert.equal(convertAbsenceDurationToDays(5, 'day'), 5);
+  assert.equal(convertAbsenceDurationToDays(2, 'week'), 14);
+  assert.equal(convertAbsenceDurationToDays(1, 'month'), 30);
+  assert.equal(convertAbsenceDurationToDays(1, 'year'), 365);
+
+  const selectedFemales = selectMembersForSpecialAssignment({
+    members,
+    existingSpecialAssignments: [],
+    gender: 'female',
+    count: 2,
+    randomFn: () => 0.5,
+  });
+  assert.equal(selectedFemales.length, 2);
+  assert.equal(selectedFemales.every((m) => m.gender === 'female'), true);
+
+  // Male sector only has 1 unvisited male (member 1; member 2 is already visited)
+  const selectedMales = selectMembersForSpecialAssignment({
+    members,
+    existingSpecialAssignments: [],
+    gender: 'male',
+    count: 5,
+    randomFn: () => 0.5,
+  });
+  assert.equal(selectedMales.length, 1);
+  assert.equal(selectedMales[0].id, '1');
+});
+
+test('sortMembersUnvisitedFirst places unvisited members at top and visited members at bottom', () => {
+  const mixed = [
+    { id: 'v1', fullName: 'أبانوب ثابت', isVisited: true },
+    { id: 'u1', fullName: 'مينا جرجس', isVisited: false },
+    { id: 'v2', fullName: 'باسم عادل', isVisited: true },
+    { id: 'u2', fullName: 'جرجس سامي', isVisited: false },
+  ];
+  const sorted = sortMembersUnvisitedFirst(mixed);
+  assert.deepEqual(
+    sorted.map((m) => m.id),
+    ['u2', 'u1', 'v1', 'v2']
+  );
+  assert.equal(sorted[0].isVisited, false);
+  assert.equal(sorted[1].isVisited, false);
+  assert.equal(sorted[2].isVisited, true);
+  assert.equal(sorted[3].isVisited, true);
+});
+
+

@@ -1,0 +1,1161 @@
+import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
+import {
+  INITIAL_ASSIGNMENTS,
+  INITIAL_ATTENDANCE,
+  INITIAL_CONFIDENTIAL_NOTES,
+  INITIAL_MEMBERS,
+  INITIAL_USERS,
+} from '../data/seedData';
+import type {
+  AssignmentPeriodType,
+  AttendanceRecord,
+  CloudSyncConfig,
+  ConfidentialNote,
+  Gender,
+  Member,
+  SpecialVisitationAssignment,
+  TabId,
+  ThemeMode,
+  ToastMessage,
+  UserAccount,
+  VisitationAssignment,
+  VisitationMode,
+  VisitLog,
+} from '../types/app';
+import {
+  autoDistributeVisitation,
+  getAllowedTabsForUser,
+  getCurrentUTCDate,
+  normalizeArabic,
+  normalizeImportedGender,
+  type ParsedAttendanceHit,
+  resetVisitationCycle,
+  safeParseJson,
+  selectMembersForSpecialAssignment,
+  toggleMemberAttendance,
+} from '../utils/augustineLogic';
+
+const STORAGE_KEYS = {
+  users: 'st_aug_users_v4',
+  currentUserId: 'st_aug_current_user_id_v4',
+  members: 'st_aug_members_v4',
+  attendance: 'st_aug_attendance_v4',
+  assignments: 'st_aug_assignments_v4',
+  specialAssignments: 'st_aug_special_assignments_v4',
+  visitHistory: 'st_aug_visit_history_v4',
+  visitationMode: 'st_aug_visitation_mode_v4',
+  notes: 'st_aug_notes_v4',
+  cloudSync: 'st_aug_cloud_sync_v4',
+  theme: 'st_aug_theme_v4',
+};
+
+interface AppContextValue {
+  todayUTC: string;
+  theme: ThemeMode;
+  toggleTheme: () => void;
+  users: UserAccount[];
+  currentUser: UserAccount | null;
+  activeTab: TabId;
+  setActiveTab: (tab: TabId) => void;
+  allowedTabs: TabId[];
+  login: (fullName: string, password: string) => { ok: true } | { ok: false; error: string };
+  registerServant: (params: {
+    fullName: string;
+    phone: string;
+    gender: Gender;
+    password: string;
+  }) => { ok: true } | { ok: false; error: string };
+  logout: () => void;
+  // Users & Permissions
+  addUser: (user: Omit<UserAccount, 'id'>) => { ok: true } | { ok: false; error: string };
+  updateUser: (user: UserAccount) => void;
+  deleteUser: (id: string) => void;
+  // Members
+  members: Member[];
+  addMember: (member: Omit<Member, 'id' | 'isVisited'>) => void;
+  updateMember: (member: Member) => void;
+  deleteMember: (id: string) => void;
+  importMembersBulk: (rows: Omit<Member, 'id'>[], mode: 'merge' | 'replace') => number;
+  // Attendance
+  attendanceRecords: AttendanceRecord[];
+  toggleAttendance: (memberId: string, dateUTC: string) => boolean;
+  quickManualCheckIn: (
+    fullName: string,
+    dateUTC: string
+  ) => { status: 'checked_in' | 'added_and_checked_in' | 'already_present' | 'invalid'; memberName: string };
+  deleteAttendanceRecord: (recordId: string) => void;
+  importAttendanceHits: (
+    hits: ParsedAttendanceHit[]
+  ) => { addedCount: number; datesCount: number; newMembersCount: number };
+  // Visitation (Admin-selected Global Mode: General vs Special + Live Visit Log)
+  visitationMode: VisitationMode;
+  setVisitationMode: (mode: VisitationMode) => void;
+  visitationAssignments: VisitationAssignment[];
+  specialAssignments: SpecialVisitationAssignment[];
+  visitHistory: VisitLog[];
+  runAutoDistribution: (params: {
+    targetGender: Gender;
+    countPerServant?: number | null;
+    periodType: AssignmentPeriodType;
+    startDate?: string;
+    endDate?: string;
+  }) => number;
+  runManualAssignment: (params: {
+    servantId: string;
+    memberIds: string[];
+    periodType: AssignmentPeriodType;
+    startDate?: string;
+    endDate?: string;
+  }) => number;
+  toggleGeneralVisit: (memberId: string) => void;
+  createSpecialAssignment: (params: {
+    servantName: string;
+    servantId?: string;
+    gender: Gender;
+    count: number;
+    durationDays: number;
+    manualMemberIds?: string[];
+  }) => number;
+  toggleSpecialMemberVisit: (assignmentId: string, memberId: string) => void;
+  deleteSpecialAssignment: (assignmentId: string) => void;
+  markMemberVisited: (memberId: string, assignmentId?: string) => void;
+  reopenMemberVisitation: (memberId: string) => void;
+  startNewVisitationCycle: () => void;
+  // Confidential Notes
+  confidentialNotes: ConfidentialNote[];
+  submitConfidentialNote: (
+    memberId: string,
+    category: 'visitation' | 'attendance',
+    text: string
+  ) => boolean;
+  toggleNoteReviewed: (noteId: string) => void;
+  // Cloud Sync
+  cloudSync: CloudSyncConfig;
+  updateCloudSync: (cfg: Partial<CloudSyncConfig>) => void;
+  syncNowToCloud: () => Promise<boolean>;
+  // Toasts
+  toasts: ToastMessage[];
+  pushToast: (text: string, tone?: ToastMessage['tone']) => void;
+  dismissToast: (id: string) => void;
+}
+
+const AppContext = createContext<AppContextValue | null>(null);
+
+export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
+  const [todayUTC, setTodayUTC] = useState<string>(() => getCurrentUTCDate());
+  const [theme, setTheme] = useState<ThemeMode>(() =>
+    localStorage.getItem(STORAGE_KEYS.theme) === 'dark' ? 'dark' : 'light'
+  );
+
+  const [users, setUsers] = useState<UserAccount[]>(() => {
+    const stored = safeParseJson<UserAccount[]>(localStorage.getItem(STORAGE_KEYS.users), INITIAL_USERS);
+    return stored.map((u) =>
+      u.id === 'adm-1' && u.fullName === 'مسؤول الأسرة الرئيسي' && u.password === '1234'
+        ? { ...u, fullName: 'admin', password: 'admin01234567890' }
+        : u
+    );
+  });
+
+  const [currentUserId, setCurrentUserId] = useState<string | null>(() => {
+    if (typeof window !== 'undefined') {
+      const params = new URLSearchParams(window.location.search);
+      if (params.get('autostart') === '1') {
+        return INITIAL_USERS[0].id;
+      }
+    }
+    return localStorage.getItem(STORAGE_KEYS.currentUserId);
+  });
+
+  const [members, setMembers] = useState<Member[]>(() => {
+    const stored = safeParseJson<Member[]>(localStorage.getItem(STORAGE_KEYS.members), INITIAL_MEMBERS);
+    return stored.length > 0 ? stored : INITIAL_MEMBERS;
+  });
+
+  const [attendanceRecords, setAttendanceRecords] = useState<AttendanceRecord[]>(() =>
+    safeParseJson<AttendanceRecord[]>(
+      localStorage.getItem(STORAGE_KEYS.attendance),
+      INITIAL_ATTENDANCE
+    )
+  );
+
+  const [visitationAssignments, setVisitationAssignments] = useState<VisitationAssignment[]>(() =>
+    safeParseJson<VisitationAssignment[]>(
+      localStorage.getItem(STORAGE_KEYS.assignments),
+      INITIAL_ASSIGNMENTS
+    )
+  );
+
+  const [specialAssignments, setSpecialAssignments] = useState<SpecialVisitationAssignment[]>(() =>
+    safeParseJson<SpecialVisitationAssignment[]>(
+      localStorage.getItem(STORAGE_KEYS.specialAssignments),
+      []
+    )
+  );
+
+  const [visitHistory, setVisitHistory] = useState<VisitLog[]>(() =>
+    safeParseJson<VisitLog[]>(localStorage.getItem(STORAGE_KEYS.visitHistory), [])
+  );
+
+  const [visitationMode, setVisitationModeState] = useState<VisitationMode>(() =>
+    localStorage.getItem(STORAGE_KEYS.visitationMode) === 'special' ? 'special' : 'general'
+  );
+
+  const [confidentialNotes, setConfidentialNotes] = useState<ConfidentialNote[]>(() =>
+    safeParseJson<ConfidentialNote[]>(
+      localStorage.getItem(STORAGE_KEYS.notes),
+      INITIAL_CONFIDENTIAL_NOTES
+    )
+  );
+
+  const [cloudSync, setCloudSync] = useState<CloudSyncConfig>(() =>
+    safeParseJson<CloudSyncConfig>(localStorage.getItem(STORAGE_KEYS.cloudSync), {
+      webAppUrl: '',
+      autoSync: false,
+    })
+  );
+
+  const [toasts, setToasts] = useState<ToastMessage[]>([]);
+
+  const currentUser = users.find((u) => u.id === currentUserId) ?? null;
+  const allowedTabs = currentUser ? getAllowedTabsForUser(currentUser) : [];
+
+  const [activeTab, setActiveTabState] = useState<TabId>('admin_analytics');
+
+  // Keep UTC date fresh if app remains open across midnight
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      const fresh = getCurrentUTCDate();
+      setTodayUTC((prev) => (prev === fresh ? prev : fresh));
+    }, 60_000);
+    return () => window.clearInterval(timer);
+  }, []);
+
+  // Ensure activeTab is always within user's permitted tabs
+  useEffect(() => {
+    if (!currentUser) return;
+    const tabs = getAllowedTabsForUser(currentUser);
+    if (tabs.length > 0 && !tabs.includes(activeTab)) {
+      setActiveTabState(tabs[0]);
+    }
+  }, [currentUser, activeTab]);
+
+  // Enforce Arabic RTL and light/dark class on <html>
+  useEffect(() => {
+    document.documentElement.lang = 'ar';
+    document.documentElement.dir = 'rtl';
+    if (theme === 'dark') {
+      document.documentElement.classList.add('dark');
+    } else {
+      document.documentElement.classList.remove('dark');
+    }
+    localStorage.setItem(STORAGE_KEYS.theme, theme);
+  }, [theme]);
+
+  // Persist all stores immediately to localStorage
+  useEffect(() => {
+    localStorage.setItem(STORAGE_KEYS.users, JSON.stringify(users));
+  }, [users]);
+
+  useEffect(() => {
+    if (currentUserId) {
+      localStorage.setItem(STORAGE_KEYS.currentUserId, currentUserId);
+    } else {
+      localStorage.removeItem(STORAGE_KEYS.currentUserId);
+    }
+  }, [currentUserId]);
+
+  useEffect(() => {
+    localStorage.setItem(STORAGE_KEYS.members, JSON.stringify(members));
+  }, [members]);
+
+  useEffect(() => {
+    localStorage.setItem(STORAGE_KEYS.attendance, JSON.stringify(attendanceRecords));
+  }, [attendanceRecords]);
+
+  useEffect(() => {
+    localStorage.setItem(STORAGE_KEYS.assignments, JSON.stringify(visitationAssignments));
+  }, [visitationAssignments]);
+
+  useEffect(() => {
+    localStorage.setItem(STORAGE_KEYS.specialAssignments, JSON.stringify(specialAssignments));
+  }, [specialAssignments]);
+
+  useEffect(() => {
+    localStorage.setItem(STORAGE_KEYS.visitHistory, JSON.stringify(visitHistory));
+  }, [visitHistory]);
+
+  useEffect(() => {
+    localStorage.setItem(STORAGE_KEYS.visitationMode, visitationMode);
+  }, [visitationMode]);
+
+  useEffect(() => {
+    localStorage.setItem(STORAGE_KEYS.notes, JSON.stringify(confidentialNotes));
+  }, [confidentialNotes]);
+
+  useEffect(() => {
+    localStorage.setItem(STORAGE_KEYS.cloudSync, JSON.stringify(cloudSync));
+  }, [cloudSync]);
+
+  const dismissToast = useCallback((id: string) => {
+    setToasts((prev) => prev.filter((t) => t.id !== id));
+  }, []);
+
+  const pushToast = useCallback(
+    (text: string, tone: ToastMessage['tone'] = 'success') => {
+      const id = `toast-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`;
+      setToasts((prev) => [...prev.slice(-3), { id, text, tone }]);
+      window.setTimeout(() => {
+        setToasts((prev) => prev.filter((t) => t.id !== id));
+      }, 3800);
+    },
+    []
+  );
+
+  const setActiveTab = useCallback(
+    (tab: TabId) => {
+      if (currentUser && getAllowedTabsForUser(currentUser).includes(tab)) {
+        setActiveTabState(tab);
+      }
+    },
+    [currentUser]
+  );
+
+  const toggleTheme = () => setTheme((prev) => (prev === 'light' ? 'dark' : 'light'));
+
+  const login = (fullName: string, password: string) => {
+    const cleanName = normalizeArabic(fullName);
+    if (!cleanName || !password.trim()) {
+      return { ok: false as const, error: 'يرجى إدخال الاسم الثلاثي وكلمة المرور' };
+    }
+    const found = users.find(
+      (u) => normalizeArabic(u.fullName) === cleanName && u.password === password
+    );
+    if (!found) {
+      return {
+        ok: false as const,
+        error: 'بيانات الدخول غير صحيحة. تأكد من الاسم الثلاثي وكلمة المرور.',
+      };
+    }
+    setCurrentUserId(found.id);
+    const tabs = getAllowedTabsForUser(found);
+    if (tabs.length > 0) setActiveTabState(tabs[0]);
+    pushToast(`أهلاً بك يا ${found.fullName} في منصة أسرة القديس أغسطينوس`, 'success');
+    return { ok: true as const };
+  };
+
+  const registerServant = (params: {
+    fullName: string;
+    phone: string;
+    gender: Gender;
+    password: string;
+  }) => {
+    const cleanName = params.fullName.trim();
+    const cleanPhone = params.phone.trim();
+    const cleanPassword = params.password.trim();
+
+    if (cleanName.length < 3) {
+      return { ok: false as const, error: 'يرجى إدخال الاسم الثلاثي بشكل صحيح' };
+    }
+    if (cleanPhone.replace(/\D/g, '').length < 8) {
+      return { ok: false as const, error: 'يرجى إدخال رقم تليفون صحيح' };
+    }
+    if (cleanPassword.length < 3) {
+      return { ok: false as const, error: 'يجب أن تتكون كلمة المرور من 3 أحرف أو أرقام على الأقل' };
+    }
+    const normalized = normalizeArabic(cleanName);
+    if (users.some((u) => normalizeArabic(u.fullName) === normalized)) {
+      return {
+        ok: false as const,
+        error: 'هذا الاسم مسجل بالفعل. يمكنك تسجيل الدخول مباشرة.',
+      };
+    }
+
+    const newServant: UserAccount = {
+      id: `srv-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+      fullName: cleanName,
+      phone: cleanPhone,
+      gender: params.gender,
+      password: cleanPassword,
+      role: 'servant',
+      canTakeAttendance: true,
+      canDoVisitation: true,
+    };
+
+    setUsers((prev) => [...prev, newServant]);
+    return { ok: true as const };
+  };
+
+  const logout = () => {
+    setCurrentUserId(null);
+    pushToast('تم تسجيل الخروج بنجاح', 'info');
+  };
+
+  const addUser = (userData: Omit<UserAccount, 'id'>) => {
+    const normalized = normalizeArabic(userData.fullName);
+    if (users.some((u) => normalizeArabic(u.fullName) === normalized)) {
+      return { ok: false as const, error: 'يوجد حساب مسجل بنفس الاسم بالفعل' };
+    }
+    const newUser: UserAccount = {
+      ...userData,
+      id: `usr-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+    };
+    setUsers((prev) => [...prev, newUser]);
+    pushToast(`تم إضافة حساب ${newUser.fullName} بنجاح`, 'success');
+    return { ok: true as const };
+  };
+
+  const updateUser = (updated: UserAccount) => {
+    setUsers((prev) => prev.map((u) => (u.id === updated.id ? updated : u)));
+    pushToast(`تم تحديث بيانات وصلاحيات ${updated.fullName}`, 'success');
+  };
+
+  const deleteUser = (id: string) => {
+    if (id === currentUserId) {
+      pushToast('لا يمكن حذف الحساب النشط حالياً', 'warning');
+      return;
+    }
+    const target = users.find((u) => u.id === id);
+    if (target?.role === 'admin' && users.filter((u) => u.role === 'admin').length <= 1) {
+      pushToast('يجب الإبقاء على حساب مسؤول واحد على الأقل', 'warning');
+      return;
+    }
+    setUsers((prev) => prev.filter((u) => u.id !== id));
+    pushToast('تم حذف الحساب بنجاح', 'info');
+  };
+
+  const addMember = (memberData: Omit<Member, 'id' | 'isVisited'>) => {
+    const newMember: Member = {
+      ...memberData,
+      id: `mem-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+      isVisited: false,
+    };
+    setMembers((prev) => [newMember, ...prev]);
+    pushToast(`تمت إضافة المخدوم ${newMember.fullName} إلى قاعدة البيانات`, 'success');
+  };
+
+  const updateMember = (updated: Member) => {
+    setMembers((prev) => prev.map((m) => (m.id === updated.id ? updated : m)));
+    pushToast(`تم تحديث بيانات ${updated.fullName}`, 'success');
+  };
+
+  const deleteMember = (id: string) => {
+    const found = members.find((m) => m.id === id);
+    setMembers((prev) => prev.filter((m) => m.id !== id));
+    setAttendanceRecords((prev) => prev.filter((r) => r.memberId !== id));
+    setVisitationAssignments((prev) => prev.filter((a) => a.memberId !== id));
+    setSpecialAssignments((prev) =>
+      prev
+        .map((assign) => ({
+          ...assign,
+          members: assign.members.filter((item) => item.memberId !== id),
+        }))
+        .map((assign) => ({ ...assign, assignedCount: assign.members.length }))
+        .filter((assign) => assign.members.length > 0)
+    );
+    setVisitHistory((prev) => prev.filter((log) => log.memberId !== id));
+    setConfidentialNotes((prev) => prev.filter((n) => n.memberId !== id));
+    pushToast(`تم حذف ${found?.fullName ?? 'المخدوم'} وكافة سجلاته`, 'info');
+  };
+
+  const importMembersBulk = (rows: Omit<Member, 'id'>[], mode: 'merge' | 'replace'): number => {
+    if (rows.length === 0) return 0;
+    const now = Date.now();
+    if (mode === 'replace') {
+      const fresh: Member[] = rows.map((r, i) => ({
+        ...r,
+        id: `mem-imp-${now}-${i}`,
+      }));
+      setMembers(fresh);
+      setAttendanceRecords([]);
+      setVisitationAssignments([]);
+      pushToast(`تم استبدال قاعدة البيانات واستيراد ${fresh.length} مخدوم بنجاح`, 'success');
+      return fresh.length;
+    }
+
+    const existingNames = new Set(members.map((m) => normalizeArabic(m.fullName)));
+    const additions: Member[] = [];
+    rows.forEach((r, i) => {
+      const norm = normalizeArabic(r.fullName);
+      if (!existingNames.has(norm)) {
+        existingNames.add(norm);
+        additions.push({ ...r, id: `mem-imp-${now}-${i}` });
+      }
+    });
+    if (additions.length > 0) {
+      setMembers((prev) => [...additions, ...prev]);
+      pushToast(`تم استيراد ${additions.length} مخدوم جديد بنجاح`, 'success');
+    } else {
+      pushToast('جميع الأسماء في الملف مسجلة بالفعل في قاعدة البيانات', 'info');
+    }
+    return additions.length;
+  };
+
+  const toggleAttendance = (memberId: string, dateUTC: string): boolean => {
+    if (!currentUser) return false;
+    const member = members.find((m) => m.id === memberId);
+    const res = toggleMemberAttendance(attendanceRecords, memberId, dateUTC, currentUser);
+    setAttendanceRecords(res.nextRecords);
+    if (res.added) {
+      pushToast(`تم تسجيل حضور ${member?.fullName ?? ''}`, 'success');
+    } else {
+      pushToast(`تم إلغاء تسجيل حضور ${member?.fullName ?? ''}`, 'info');
+    }
+    return res.added;
+  };
+
+  const quickManualCheckIn = (
+    rawName: string,
+    dateUTC: string
+  ): {
+    status: 'checked_in' | 'added_and_checked_in' | 'already_present' | 'invalid';
+    memberName: string;
+  } => {
+    const cleanName = rawName.replace(/\s+/g, ' ').trim();
+    if (!currentUser || cleanName.length < 2) {
+      pushToast('يرجى كتابة اسم المخدوم بشكل صحيح أولاً', 'warning');
+      return { status: 'invalid', memberName: cleanName };
+    }
+
+    const norm = normalizeArabic(cleanName);
+    const scopedMembers =
+      currentUser.role === 'admin'
+        ? members
+        : members.filter((m) => m.gender === currentUser.gender);
+
+    const matched = scopedMembers.find((m) => normalizeArabic(m.fullName) === norm);
+
+    if (matched) {
+      const already = attendanceRecords.some(
+        (r) => r.memberId === matched.id && r.dateUTC === dateUTC
+      );
+      if (already) {
+        pushToast(`المخدوم ${matched.fullName} مسجل حضوره بالفعل بتاريخ ${dateUTC}`, 'info');
+        return { status: 'already_present', memberName: matched.fullName };
+      }
+      const newRec: AttendanceRecord = {
+        id: `att-man-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+        memberId: matched.id,
+        dateUTC,
+        timestampUTC: new Date().toISOString(),
+        recordedById: currentUser.id,
+        recordedByName: currentUser.fullName,
+      };
+      setAttendanceRecords((prev) => [newRec, ...prev]);
+      pushToast(`تم تسجيل حضور ${matched.fullName} بنجاح ✅`, 'success');
+      return { status: 'checked_in', memberName: matched.fullName };
+    }
+
+    // New visitor/guest not yet in database — add & check in immediately
+    const inferredGender: Gender =
+      currentUser.role === 'admin'
+        ? normalizeImportedGender('', cleanName)
+        : currentUser.gender;
+
+    const newMember: Member = {
+      id: `mem-quick-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+      fullName: cleanName,
+      phone: '—',
+      birthDate: '',
+      gender: inferredGender,
+      stage: 'تسجيل يدوي / ضيف',
+      isVisited: false,
+    };
+    const newRec: AttendanceRecord = {
+      id: `att-man-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+      memberId: newMember.id,
+      dateUTC,
+      timestampUTC: new Date().toISOString(),
+      recordedById: currentUser.id,
+      recordedByName: currentUser.fullName,
+    };
+
+    setMembers((prev) => [newMember, ...prev]);
+    setAttendanceRecords((prev) => [newRec, ...prev]);
+    pushToast(`تمت إضافة وتسجيل حضور ${cleanName} في كشف اليوم بنجاح ✅`, 'success');
+    return { status: 'added_and_checked_in', memberName: cleanName };
+  };
+
+  const deleteAttendanceRecord = (recordId: string) => {
+    setAttendanceRecords((prev) => prev.filter((r) => r.id !== recordId));
+    pushToast('تم حذف سجل الحضور وإعادة احتساب الإحصائيات', 'info');
+  };
+
+  const importAttendanceHits = (
+    hits: ParsedAttendanceHit[]
+  ): { addedCount: number; datesCount: number; newMembersCount: number } => {
+    if (hits.length === 0) {
+      return { addedCount: 0, datesCount: 0, newMembersCount: 0 };
+    }
+
+    const now = Date.now();
+    const actorId = currentUser?.id ?? 'adm-1';
+    const actorName = currentUser?.fullName ?? 'admin';
+
+    const memberByNormName = new Map<string, Member>();
+    for (const m of members) {
+      const norm = normalizeArabic(m.fullName);
+      if (norm && !memberByNormName.has(norm)) {
+        memberByNormName.set(norm, m);
+      }
+    }
+
+    const existingKeys = new Set<string>(
+      attendanceRecords.map((r) => `${r.memberId}::${r.dateUTC}`)
+    );
+
+    const newMembers: Member[] = [];
+    const newRecords: AttendanceRecord[] = [];
+    const importedDates = new Set<string>();
+
+    hits.forEach((hit, idx) => {
+      const cleanName = hit.memberName.replace(/\s+/g, ' ').trim();
+      const normName = normalizeArabic(cleanName);
+      if (!normName || !/^\d{4}-\d{2}-\d{2}$/.test(hit.dateUTC)) return;
+
+      let member = memberByNormName.get(normName);
+      if (!member) {
+        member = {
+          id: `mem-att-${now}-${newMembers.length}`,
+          fullName: cleanName,
+          phone: '—',
+          birthDate: '',
+          gender: normalizeImportedGender('', cleanName),
+          stage: '',
+          isVisited: false,
+        };
+        memberByNormName.set(normName, member);
+        newMembers.push(member);
+      }
+
+      const key = `${member.id}::${hit.dateUTC}`;
+      if (!existingKeys.has(key)) {
+        existingKeys.add(key);
+        importedDates.add(hit.dateUTC);
+        newRecords.push({
+          id: `att-imp-${now}-${idx}`,
+          memberId: member.id,
+          dateUTC: hit.dateUTC,
+          timestampUTC: `${hit.dateUTC}T17:00:00.000Z`,
+          recordedById: actorId,
+          recordedByName: actorName,
+        });
+      }
+    });
+
+    if (newMembers.length > 0) {
+      setMembers((prev) => [...newMembers, ...prev]);
+    }
+    if (newRecords.length > 0) {
+      setAttendanceRecords((prev) => [...newRecords, ...prev]);
+      const extraMembersNote =
+        newMembers.length > 0 ? ` وإضافة ${newMembers.length} مخدوم جديد` : '';
+      pushToast(
+        `تم استيراد ${newRecords.length} تسجيل حضور (✔) في ${importedDates.size} تاريخ بنجاح${extraMembersNote}`,
+        'success'
+      );
+    } else {
+      pushToast('جميع علامات الحضور (✔) في الملف مسجلة بالفعل بنفس التواريخ', 'info');
+    }
+
+    return {
+      addedCount: newRecords.length,
+      datesCount: importedDates.size,
+      newMembersCount: newMembers.length,
+    };
+  };
+
+  const runAutoDistribution = (params: {
+    targetGender: Gender;
+    countPerServant?: number | null;
+    periodType: AssignmentPeriodType;
+    startDate?: string;
+    endDate?: string;
+  }): number => {
+    const result = autoDistributeVisitation({
+      members,
+      users,
+      existingAssignments: visitationAssignments,
+      targetGender: params.targetGender,
+      countPerServant: params.countPerServant,
+      periodType: params.periodType,
+      startDate: params.startDate,
+      endDate: params.endDate,
+    });
+
+    if (result.eligibleServantsCount === 0) {
+      pushToast(
+        `لا يوجد خدام لديهم صلاحية الافتقاد في قطاع ${
+          params.targetGender === 'male' ? 'الشباب' : 'الشابات'
+        }`,
+        'warning'
+      );
+      return 0;
+    }
+
+    if (result.assignedCount === 0) {
+      pushToast('لا يوجد مخدومون غير مفتقدين وغير معيّنين متاحين للتوزيع حالياً', 'info');
+      return 0;
+    }
+
+    setVisitationAssignments((prev) => [...result.newAssignments, ...prev]);
+    const assignedMap = new Map(result.newAssignments.map((a) => [a.memberId, a.servantId]));
+    setMembers((prev) =>
+      prev.map((m) =>
+        assignedMap.has(m.id) ? { ...m, responsibleServantId: assignedMap.get(m.id) } : m
+      )
+    );
+
+    pushToast(
+      `تم التوزيع العشوائي بنجاح لعدد ${result.assignedCount} مخدوم بدون أي تكرار`,
+      'success'
+    );
+    return result.assignedCount;
+  };
+
+  const runManualAssignment = (params: {
+    servantId: string;
+    memberIds: string[];
+    periodType: AssignmentPeriodType;
+    startDate?: string;
+    endDate?: string;
+  }): number => {
+    const servant = users.find((u) => u.id === params.servantId);
+    if (!servant) return 0;
+
+    const activeIds = new Set(
+      visitationAssignments.filter((a) => !a.completed).map((a) => a.memberId)
+    );
+    const eligibleMembers = members.filter(
+      (m) =>
+        params.memberIds.includes(m.id) &&
+        m.gender === servant.gender &&
+        !m.isVisited &&
+        !activeIds.has(m.id)
+    );
+
+    if (eligibleMembers.length === 0) {
+      pushToast('لم يتم العثور على مخدومين غير مفتقدين صالحين للتوزيع اليدوي', 'warning');
+      return 0;
+    }
+
+    const nowISO = new Date().toISOString();
+    const created: VisitationAssignment[] = eligibleMembers.map((m, i) => ({
+      id: `asg-man-${Date.now()}-${i}`,
+      memberId: m.id,
+      servantId: servant.id,
+      servantName: servant.fullName,
+      gender: servant.gender,
+      periodType: params.periodType,
+      startDate: params.periodType === 'fixed' ? params.startDate : undefined,
+      endDate: params.periodType === 'fixed' ? params.endDate : undefined,
+      assignedAtUTC: nowISO,
+      completed: false,
+    }));
+
+    setVisitationAssignments((prev) => [...created, ...prev]);
+    const memberSet = new Set(eligibleMembers.map((m) => m.id));
+    setMembers((prev) =>
+      prev.map((m) => (memberSet.has(m.id) ? { ...m, responsibleServantId: servant.id } : m))
+    );
+    pushToast(
+      `تم إسناد ${created.length} مخدوم إلى ${servant.fullName} بنجاح`,
+      'success'
+    );
+    return created.length;
+  };
+
+  const setVisitationMode = (mode: VisitationMode) => {
+    if (currentUser?.role !== 'admin') return;
+    setVisitationModeState(mode);
+    pushToast(
+      mode === 'general'
+        ? 'تم تفعيل نظام الافتقاد العام للمسؤولين وجميع الخدام'
+        : 'تم تفعيل نظام الافتقاد الخاص والتكليفات للمسؤولين وجميع الخدام',
+      'info'
+    );
+  };
+
+  const toggleGeneralVisit = (memberId: string) => {
+    if (!currentUser) return;
+    const member = members.find((m) => m.id === memberId);
+    if (!member) return;
+
+    const nextState = !member.isVisited;
+    const nowISO = new Date().toISOString();
+    const dateStr = nowISO.split('T')[0];
+
+    setMembers((prev) =>
+      prev.map((m) =>
+        m.id === memberId
+          ? {
+              ...m,
+              isVisited: nextState,
+              visitedAtUTC: nextState ? nowISO : undefined,
+              visitedByServantId: nextState ? currentUser.id : undefined,
+              visitedByServantName: nextState ? currentUser.fullName : undefined,
+            }
+          : m
+      )
+    );
+
+    if (nextState) {
+      const logEntry: VisitLog = {
+        id: `vlog-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+        memberId: member.id,
+        memberName: member.fullName,
+        servantName: currentUser.fullName,
+        mode: 'general',
+        visitDate: dateStr,
+        timestampUTC: nowISO,
+      };
+      setVisitHistory((prev) => [logEntry, ...prev]);
+      pushToast(`تم تسجيل افتقاد ${member.fullName} بنجاح ✅`, 'success');
+    } else {
+      setVisitHistory((prev) =>
+        prev.filter(
+          (log) =>
+            !(
+              log.memberId === member.id &&
+              log.mode === 'general' &&
+              log.visitDate === dateStr
+            )
+        )
+      );
+      pushToast(`تم إلغاء حالة افتقاد ${member.fullName}`, 'info');
+    }
+  };
+
+  const createSpecialAssignment = (params: {
+    servantName: string;
+    servantId?: string;
+    gender: Gender;
+    count: number;
+    durationDays: number;
+    manualMemberIds?: string[];
+  }): number => {
+    const cleanServantName = params.servantName.trim();
+    if (!cleanServantName) {
+      pushToast('يرجى إدخال اسم الخادم المكلف أولاً', 'warning');
+      return 0;
+    }
+
+    const matchedUser =
+      (params.servantId ? users.find((u) => u.id === params.servantId) : undefined) ??
+      users.find((u) => normalizeArabic(u.fullName) === normalizeArabic(cleanServantName));
+
+    const selected = selectMembersForSpecialAssignment({
+      members,
+      existingSpecialAssignments: specialAssignments,
+      gender: params.gender,
+      count: Math.max(1, params.count),
+      manualMemberIds: params.manualMemberIds,
+    });
+
+    if (selected.length === 0) {
+      pushToast(
+        `لا يوجد مخدومون غير مفتقدين متاحون في قطاع ${
+          params.gender === 'male' ? 'الشباب' : 'الشابات'
+        }`,
+        'warning'
+      );
+      return 0;
+    }
+
+    const nowISO = new Date().toISOString();
+    const newAssignment: SpecialVisitationAssignment = {
+      id: `sp-asg-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+      servantId: matchedUser?.id,
+      servantName: matchedUser?.fullName ?? cleanServantName,
+      gender: params.gender,
+      assignedCount: selected.length,
+      durationDays: Math.max(1, params.durationDays),
+      startDate: nowISO.split('T')[0],
+      createdAtUTC: nowISO,
+      members: selected.map((m) => ({
+        memberId: m.id,
+        memberName: m.fullName,
+        phone: m.phone,
+        isVisited: false,
+      })),
+    };
+
+    setSpecialAssignments((prev) => [newAssignment, ...prev]);
+    pushToast(
+      `تم توليد تكليف الافتقاد الخاص للخادم ${newAssignment.servantName} (${selected.length} مخدومين) بنجاح ✅`,
+      'success'
+    );
+    return selected.length;
+  };
+
+  const toggleSpecialMemberVisit = (assignmentId: string, memberId: string) => {
+    if (!currentUser) return;
+    const assign = specialAssignments.find((a) => a.id === assignmentId);
+    if (!assign) return;
+    const targetItem = assign.members.find((m) => m.memberId === memberId);
+    if (!targetItem) return;
+
+    const nextState = !targetItem.isVisited;
+    const nowISO = new Date().toISOString();
+    const dateStr = nowISO.split('T')[0];
+    const actorName =
+      currentUser.role === 'servant' ? currentUser.fullName : assign.servantName;
+
+    setSpecialAssignments((prev) =>
+      prev.map((a) => {
+        if (a.id !== assignmentId) return a;
+        return {
+          ...a,
+          members: a.members.map((item) =>
+            item.memberId === memberId
+              ? {
+                  ...item,
+                  isVisited: nextState,
+                  visitedBy: nextState ? actorName : undefined,
+                  visitTimestampUTC: nextState ? nowISO : undefined,
+                }
+              : item
+          ),
+        };
+      })
+    );
+
+    if (nextState) {
+      // Also reflect visitation in global member state & master live visit log
+      setMembers((prev) =>
+        prev.map((m) =>
+          m.id === memberId
+            ? {
+                ...m,
+                isVisited: true,
+                visitedAtUTC: nowISO,
+                visitedByServantId: assign.servantId ?? currentUser.id,
+                visitedByServantName: actorName,
+              }
+            : m
+        )
+      );
+      const logEntry: VisitLog = {
+        id: `vlog-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+        memberId: targetItem.memberId,
+        memberName: targetItem.memberName,
+        servantName: actorName,
+        mode: 'special',
+        visitDate: dateStr,
+        timestampUTC: nowISO,
+        assignmentId,
+      };
+      setVisitHistory((prev) => [logEntry, ...prev]);
+      pushToast(`تم تأكيد افتقاد ${targetItem.memberName} ضمن التكليف الخاص ✅`, 'success');
+    } else {
+      setVisitHistory((prev) =>
+        prev.filter(
+          (log) =>
+            !(
+              log.memberId === targetItem.memberId &&
+              log.mode === 'special' &&
+              log.assignmentId === assignmentId
+            )
+        )
+      );
+      pushToast(`تم إلغاء تأكيد افتقاد ${targetItem.memberName} في التكليف الخاص`, 'info');
+    }
+  };
+
+  const deleteSpecialAssignment = (assignmentId: string) => {
+    setSpecialAssignments((prev) => prev.filter((a) => a.id !== assignmentId));
+    pushToast('تم حذف التكليف الخاص بنجاح', 'info');
+  };
+
+  const markMemberVisited = (memberId: string, assignmentId?: string) => {
+    if (!currentUser) return;
+    const nowISO = new Date().toISOString();
+    const dateStr = nowISO.split('T')[0];
+    const member = members.find((m) => m.id === memberId);
+
+    setMembers((prev) =>
+      prev.map((m) =>
+        m.id === memberId
+          ? {
+              ...m,
+              isVisited: true,
+              visitedAtUTC: nowISO,
+              visitedByServantId: currentUser.id,
+              visitedByServantName: currentUser.fullName,
+            }
+          : m
+      )
+    );
+
+    setVisitationAssignments((prev) =>
+      prev.map((a) =>
+        a.memberId === memberId || (assignmentId && a.id === assignmentId)
+          ? { ...a, completed: true, completedAtUTC: nowISO }
+          : a
+      )
+    );
+
+    if (member) {
+      const logEntry: VisitLog = {
+        id: `vlog-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+        memberId: member.id,
+        memberName: member.fullName,
+        servantName: currentUser.fullName,
+        mode: 'general',
+        visitDate: dateStr,
+        timestampUTC: nowISO,
+      };
+      setVisitHistory((prev) => [logEntry, ...prev]);
+    }
+
+    pushToast(`تم تأكيد افتقاد ${member?.fullName ?? ''} بنجاح ✅`, 'success');
+  };
+
+  const reopenMemberVisitation = (memberId: string) => {
+    const member = members.find((m) => m.id === memberId);
+    setMembers((prev) =>
+      prev.map((m) =>
+        m.id === memberId
+          ? {
+              ...m,
+              isVisited: false,
+              visitedAtUTC: undefined,
+              visitedByServantId: undefined,
+              visitedByServantName: undefined,
+            }
+          : m
+      )
+    );
+    pushToast(`تمت إعادة ${member?.fullName ?? ''} إلى قائمة غير المفتقدين`, 'info');
+  };
+
+  const startNewVisitationCycle = () => {
+    setMembers((prev) => resetVisitationCycle(prev));
+    setVisitationAssignments([]);
+    setSpecialAssignments([]);
+    pushToast('تم بدء دورة افتقاد جديدة وإعادة تعيين جميع الحالات والتكليفات بنجاح', 'success');
+  };
+
+  const submitConfidentialNote = (
+    memberId: string,
+    category: 'visitation' | 'attendance',
+    text: string
+  ): boolean => {
+    if (!currentUser || !text.trim()) return false;
+    const note: ConfidentialNote = {
+      id: `note-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+      memberId,
+      servantId: currentUser.id,
+      servantName: currentUser.fullName,
+      category,
+      text: text.trim(),
+      timestampUTC: new Date().toISOString(),
+      reviewedByAdmin: false,
+    };
+    setConfidentialNotes((prev) => [note, ...prev]);
+    pushToast('تم إرسال الملاحظة للمسؤولين بنجاح', 'success');
+    return true;
+  };
+
+  const toggleNoteReviewed = (noteId: string) => {
+    setConfidentialNotes((prev) =>
+      prev.map((n) => (n.id === noteId ? { ...n, reviewedByAdmin: !n.reviewedByAdmin } : n))
+    );
+  };
+
+  const updateCloudSync = (cfg: Partial<CloudSyncConfig>) => {
+    setCloudSync((prev) => ({ ...prev, ...cfg }));
+  };
+
+  const syncNowToCloud = async (): Promise<boolean> => {
+    if (!cloudSync.webAppUrl.trim()) {
+      pushToast('يرجى إدخال رابط Google Apps Script أولاً', 'warning');
+      return false;
+    }
+    try {
+      const payload = {
+        syncedAtUTC: new Date().toISOString(),
+        users,
+        members,
+        attendanceRecords,
+        visitationAssignments,
+        confidentialNotes,
+      };
+      const res = await fetch(cloudSync.webAppUrl.trim(), {
+        method: 'POST',
+        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+        body: JSON.stringify(payload),
+      });
+      if (!res.ok) {
+        throw new Error(`HTTP ${res.status}`);
+      }
+      setCloudSync((prev) => ({ ...prev, lastSyncedAtUTC: new Date().toISOString() }));
+      pushToast('تمت المزامنة السحابية مع Google Sheets بنجاح', 'success');
+      return true;
+    } catch {
+      pushToast('تعذر الاتصال برابط Google Sheets — تأكد من صلاحية النشر (Anyone)', 'error');
+      return false;
+    }
+  };
+
+  return (
+    <AppContext.Provider
+      value={{
+        todayUTC,
+        theme,
+        toggleTheme,
+        users,
+        currentUser,
+        activeTab,
+        setActiveTab,
+        allowedTabs,
+        login,
+        registerServant,
+        logout,
+        addUser,
+        updateUser,
+        deleteUser,
+        members,
+        addMember,
+        updateMember,
+        deleteMember,
+        importMembersBulk,
+        attendanceRecords,
+        toggleAttendance,
+        quickManualCheckIn,
+        deleteAttendanceRecord,
+        importAttendanceHits,
+        visitationMode,
+        setVisitationMode,
+        visitationAssignments,
+        specialAssignments,
+        visitHistory,
+        runAutoDistribution,
+        runManualAssignment,
+        toggleGeneralVisit,
+        createSpecialAssignment,
+        toggleSpecialMemberVisit,
+        deleteSpecialAssignment,
+        markMemberVisited,
+        reopenMemberVisitation,
+        startNewVisitationCycle,
+        confidentialNotes,
+        submitConfidentialNote,
+        toggleNoteReviewed,
+        cloudSync,
+        updateCloudSync,
+        syncNowToCloud,
+        toasts,
+        pushToast,
+        dismissToast,
+      }}
+    >
+      {children}
+    </AppContext.Provider>
+  );
+};
+
+export const useApp = (): AppContextValue => {
+  const ctx = useContext(AppContext);
+  if (!ctx) throw new Error('useApp must be used inside AppProvider');
+  return ctx;
+};

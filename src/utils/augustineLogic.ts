@@ -1,0 +1,1285 @@
+import type {
+  AbsenceDurationUnit,
+  AssignmentPeriodType,
+  AttendanceRecord,
+  Gender,
+  Member,
+  SpecialVisitationAssignment,
+  TabId,
+  UserAccount,
+  VisitationAssignment,
+} from '../types/app';
+
+export function safeParseJson<T>(raw: string | null, fallback: T): T {
+  if (!raw) return fallback;
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed === null || parsed === undefined ? fallback : (parsed as T);
+  } catch {
+    return fallback;
+  }
+}
+
+export function getCurrentUTCDate(now: Date = new Date()): string {
+  return now.toISOString().split('T')[0];
+}
+
+export function formatTimeFromUTC(iso: string): string {
+  try {
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return '';
+    return d.toLocaleTimeString('ar-EG', {
+      hour: '2-digit',
+      minute: '2-digit',
+    });
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * Normalizes Arabic text for forgiving search:
+ * أ / إ / آ -> ا, ة -> ه, ى -> ي, strips tashkeel diacritics & extra spaces.
+ */
+export function normalizeArabic(text: string): string {
+  return text
+    .trim()
+    .toLowerCase()
+    .replace(/[\u064B-\u065F\u0670]/g, '')
+    .replace(/[أإآٱ]/g, 'ا')
+    .replace(/ة/g, 'ه')
+    .replace(/ى/g, 'ي')
+    .replace(/\s+/g, ' ');
+}
+
+export function matchesArabicSearch(target: string, query: string): boolean {
+  const q = normalizeArabic(query);
+  if (!q) return true;
+  return normalizeArabic(target).includes(q);
+}
+
+/**
+ * Strict Gender Isolation:
+ * - Admins see all members (optionally filtered by genderFilter).
+ * - Male servants ONLY see male members.
+ * - Female servants ONLY see female members.
+ */
+export function getVisibleMembersForUser(
+  members: Member[],
+  user: UserAccount,
+  adminGenderFilter: 'all' | Gender = 'all'
+): Member[] {
+  if (user.role === 'admin') {
+    if (adminGenderFilter === 'all') return members;
+    return members.filter((m) => m.gender === adminGenderFilter);
+  }
+  return members.filter((m) => m.gender === user.gender);
+}
+
+/**
+ * Strict Permission-Based Tab Visibility:
+ * - Admin gets all 7 tabs.
+ * - Servant ONLY gets tabs matching canTakeAttendance and canDoVisitation.
+ */
+export function getAllowedTabsForUser(user: UserAccount): TabId[] {
+  if (user.role === 'admin') {
+    return [
+      'admin_analytics',
+      'attendance',
+      'today_attendance',
+      'visitation',
+      'absence_tracking',
+      'attendance_by_date',
+      'attendance_archive',
+      'master_database',
+      'servants_manager',
+    ];
+  }
+  const tabs: TabId[] = [];
+  if (user.canTakeAttendance) {
+    tabs.push('attendance', 'today_attendance');
+  }
+  if (user.canDoVisitation) {
+    tabs.push('visitation', 'absence_tracking');
+  }
+  return tabs;
+}
+
+export function getMemberAttendanceSummary(
+  memberId: string,
+  records: AttendanceRecord[]
+): { lastDateUTC: string | null; totalCount: number } {
+  const memberRecs = records.filter((r) => r.memberId === memberId);
+  if (memberRecs.length === 0) {
+    return { lastDateUTC: null, totalCount: 0 };
+  }
+  let latest = memberRecs[0].dateUTC;
+  for (let i = 1; i < memberRecs.length; i++) {
+    if (memberRecs[i].dateUTC > latest) {
+      latest = memberRecs[i].dateUTC;
+    }
+  }
+  return { lastDateUTC: latest, totalCount: memberRecs.length };
+}
+
+export function getDaysSinceLastAttendance(
+  memberId: string,
+  records: AttendanceRecord[],
+  todayUTC: string = getCurrentUTCDate()
+): number | null {
+  const { lastDateUTC } = getMemberAttendanceSummary(memberId, records);
+  if (!lastDateUTC) return null;
+  const start = new Date(`${lastDateUTC}T00:00:00Z`).getTime();
+  const end = new Date(`${todayUTC}T00:00:00Z`).getTime();
+  if (Number.isNaN(start) || Number.isNaN(end)) return null;
+  return Math.max(0, Math.floor((end - start) / 86400000));
+}
+
+export function isMemberPresentOnDate(
+  records: AttendanceRecord[],
+  memberId: string,
+  dateUTC: string
+): boolean {
+  return records.some((r) => r.memberId === memberId && r.dateUTC === dateUTC);
+}
+
+export function toggleMemberAttendance(
+  records: AttendanceRecord[],
+  memberId: string,
+  dateUTC: string,
+  actor: UserAccount,
+  idFactory: () => string = () => `att-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
+): { nextRecords: AttendanceRecord[]; added: boolean } {
+  const existingIdx = records.findIndex(
+    (r) => r.memberId === memberId && r.dateUTC === dateUTC
+  );
+  if (existingIdx >= 0) {
+    return {
+      nextRecords: records.filter((_, idx) => idx !== existingIdx),
+      added: false,
+    };
+  }
+  const newRec: AttendanceRecord = {
+    id: idFactory(),
+    memberId,
+    dateUTC,
+    timestampUTC: new Date().toISOString(),
+    recordedById: actor.id,
+    recordedByName: actor.fullName,
+  };
+  return {
+    nextRecords: [newRec, ...records],
+    added: true,
+  };
+}
+
+/**
+ * SMART RANDOM AUTO-DISTRIBUTION WITH STRICT ANTI-REPETITION:
+ * - Strictly selects ONLY from members matching targetGender where isVisited === false
+ *   AND not currently holding an active (uncompleted) assignment.
+ * - Matches strictly Male Members -> Male Servants (with canDoVisitation),
+ *   Female Members -> Female Servants (with canDoVisitation).
+ * - If countPerServant is null/undefined/0, distributes all available unvisited members evenly.
+ */
+export function autoDistributeVisitation(params: {
+  members: Member[];
+  users: UserAccount[];
+  existingAssignments: VisitationAssignment[];
+  targetGender: Gender;
+  countPerServant?: number | null;
+  periodType: AssignmentPeriodType;
+  startDate?: string;
+  endDate?: string;
+  randomFn?: () => number;
+}): {
+  newAssignments: VisitationAssignment[];
+  assignedCount: number;
+  eligibleServantsCount: number;
+} {
+  const {
+    members,
+    users,
+    existingAssignments,
+    targetGender,
+    countPerServant,
+    periodType,
+    startDate,
+    endDate,
+    randomFn = Math.random,
+  } = params;
+
+  const eligibleServants = users.filter(
+    (u) => u.role === 'servant' && u.gender === targetGender && u.canDoVisitation
+  );
+
+  if (eligibleServants.length === 0) {
+    return { newAssignments: [], assignedCount: 0, eligibleServantsCount: 0 };
+  }
+
+  const activeAssignedMemberIds = new Set(
+    existingAssignments.filter((a) => !a.completed).map((a) => a.memberId)
+  );
+
+  // STRICT ANTI-REPETITION POOL: only unvisited + not currently assigned + matching gender
+  const pool = members.filter(
+    (m) =>
+      m.gender === targetGender &&
+      !m.isVisited &&
+      !activeAssignedMemberIds.has(m.id)
+  );
+
+  // Fisher-Yates shuffle
+  const shuffled = [...pool];
+  for (let i = shuffled.length - 1; i > 0; i--) {
+    const j = Math.floor(randomFn() * (i + 1));
+    [shuffled[i], shuffled[j]] = [shuffled[j], shuffled[i]];
+  }
+
+  const maxTotal =
+    countPerServant && countPerServant > 0
+      ? Math.min(shuffled.length, countPerServant * eligibleServants.length)
+      : shuffled.length;
+
+  const nowISO = new Date().toISOString();
+  const newAssignments: VisitationAssignment[] = [];
+
+  // Track current active load per servant for fairness
+  const load = new Map<string, number>();
+  for (const srv of eligibleServants) {
+    load.set(
+      srv.id,
+      existingAssignments.filter((a) => !a.completed && a.servantId === srv.id).length
+    );
+  }
+
+  const perServantAdded = new Map<string, number>();
+  for (const srv of eligibleServants) {
+    perServantAdded.set(srv.id, 0);
+  }
+
+  for (let i = 0; i < maxTotal; i++) {
+    const member = shuffled[i];
+    const availableServants = eligibleServants.filter((srv) =>
+      countPerServant && countPerServant > 0
+        ? (perServantAdded.get(srv.id) ?? 0) < countPerServant
+        : true
+    );
+    if (availableServants.length === 0) break;
+
+    let chosen = availableServants[0];
+    let minLoad = load.get(chosen.id) ?? 0;
+    for (let k = 1; k < availableServants.length; k++) {
+      const candidateLoad = load.get(availableServants[k].id) ?? 0;
+      if (candidateLoad < minLoad) {
+        chosen = availableServants[k];
+        minLoad = candidateLoad;
+      }
+    }
+
+    load.set(chosen.id, minLoad + 1);
+    perServantAdded.set(chosen.id, (perServantAdded.get(chosen.id) ?? 0) + 1);
+
+    newAssignments.push({
+      id: `asg-${Date.now()}-${i}-${Math.random().toString(36).slice(2, 5)}`,
+      memberId: member.id,
+      servantId: chosen.id,
+      servantName: chosen.fullName,
+      gender: targetGender,
+      periodType,
+      startDate: periodType === 'fixed' ? startDate : undefined,
+      endDate: periodType === 'fixed' ? endDate : undefined,
+      assignedAtUTC: nowISO,
+      completed: false,
+    });
+  }
+
+  return {
+    newAssignments,
+    assignedCount: newAssignments.length,
+    eligibleServantsCount: eligibleServants.length,
+  };
+}
+
+export function resetVisitationCycle(members: Member[]): Member[] {
+  return members.map((m) => ({
+    ...m,
+    isVisited: false,
+    visitedAtUTC: undefined,
+    visitedByServantId: undefined,
+    visitedByServantName: undefined,
+  }));
+}
+
+export interface UpcomingBirthday {
+  member: Member;
+  daysUntil: number;
+  isToday: boolean;
+}
+
+export function getUpcomingBirthdays(
+  members: Member[],
+  withinDays: number = 30,
+  todayUTC: string = getCurrentUTCDate()
+): UpcomingBirthday[] {
+  const todayDate = new Date(`${todayUTC}T00:00:00Z`);
+  const year = todayDate.getUTCFullYear();
+  const result: UpcomingBirthday[] = [];
+
+  for (const m of members) {
+    if (!m.birthDate || !/^\d{4}-\d{2}-\d{2}$/.test(m.birthDate)) continue;
+    const [, mm, dd] = m.birthDate.split('-').map(Number);
+    if (!mm || !dd) continue;
+
+    let nextBday = new Date(Date.UTC(year, mm - 1, dd));
+    if (nextBday.getTime() < todayDate.getTime()) {
+      nextBday = new Date(Date.UTC(year + 1, mm - 1, dd));
+    }
+    const diffDays = Math.round((nextBday.getTime() - todayDate.getTime()) / 86400000);
+    if (diffDays >= 0 && diffDays <= withinDays) {
+      result.push({
+        member: m,
+        daysUntil: diffDays,
+        isToday: diffDays === 0,
+      });
+    }
+  }
+
+  return result.sort((a, b) => a.daysUntil - b.daysUntil);
+}
+
+export function normalizePhoneDigits(raw: string): string {
+  const arabicIndic = '٠١٢٣٤٥٦٧٨٩';
+  const easternArabic = '۰۱۲۳۴۵۶۷۸۹';
+  let out = '';
+  for (const ch of raw) {
+    const idxA = arabicIndic.indexOf(ch);
+    if (idxA >= 0) {
+      out += String(idxA);
+      continue;
+    }
+    const idxE = easternArabic.indexOf(ch);
+    if (idxE >= 0) {
+      out += String(idxE);
+      continue;
+    }
+    if (/\d/.test(ch)) {
+      out += ch;
+    }
+  }
+  return out;
+}
+
+export function matchesMemberSearch(
+  member: Pick<Member, 'fullName' | 'phone' | 'stage'>,
+  query: string
+): boolean {
+  const trimmed = query.trim();
+  if (!trimmed) return true;
+  if (matchesArabicSearch(member.fullName, trimmed)) return true;
+  if (member.stage && matchesArabicSearch(member.stage, trimmed)) return true;
+
+  const qDigits = normalizePhoneDigits(trimmed);
+  if (qDigits.length > 0) {
+    const phoneDigits = normalizePhoneDigits(member.phone || '');
+    if (phoneDigits.includes(qDigits)) return true;
+  }
+  return (member.phone || '').toLowerCase().includes(trimmed.toLowerCase());
+}
+
+export function findDatabaseSheetName(sheetNames: string[]): string | undefined {
+  if (sheetNames.length === 0) return undefined;
+  const target = normalizeArabic('قاعدة البيانات');
+  const exact = sheetNames.find((name) => {
+    const cleaned = normalizeArabic(name.replace(/\u00A0/g, ' '));
+    return cleaned === target || cleaned.includes(target);
+  });
+  return exact ?? sheetNames[0];
+}
+
+const KNOWN_FEMALE_FIRST_NAMES = [
+  'بربار',
+  'جويل',
+  'جيسك',
+  'فبروني',
+  'فيلومين',
+  'فلومين',
+  'كاترين',
+  'مارين',
+  'يوستين',
+  'مريم',
+  'مريان',
+  'مريهام',
+  'دميان',
+  'فيرين',
+  'فيرونيك',
+  'مارتين',
+  'ميرن',
+  'مير',
+  'مونيك',
+  'كلار',
+  'سار',
+  'ايرين',
+  'ايلاري',
+  'انج',
+  'استير',
+  'اغاب',
+  'اردين',
+  'الكسندر',
+  'اليس',
+  'الفيرا',
+  'انطوني',
+  'اورسيل',
+  'بارثين',
+  'برثين',
+  'بريسكلا',
+  'بلاجي',
+  'بوتامين',
+  'ترفين',
+  'تريز',
+  'ثيدور',
+  'جريس',
+  'جوان',
+  'جول',
+  'جويس',
+  'جين',
+  'دانيل',
+  'دولاج',
+  'دينور',
+  'راشيل',
+  'رفق',
+  'روجين',
+  'روفين',
+  'ساندر',
+  'ساند',
+  'سعاد',
+  'سوسن',
+  'سونيت',
+  'سيسيلي',
+  'شير',
+  'عطيات',
+  'فالير',
+  'فيول',
+  'كارن',
+  'كارولين',
+  'كريستين',
+  'لافين',
+  'مادون',
+  'مارول',
+  'مار',
+  'مايفن',
+  'منيرف',
+  'مهرات',
+  'مهرائيل',
+  'ميلفين',
+  'ناريمان',
+  'نانس',
+  'وداد',
+  'يوليان',
+  'يوليت',
+];
+
+export function normalizeImportedGender(rawValue: unknown, fullName = ''): Gender {
+  const val = normalizeArabic(String(rawValue ?? ''));
+  if (
+    val.includes('انثي') ||
+    val.includes('بنت') ||
+    val.includes('بنات') ||
+    val.includes('شابه') ||
+    val.includes('شابات') ||
+    val.includes('سيد') ||
+    val.includes('female') ||
+    val === 'f'
+  ) {
+    return 'female';
+  }
+  if (val.includes('ذكر') || val.includes('ولد') || val.includes('شاب') || val === 'male' || val === 'm') {
+    return 'male';
+  }
+  // When gender cell is blank, infer accurately from first name
+  if (fullName) {
+    const firstWord = normalizeArabic(fullName).split(' ')[0] || '';
+    if (
+      firstWord &&
+      firstWord !== 'مارك' &&
+      firstWord !== 'مارتن' &&
+      firstWord !== 'مارفن' &&
+      firstWord !== 'ماريو' &&
+      KNOWN_FEMALE_FIRST_NAMES.some((prefix) => firstWord.startsWith(normalizeArabic(prefix)))
+    ) {
+      return 'female';
+    }
+  }
+  return 'male';
+}
+
+export function formatImportedPhone(raw: unknown): string {
+  if (raw === null || raw === undefined) return '';
+  let str = String(raw).trim();
+  if (!str) return '';
+
+  // Handle scientific notation exported by Excel (e.g. 2.49923E+11)
+  if (/^[+-]?\d+(\.\d+)?[eE][+-]?\d+$/.test(str)) {
+    const num = Number(str);
+    if (Number.isFinite(num)) {
+      str = Math.round(num).toString();
+    }
+  }
+
+  const hasPlus = str.startsWith('+');
+  const digits = normalizePhoneDigits(str);
+  if (!digits) return '';
+
+  // Restore missing leading 0 on 10-digit Egyptian mobile numbers (e.g. 1555866031 -> 01555866031)
+  if (!hasPlus && digits.length === 10 && digits.startsWith('1')) {
+    return `0${digits}`;
+  }
+  // International Sudanese/Egyptian format with +
+  if (hasPlus || digits.startsWith('249')) {
+    return `+${digits}`;
+  }
+  return digits;
+}
+
+function parseFlexibleBirthDate(raw: unknown): string {
+  if (raw === null || raw === undefined || raw === '') return '';
+  if (typeof raw === 'number' && raw > 1000 && raw < 90000) {
+    // Excel serial date (days since 1899-12-30)
+    const epochMs = Date.UTC(1899, 11, 30) + Math.round(raw) * 86400000;
+    const d = new Date(epochMs);
+    if (!Number.isNaN(d.getTime())) {
+      return d.toISOString().split('T')[0];
+    }
+  }
+  const str = String(raw).trim();
+  if (!str) return '';
+  if (/^\d{4}-\d{1,2}-\d{1,2}$/.test(str)) {
+    const [y, m, d] = str.split('-');
+    return `${y}-${m.padStart(2, '0')}-${d.padStart(2, '0')}`;
+  }
+  const dmy = str.match(/^(\d{1,2})[/.-](\d{1,2})[/.-](\d{2,4})$/);
+  if (dmy) {
+    const first = Number(dmy[1]);
+    const second = Number(dmy[2]);
+    let year = Number(dmy[3]);
+    if (year < 100) year += year >= 30 ? 1900 : 2000;
+    const day = first > 12 ? first : second > 12 ? second : first;
+    const month = first > 12 ? second : second > 12 ? first : second;
+    if (month >= 1 && month <= 12 && day >= 1 && day <= 31) {
+      return `${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+    }
+  }
+  const parsed = new Date(str);
+  if (!Number.isNaN(parsed.getTime())) {
+    return parsed.toISOString().split('T')[0];
+  }
+  return '';
+}
+
+function isServantColumnKey(normalizedKey: string): boolean {
+  return (
+    normalizedKey.includes(normalizeArabic('خادم')) ||
+    normalizedKey.includes(normalizeArabic('مسؤول')) ||
+    normalizedKey.includes(normalizeArabic('مسئول')) ||
+    normalizedKey.includes('servant') ||
+    normalizedKey.includes('leader')
+  );
+}
+
+/**
+ * Parses a raw 2D spreadsheet matrix (header: 1) by dynamically scanning for the real
+ * header row (even when title banners & summary stats occupy rows 1..7 above the table).
+ * Explicitly ignores the "الخادم المسؤول" column.
+ */
+export function parseSheetMatrixToMembers(matrix: unknown[][]): Omit<Member, 'id'>[] {
+  if (!Array.isArray(matrix) || matrix.length === 0) return [];
+
+  const maxScan = Math.min(matrix.length, 30);
+  let headerRowIndex = -1;
+  let nameCol = -1;
+  let phoneCol = -1;
+  let birthCol = -1;
+  let genderCol = -1;
+  let stageCol = -1;
+
+  for (let r = 0; r < maxScan; r++) {
+    const row = matrix[r];
+    if (!Array.isArray(row)) continue;
+
+    let foundName = -1;
+    let foundPhone = -1;
+    let foundBirth = -1;
+    let foundGender = -1;
+    let foundStage = -1;
+
+    row.forEach((cell, idx) => {
+      const nk = normalizeArabic(String(cell ?? '').replace(/\u00A0/g, ' '));
+      if (!nk || isServantColumnKey(nk)) return;
+
+      if (
+        foundName === -1 &&
+        (nk === normalizeArabic('الاسم') ||
+          nk === normalizeArabic('اسم') ||
+          nk.includes(normalizeArabic('اسم المخدوم')) ||
+          nk === 'name' ||
+          nk === 'full name')
+      ) {
+        foundName = idx;
+      } else if (
+        foundPhone === -1 &&
+        ['تليفون', 'هاتف', 'موبايل', 'واتس', 'phone', 'tel', 'mobile'].some((kw) =>
+          nk.includes(normalizeArabic(kw))
+        )
+      ) {
+        foundPhone = idx;
+      } else if (
+        foundBirth === -1 &&
+        ['ميلاد', 'تاريخ الميلاد', 'birth', 'dob'].some((kw) => nk.includes(normalizeArabic(kw)))
+      ) {
+        foundBirth = idx;
+      } else if (
+        foundGender === -1 &&
+        ['النوع', 'نوع', 'جنس', 'قطاع', 'gender', 'sex'].some((kw) =>
+          nk.includes(normalizeArabic(kw))
+        )
+      ) {
+        foundGender = idx;
+      } else if (
+        foundStage === -1 &&
+        ['كليه', 'مرحله', 'فرقه', 'خريج', 'دراسه', 'stage', 'faculty'].some((kw) =>
+          nk.includes(normalizeArabic(kw))
+        )
+      ) {
+        foundStage = idx;
+      }
+    });
+
+    if (foundName !== -1) {
+      headerRowIndex = r;
+      nameCol = foundName;
+      phoneCol = foundPhone;
+      birthCol = foundBirth;
+      genderCol = foundGender;
+      stageCol = foundStage;
+      break;
+    }
+  }
+
+  if (headerRowIndex === -1 || nameCol === -1) return [];
+
+  const parsed: Omit<Member, 'id'>[] = [];
+  for (let r = headerRowIndex + 1; r < matrix.length; r++) {
+    const row = matrix[r];
+    if (!Array.isArray(row)) continue;
+
+    const fullName = String(row[nameCol] ?? '')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (!fullName || fullName.length < 2 || /^\d+$/.test(fullName)) continue;
+
+    const phone = phoneCol >= 0 ? formatImportedPhone(row[phoneCol]) : '';
+    const birthDate = birthCol >= 0 ? parseFlexibleBirthDate(row[birthCol]) : '';
+    const genderRaw = genderCol >= 0 ? row[genderCol] : '';
+    const stage = stageCol >= 0 ? String(row[stageCol] ?? '').trim() : '';
+
+    parsed.push({
+      fullName,
+      phone: phone || '—',
+      birthDate,
+      gender: normalizeImportedGender(genderRaw, fullName),
+      stage,
+      isVisited: false,
+    });
+  }
+
+  return parsed;
+}
+
+export function parseImportedMemberRows(
+  rows: Record<string, unknown>[]
+): Omit<Member, 'id'>[] {
+  if (rows.length === 0) return [];
+  const keys = Object.keys(rows[0]);
+  const matrix: unknown[][] = [
+    keys,
+    ...rows.map((r) => keys.map((k) => r[k])),
+  ];
+  return parseSheetMatrixToMembers(matrix);
+}
+
+export function decodeSpreadsheetText(buffer: ArrayBuffer): string {
+  const bytes = new Uint8Array(buffer);
+  const utf8 = new TextDecoder('utf-8', { fatal: false }).decode(bytes).replace(/^\uFEFF/, '');
+  // If UTF-8 produced replacement characters, fall back to Windows-1256 (Arabic Excel ANSI)
+  if (utf8.includes('\uFFFD')) {
+    try {
+      return new TextDecoder('windows-1256').decode(bytes);
+    } catch {
+      return utf8;
+    }
+  }
+  return utf8;
+}
+
+export function buildWhatsAppUrl(phone: string, message?: string): string {
+  const digits = normalizePhoneDigits(phone);
+  const intl = digits.startsWith('0') ? `2${digits}` : digits;
+  const base = `https://wa.me/${intl}`;
+  return message ? `${base}?text=${encodeURIComponent(message)}` : base;
+}
+
+const ARABIC_MONTH_NAME_TO_NUM: Record<string, number> = {
+  يناير: 1,
+  كانون: 1,
+  فبراير: 2,
+  شباط: 2,
+  مارس: 3,
+  اذار: 3,
+  ابريل: 4,
+  نيسان: 4,
+  مايو: 5,
+  ايار: 5,
+  يونيو: 6,
+  يونيه: 6,
+  حزيران: 6,
+  يوليو: 7,
+  يوليه: 7,
+  تموز: 7,
+  اغسطس: 8,
+  اب: 8,
+  سبتمبر: 9,
+  ايلول: 9,
+  اكتوبر: 10,
+  تشرين: 10,
+  نوفمبر: 11,
+  ديسمبر: 12,
+};
+
+export const ARABIC_MONTH_LABELS = [
+  'يناير',
+  'فبراير',
+  'مارس',
+  'أبريل',
+  'مايو',
+  'يونيو',
+  'يوليو',
+  'أغسطس',
+  'سبتمبر',
+  'أكتوبر',
+  'نوفمبر',
+  'ديسمبر',
+];
+
+function extractYearMonthHint(text: string): { year: number; month: number } | null {
+  const norm = normalizeArabic(text.replace(/\u00A0/g, ' '));
+  const yearMatch = norm.match(/\b(20\d{2})\b/);
+  if (!yearMatch) return null;
+  const year = Number(yearMatch[1]);
+  for (const [key, monthNum] of Object.entries(ARABIC_MONTH_NAME_TO_NUM)) {
+    if (norm.includes(key)) {
+      return { year, month: monthNum };
+    }
+  }
+  return null;
+}
+
+export function extractDateFromHeaderCell(
+  raw: unknown,
+  sheetYearMonthHint?: { year: number; month: number } | null
+): string | null {
+  if (raw === null || raw === undefined || raw === '') return null;
+
+  // Excel serial date (e.g. 46308 -> 2026-10-13)
+  if (typeof raw === 'number' && raw >= 35000 && raw <= 75000) {
+    const epochMs = Date.UTC(1899, 11, 30) + Math.round(raw) * 86400000;
+    const d = new Date(epochMs);
+    if (!Number.isNaN(d.getTime())) {
+      return d.toISOString().split('T')[0];
+    }
+  }
+
+  // Day-only number when sheet has a clear "أكتوبر 2026" hint
+  if (
+    sheetYearMonthHint &&
+    ((typeof raw === 'number' && Number.isInteger(raw) && raw >= 1 && raw <= 31) ||
+      (typeof raw === 'string' && /^\d{1,2}$/.test(raw.trim())))
+  ) {
+    const day = Number(String(raw).trim());
+    if (day >= 1 && day <= 31) {
+      return `${sheetYearMonthHint.year}-${String(sheetYearMonthHint.month).padStart(
+        2,
+        '0'
+      )}-${String(day).padStart(2, '0')}`;
+    }
+  }
+
+  const str = String(raw)
+    .replace(/\u00A0/g, ' ')
+    .trim();
+  if (!str) return null;
+
+  // YYYY-MM-DD or YYYY/MM/DD anywhere inside the header cell
+  const isoMatch = str.match(/\b(20\d{2})[/.-](\d{1,2})[/.-](\d{1,2})\b/);
+  if (isoMatch) {
+    const y = isoMatch[1];
+    const m = isoMatch[2].padStart(2, '0');
+    const d = isoMatch[3].padStart(2, '0');
+    if (Number(m) >= 1 && Number(m) <= 12 && Number(d) >= 1 && Number(d) <= 31) {
+      return `${y}-${m}-${d}`;
+    }
+  }
+
+  // DD/MM/YYYY or MM/DD/YYYY anywhere inside header cell
+  const dmyMatch = str.match(/\b(\d{1,2})[/.-](\d{1,2})[/.-](20\d{2}|\d{2})\b/);
+  if (dmyMatch) {
+    const first = Number(dmyMatch[1]);
+    const second = Number(dmyMatch[2]);
+    let year = Number(dmyMatch[3]);
+    if (year < 100) year += 2000;
+    // Prefer DD/MM/YYYY (standard Arabic Excel), unless second > 12 (MM/DD/YYYY)
+    let day = first;
+    let month = second;
+    if (second > 12 && first <= 12) {
+      month = first;
+      day = second;
+    } else if (sheetYearMonthHint && first === sheetYearMonthHint.month && second <= 31) {
+      month = first;
+      day = second;
+    }
+    if (month >= 1 && month <= 12 && day >= 1 && day <= 31) {
+      return `${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+    }
+  }
+
+  // DD/MM without year when sheet has a year/month hint
+  if (sheetYearMonthHint) {
+    const dmMatch = str.match(/\b(\d{1,2})[/.-](\d{1,2})\b/);
+    if (dmMatch) {
+      const a = Number(dmMatch[1]);
+      const b = Number(dmMatch[2]);
+      let day = a;
+      let month = b;
+      if (a === sheetYearMonthHint.month && b <= 31 && b !== sheetYearMonthHint.month) {
+        month = a;
+        day = b;
+      }
+      if (month >= 1 && month <= 12 && day >= 1 && day <= 31) {
+        return `${sheetYearMonthHint.year}-${String(month).padStart(2, '0')}-${String(
+          day
+        ).padStart(2, '0')}`;
+      }
+    }
+  }
+
+  return null;
+}
+
+export function isAttendanceCheckmarkCell(raw: unknown): boolean {
+  if (raw === true || raw === 1) return true;
+  if (raw === null || raw === undefined || raw === false || raw === 0) return false;
+  const s = String(raw).trim();
+  if (!s) return false;
+  if (/[✔✓✅☑√]/.test(s)) return true;
+  const norm = normalizeArabic(s);
+  return (
+    norm === '1' ||
+    norm === 'x' ||
+    norm === 'yes' ||
+    norm === 'true' ||
+    norm === 'p' ||
+    norm === 'صح' ||
+    norm === 'حاضر' ||
+    norm === 'ح'
+  );
+}
+
+export interface ParsedAttendanceHit {
+  memberName: string;
+  dateUTC: string;
+}
+
+/**
+ * Parses an attendance sheet (2D matrix) where column headers contain dates
+ * (e.g. 2026-10-13, 2026-10-20, 13/10/2026, or day numbers under a sheet titled "أكتوبر 2026")
+ * and member rows contain ✔ / ✓ / ✅ checkmarks under those dates.
+ */
+export function parseAttendanceSheetMatrix(
+  matrix: unknown[][],
+  sheetName = ''
+): { hits: ParsedAttendanceHit[]; datesFound: string[] } {
+  if (!Array.isArray(matrix) || matrix.length === 0) {
+    return { hits: [], datesFound: [] };
+  }
+
+  let hint = extractYearMonthHint(sheetName);
+  const maxScan = Math.min(matrix.length, 30);
+
+  if (!hint) {
+    for (let r = 0; r < Math.min(matrix.length, 8); r++) {
+      const row = matrix[r];
+      if (!Array.isArray(row)) continue;
+      for (const cell of row) {
+        const found = extractYearMonthHint(String(cell ?? ''));
+        if (found) {
+          hint = found;
+          break;
+        }
+      }
+      if (hint) break;
+    }
+  }
+
+  let headerRowIndex = -1;
+  let nameCol = -1;
+  let dateCols: { colIdx: number; dateUTC: string }[] = [];
+
+  for (let r = 0; r < maxScan; r++) {
+    const row = matrix[r];
+    if (!Array.isArray(row)) continue;
+
+    let candidateNameCol = -1;
+    const candidateDates: { colIdx: number; dateUTC: string }[] = [];
+
+    row.forEach((cell, idx) => {
+      const nk = normalizeArabic(String(cell ?? '').replace(/\u00A0/g, ' '));
+      if (
+        candidateNameCol === -1 &&
+        nk &&
+        !isServantColumnKey(nk) &&
+        (nk === normalizeArabic('الاسم') ||
+          nk === normalizeArabic('اسم') ||
+          nk.includes(normalizeArabic('اسم المخدوم')) ||
+          nk === 'name')
+      ) {
+        candidateNameCol = idx;
+        return;
+      }
+
+      // Skip index/serial column (col 0) when checking day-only hints unless it's a full date
+      const parsedDate = extractDateFromHeaderCell(cell, idx > 1 ? hint : null);
+      if (parsedDate) {
+        candidateDates.push({ colIdx: idx, dateUTC: parsedDate });
+      }
+    });
+
+    if (candidateNameCol !== -1 && candidateDates.length > 0) {
+      headerRowIndex = r;
+      nameCol = candidateNameCol;
+      dateCols = candidateDates;
+      break;
+    }
+    // Also handle case where dates are on the row immediately above or below the الاسم header
+    if (candidateNameCol !== -1 && candidateDates.length === 0 && r + 1 < matrix.length) {
+      const nextRow = matrix[r + 1];
+      if (Array.isArray(nextRow)) {
+        const nextDates: { colIdx: number; dateUTC: string }[] = [];
+        nextRow.forEach((cell, idx) => {
+          const parsedDate = extractDateFromHeaderCell(cell, idx > 1 ? hint : null);
+          if (parsedDate) nextDates.push({ colIdx: idx, dateUTC: parsedDate });
+        });
+        if (nextDates.length > 0) {
+          headerRowIndex = r + 1;
+          nameCol = candidateNameCol;
+          dateCols = nextDates;
+          break;
+        }
+      }
+    }
+  }
+
+  if (headerRowIndex === -1 || nameCol === -1 || dateCols.length === 0) {
+    return { hits: [], datesFound: [] };
+  }
+
+  const hits: ParsedAttendanceHit[] = [];
+  const seenKey = new Set<string>();
+
+  for (let r = headerRowIndex + 1; r < matrix.length; r++) {
+    const row = matrix[r];
+    if (!Array.isArray(row)) continue;
+
+    const memberName = String(row[nameCol] ?? '')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (!memberName || memberName.length < 2 || /^\d+$/.test(memberName)) continue;
+
+    const normName = normalizeArabic(memberName);
+    if (
+      normName.includes(normalizeArabic('الاجمالي')) ||
+      normName.includes(normalizeArabic('المجموع')) ||
+      normName.includes(normalizeArabic('العدد'))
+    ) {
+      continue;
+    }
+
+    for (const { colIdx, dateUTC } of dateCols) {
+      if (isAttendanceCheckmarkCell(row[colIdx])) {
+        const key = `${normName}::${dateUTC}`;
+        if (!seenKey.has(key)) {
+          seenKey.add(key);
+          hits.push({ memberName, dateUTC });
+        }
+      }
+    }
+  }
+
+  return {
+    hits,
+    datesFound: Array.from(new Set(dateCols.map((d) => d.dateUTC))).sort(),
+  };
+}
+
+export interface MonthAttendanceGroup {
+  year: string;
+  month: string; // '01'..'12'
+  monthKey: string; // 'YYYY-MM'
+  monthLabel: string; // e.g. 'أكتوبر 2026'
+  dates: string[]; // sorted YYYY-MM-DD
+  totalCheckins: number;
+}
+
+export interface YearAttendanceGroup {
+  year: string;
+  months: MonthAttendanceGroup[];
+  totalCheckins: number;
+  totalDays: number;
+}
+
+export function groupAttendanceDatesHierarchy(records: AttendanceRecord[]): YearAttendanceGroup[] {
+  const countByDate = new Map<string, number>();
+  for (const r of records) {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(r.dateUTC)) continue;
+    countByDate.set(r.dateUTC, (countByDate.get(r.dateUTC) ?? 0) + 1);
+  }
+
+  const allDates = Array.from(countByDate.keys()).sort();
+  const yearsMap = new Map<string, Map<string, string[]>>();
+
+  for (const date of allDates) {
+    const [year, month] = date.split('-');
+    if (!yearsMap.has(year)) yearsMap.set(year, new Map());
+    const monthsMap = yearsMap.get(year)!;
+    if (!monthsMap.has(month)) monthsMap.set(month, []);
+    monthsMap.get(month)!.push(date);
+  }
+
+  const result: YearAttendanceGroup[] = [];
+  const sortedYears = Array.from(yearsMap.keys()).sort((a, b) => b.localeCompare(a));
+
+  for (const year of sortedYears) {
+    const monthsMap = yearsMap.get(year)!;
+    const sortedMonths = Array.from(monthsMap.keys()).sort();
+    const months: MonthAttendanceGroup[] = sortedMonths.map((month) => {
+      const dates = monthsMap.get(month)!.sort();
+      const totalCheckins = dates.reduce((acc, d) => acc + (countByDate.get(d) ?? 0), 0);
+      const monthIdx = Number(month) - 1;
+      const arabicName = ARABIC_MONTH_LABELS[monthIdx] ?? month;
+      return {
+        year,
+        month,
+        monthKey: `${year}-${month}`,
+        monthLabel: `${arabicName} ${year}`,
+        dates,
+        totalCheckins,
+      };
+    });
+
+    result.push({
+      year,
+      months,
+      totalCheckins: months.reduce((acc, m) => acc + m.totalCheckins, 0),
+      totalDays: months.reduce((acc, m) => acc + m.dates.length, 0),
+    });
+  }
+
+  return result;
+}
+
+export interface TodayAttendanceStats {
+  total: number;
+  totalPresent: number;
+  maleCount: number;
+  femaleCount: number;
+  presentMaleCount: number;
+  presentFemaleCount: number;
+  attendanceRate: number;
+  maleRate: number;
+  femaleRate: number;
+}
+
+export function computeTodayAttendanceStats(
+  members: Member[],
+  records: AttendanceRecord[],
+  dateUTC: string
+): TodayAttendanceStats {
+  const total = members.length;
+  const presentSet = new Set(
+    records.filter((r) => r.dateUTC === dateUTC).map((r) => r.memberId)
+  );
+
+  let maleCount = 0;
+  let femaleCount = 0;
+  let presentMaleCount = 0;
+  let presentFemaleCount = 0;
+
+  for (const m of members) {
+    const isPresent = presentSet.has(m.id);
+    if (m.gender === 'male') {
+      maleCount += 1;
+      if (isPresent) presentMaleCount += 1;
+    } else {
+      femaleCount += 1;
+      if (isPresent) presentFemaleCount += 1;
+    }
+  }
+
+  const totalPresent = presentMaleCount + presentFemaleCount;
+
+  return {
+    total,
+    totalPresent,
+    maleCount,
+    femaleCount,
+    presentMaleCount,
+    presentFemaleCount,
+    attendanceRate: total > 0 ? Math.round((totalPresent / total) * 100) : 0,
+    maleRate: maleCount > 0 ? Math.round((presentMaleCount / maleCount) * 100) : 0,
+    femaleRate: femaleCount > 0 ? Math.round((presentFemaleCount / femaleCount) * 100) : 0,
+  };
+}
+
+export interface AbsenteeSummary {
+  member: Member;
+  lastDateUTC: string | null;
+  daysAbsent: number | null;
+  weeksAbsent: number | null;
+}
+
+export function filterMembersByAbsenceDuration(
+  members: Member[],
+  records: AttendanceRecord[],
+  thresholdDays: number,
+  todayUTC: string = getCurrentUTCDate()
+): AbsenteeSummary[] {
+  const minDays = Math.max(0, Number.isFinite(thresholdDays) ? thresholdDays : 0);
+  const results: AbsenteeSummary[] = [];
+
+  for (const member of members) {
+    const { lastDateUTC } = getMemberAttendanceSummary(member.id, records);
+    const daysAbsent = getDaysSinceLastAttendance(member.id, records, todayUTC);
+    const matches = minDays === 0 || daysAbsent === null || daysAbsent >= minDays;
+    if (matches) {
+      results.push({
+        member,
+        lastDateUTC,
+        daysAbsent,
+        weeksAbsent: daysAbsent !== null ? Math.floor(daysAbsent / 7) : null,
+      });
+    }
+  }
+
+  // Longest absence first (members with recorded history sorted descending, never-attended at top if filtering)
+  return results.sort((a, b) => {
+    const scoreA = a.daysAbsent === null ? Number.MAX_SAFE_INTEGER : a.daysAbsent;
+    const scoreB = b.daysAbsent === null ? Number.MAX_SAFE_INTEGER : b.daysAbsent;
+    if (scoreB !== scoreA) return scoreB - scoreA;
+    return a.member.fullName.localeCompare(b.member.fullName, 'ar');
+  });
+}
+
+export function convertAbsenceDurationToDays(
+  amount: number,
+  unit: AbsenceDurationUnit
+): number {
+  const safeAmount = Math.max(0, Number.isFinite(amount) ? amount : 0);
+  switch (unit) {
+    case 'week':
+      return Math.round(safeAmount * 7);
+    case 'month':
+      return Math.round(safeAmount * 30);
+    case 'year':
+      return Math.round(safeAmount * 365);
+    case 'day':
+    default:
+      return Math.round(safeAmount);
+  }
+}
+
+export const ABSENCE_UNIT_LABELS: Record<AbsenceDurationUnit, string> = {
+  day: 'يوم',
+  week: 'أسبوع',
+  month: 'شهر',
+  year: 'سنة',
+};
+
+/**
+ * Selects eligible unvisited members for a Special Visitation Assignment,
+ * strictly matching gender and avoiding members already active in another special assignment.
+ */
+export function selectMembersForSpecialAssignment(params: {
+  members: Member[];
+  existingSpecialAssignments: SpecialVisitationAssignment[];
+  gender: Gender;
+  count: number;
+  manualMemberIds?: string[];
+  randomFn?: () => number;
+}): Member[] {
+  const {
+    members,
+    existingSpecialAssignments,
+    gender,
+    count,
+    manualMemberIds,
+    randomFn = Math.random,
+  } = params;
+
+  if (manualMemberIds && manualMemberIds.length > 0) {
+    const set = new Set(manualMemberIds);
+    return members.filter((m) => set.has(m.id) && m.gender === gender);
+  }
+
+  const activeAssignedIds = new Set<string>();
+  for (const assign of existingSpecialAssignments) {
+    for (const item of assign.members) {
+      if (!item.isVisited) activeAssignedIds.add(item.memberId);
+    }
+  }
+
+  const primaryPool = members.filter(
+    (m) => m.gender === gender && !m.isVisited && !activeAssignedIds.has(m.id)
+  );
+  // If primary pool is smaller than requested count, allow remaining unvisited of same gender
+  const fallbackPool =
+    primaryPool.length >= count
+      ? primaryPool
+      : [
+          ...primaryPool,
+          ...members.filter(
+            (m) => m.gender === gender && !m.isVisited && activeAssignedIds.has(m.id)
+          ),
+        ];
+
+  const shuffled = [...fallbackPool];
+  for (let i = shuffled.length - 1; i > 0; i--) {
+    const j = Math.floor(randomFn() * (i + 1));
+    [shuffled[i], shuffled[j]] = [shuffled[j], shuffled[i]];
+  }
+
+  return shuffled.slice(0, Math.max(1, count));
+}
+
+/**
+ * Sorts members so that unvisited members always appear at the top,
+ * and visited members automatically move to the bottom (sorted alphabetically within each group).
+ */
+export function sortMembersUnvisitedFirst<
+  T extends Pick<Member, 'isVisited' | 'fullName'>
+>(list: T[]): T[] {
+  return [...list].sort((a, b) => {
+    if (a.isVisited !== b.isVisited) {
+      return a.isVisited ? 1 : -1;
+    }
+    return a.fullName.localeCompare(b.fullName, 'ar');
+  });
+}
+
+
