@@ -21,6 +21,7 @@ import {
   filterMembersByExactAbsenceBucket,
   formatTimeFromUTC,
   getExactAbsenceDayRange,
+  getLatestAttendanceDate,
   getUpcomingBirthdays,
   matchesArabicSearch,
 } from '../utils/augustineLogic';
@@ -110,14 +111,19 @@ export const AdminAnalyticsNotesView: React.FC = () => {
     [absenceDurationAmount, absenceDurationUnit]
   );
 
+  const absenceReferenceDate = useMemo(
+    () => getLatestAttendanceDate(attendanceRecords) ?? todayUTC,
+    [attendanceRecords, todayUTC]
+  );
+
   const absenteesReport = useMemo(() => {
     return filterMembersByExactAbsenceBucket(
       members,
       attendanceRecords,
       { mode: 'custom', amount: absenceDurationAmount, unit: absenceDurationUnit },
-      todayUTC
+      absenceReferenceDate
     );
-  }, [members, attendanceRecords, todayUTC, absenceDurationAmount, absenceDurationUnit]);
+  }, [members, attendanceRecords, absenceReferenceDate, absenceDurationAmount, absenceDurationUnit]);
 
   const upcomingBirthdays = useMemo(
     () => getUpcomingBirthdays(members, 30, todayUTC),

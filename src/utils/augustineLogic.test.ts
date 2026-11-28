@@ -15,12 +15,14 @@ import {
   getCurrentUTCDate,
   getDaysSinceLastAttendance,
   getExactAbsenceDayRange,
+  getLatestAttendanceDate,
   getUpcomingBirthdays,
   getVisibleMembersForUser,
   groupAttendanceDatesHierarchy,
   matchesArabicSearch,
   matchesMemberSearch,
   normalizeArabic,
+  parseAttendanceHtmlDocument,
   parseAttendanceSheetMatrix,
   parseImportedMemberRows,
   parseSheetMatrixToMembers,
@@ -430,6 +432,83 @@ test('Google Sheets cloud sync config defaults to live Apps Script URL with auto
   // Script error throws clearly
   assert.throws(() => extractCloudPayload({ ok: false, error: 'Permission denied' }), /Permission denied/);
 });
+
+test('HTML attendance parser extracts only ✔ rows with exact column header dates and detects Excel frameset wrappers', () => {
+  const framesetHtml = `<html><head><xml><x:ExcelWorkbook><x:ExcelWorksheets>
+    <x:ExcelWorksheet><x:Name>أكتوبر 2026</x:Name><x:WorksheetSource HRef="سجل%20الحضور_files/sheet002.htm"/></x:ExcelWorksheet>
+    <x:ExcelWorksheet><x:Name>نوفمبر 2026</x:Name><x:WorksheetSource HRef="سجل%20الحضور_files/sheet003.htm"/></x:ExcelWorksheet>
+  </x:ExcelWorksheets></x:ExcelWorkbook></xml></head><frameset><frame src="sheet002.htm"></frameset></html>`;
+  const framesetRes = parseAttendanceHtmlDocument(framesetHtml, 'سجل الحضور.htm');
+  assert.equal(framesetRes.isFramesetShell, true);
+  assert.equal(framesetRes.hits.length, 0);
+  assert.deepEqual(framesetRes.referencedSheets, [
+    'sheet002.htm (أكتوبر 2026)',
+    'sheet003.htm (نوفمبر 2026)',
+  ]);
+
+  const sheetHtml = `<html><head><title>أكتوبر 2026</title></head><body>
+    <table>
+      <tr><td>م</td><td>الاسم</td><td>13.10.2026</td><td>٢٠/١٠/٢٠٢٦</td><td>27 أكتوبر 2026</td></tr>
+      <tr><td>1</td><td>أحمد إبراهيم</td><td>&#10004;</td><td></td><td></td></tr>
+      <tr><td>2</td><td>مينا شنودة</td><td>✔</td><td>✔</td><td></td></tr>
+      <tr><td>3</td><td>مارينا صبحي</td><td></td><td><span style="font-family:Wingdings">ü</span></td><td>✔</td></tr>
+      <tr><td>4</td><td>مونيكا فايز</td><td></td><td></td><td></td></tr>
+    </table>
+  </body></html>`;
+  const parsed = parseAttendanceHtmlDocument(sheetHtml, 'sheet002.htm');
+  assert.equal(parsed.isFramesetShell, false);
+  assert.deepEqual(parsed.datesFound, ['2026-10-13', '2026-10-20', '2026-10-27']);
+  assert.deepEqual(parsed.hits, [
+    { memberName: 'أحمد إبراهيم', dateUTC: '2026-10-13' },
+    { memberName: 'مينا شنودة', dateUTC: '2026-10-13' },
+    { memberName: 'مينا شنودة', dateUTC: '2026-10-20' },
+    { memberName: 'مارينا صبحي', dateUTC: '2026-10-20' },
+    { memberName: 'مارينا صبحي', dateUTC: '2026-10-27' },
+  ]);
+});
+
+test('Session-anchored absence buckets: first day 13.10 -> missed 20.10 = 1w only -> missed 20.10 & 27.10 = 2w only -> zero records = never_attended only', () => {
+  // After 20.10.2026 meeting: Member 1 attended 13.10 only, Member 2 attended 20.10, Member 4 never attended
+  const recsAfterOct20: AttendanceRecord[] = [
+    { id: 'a1', memberId: '1', dateUTC: '2026-10-13', timestampUTC: '2026-10-13T17:00:00Z', recordedById: 'a1', recordedByName: 'admin' },
+    { id: 'a2', memberId: '2', dateUTC: '2026-10-20', timestampUTC: '2026-10-20T17:00:00Z', recordedById: 'a1', recordedByName: 'admin' },
+  ];
+  const refOct20 = getLatestAttendanceDate(recsAfterOct20)!;
+  assert.equal(refOct20, '2026-10-20');
+  assert.deepEqual(
+    filterMembersByExactAbsenceBucket(members, recsAfterOct20, { mode: '1w' }, refOct20).map((r) => r.member.id),
+    ['1']
+  );
+  assert.deepEqual(
+    filterMembersByExactAbsenceBucket(members, recsAfterOct20, { mode: '2w' }, refOct20).map((r) => r.member.id),
+    []
+  );
+  assert.deepEqual(
+    filterMembersByExactAbsenceBucket(members, recsAfterOct20, { mode: 'never_attended' }, refOct20).map((r) => r.member.id),
+    ['3', '4']
+  );
+
+  // After 27.10.2026 meeting: Member 1 missed BOTH 20.10 & 27.10 -> moves to 2w ONLY; Member 2 missed 27.10 -> 1w ONLY; Member 3 attended 27.10 -> not absent!
+  const recsAfterOct27: AttendanceRecord[] = [
+    ...recsAfterOct20,
+    { id: 'a3', memberId: '3', dateUTC: '2026-10-27', timestampUTC: '2026-10-27T17:00:00Z', recordedById: 'a1', recordedByName: 'admin' },
+  ];
+  const refOct27 = getLatestAttendanceDate(recsAfterOct27)!;
+  assert.equal(refOct27, '2026-10-27');
+  assert.deepEqual(
+    filterMembersByExactAbsenceBucket(members, recsAfterOct27, { mode: '1w' }, refOct27).map((r) => r.member.id),
+    ['2']
+  );
+  assert.deepEqual(
+    filterMembersByExactAbsenceBucket(members, recsAfterOct27, { mode: '2w' }, refOct27).map((r) => r.member.id),
+    ['1']
+  );
+  assert.deepEqual(
+    filterMembersByExactAbsenceBucket(members, recsAfterOct27, { mode: 'never_attended' }, refOct27).map((r) => r.member.id),
+    ['4']
+  );
+});
+
 
 
 

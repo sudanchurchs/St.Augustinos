@@ -8,6 +8,7 @@ import {
   buildWhatsAppUrl,
   filterMembersByExactAbsenceBucket,
   getExactAbsenceDayRange,
+  getLatestAttendanceDate,
   getVisibleMembersForUser,
   matchesMemberSearch,
 } from '../utils/augustineLogic';
@@ -53,46 +54,54 @@ export const AbsenceTrackingView: React.FC = () => {
     [parsedCustomAmount, customUnit]
   );
 
+  // Anchor absence calculations to the latest meeting date recorded in "بيانات سجل الحضور"
+  // so 13.10 -> missed 20.10 = exactly 1 week, missed 20.10 & 27.10 = exactly 2 weeks, etc.
+  const latestRecordedDate = useMemo(
+    () => getLatestAttendanceDate(attendanceRecords),
+    [attendanceRecords]
+  );
+  const referenceDateUTC = latestRecordedDate ?? todayUTC;
+
   const bucketCounts = useMemo(() => {
     return {
       '1w': filterMembersByExactAbsenceBucket(
         filteredCandidates,
         attendanceRecords,
         { mode: '1w' },
-        todayUTC
+        referenceDateUTC
       ).length,
       '2w': filterMembersByExactAbsenceBucket(
         filteredCandidates,
         attendanceRecords,
         { mode: '2w' },
-        todayUTC
+        referenceDateUTC
       ).length,
       '3w': filterMembersByExactAbsenceBucket(
         filteredCandidates,
         attendanceRecords,
         { mode: '3w' },
-        todayUTC
+        referenceDateUTC
       ).length,
       '1m': filterMembersByExactAbsenceBucket(
         filteredCandidates,
         attendanceRecords,
         { mode: '1m' },
-        todayUTC
+        referenceDateUTC
       ).length,
       '2m': filterMembersByExactAbsenceBucket(
         filteredCandidates,
         attendanceRecords,
         { mode: '2m' },
-        todayUTC
+        referenceDateUTC
       ).length,
       never_attended: filterMembersByExactAbsenceBucket(
         filteredCandidates,
         attendanceRecords,
         { mode: 'never_attended' },
-        todayUTC
+        referenceDateUTC
       ).length,
     };
-  }, [filteredCandidates, attendanceRecords, todayUTC]);
+  }, [filteredCandidates, attendanceRecords, referenceDateUTC]);
 
   const absenteeRows = useMemo(() => {
     if (presetMode === 'custom') {
@@ -100,14 +109,14 @@ export const AbsenceTrackingView: React.FC = () => {
         filteredCandidates,
         attendanceRecords,
         { mode: 'custom', amount: parsedCustomAmount, unit: customUnit },
-        todayUTC
+        referenceDateUTC
       );
     }
     return filterMembersByExactAbsenceBucket(
       filteredCandidates,
       attendanceRecords,
       { mode: presetMode },
-      todayUTC
+      referenceDateUTC
     );
   }, [
     filteredCandidates,
@@ -115,7 +124,7 @@ export const AbsenceTrackingView: React.FC = () => {
     presetMode,
     parsedCustomAmount,
     customUnit,
-    todayUTC,
+    referenceDateUTC,
   ]);
 
   const activeFilterHeading = useMemo(() => {
@@ -161,6 +170,12 @@ export const AbsenceTrackingView: React.FC = () => {
         </div>
 
         <div className="flex flex-wrap items-center gap-3 text-xs tabular-nums">
+          <div className="px-3.5 py-2 rounded-xl bg-white/10 border border-white/15">
+            <span className="text-rose-100">
+              {latestRecordedDate ? 'آخر اجتماع بالسجل: ' : 'المرجع: '}
+            </span>
+            <strong className="font-mono text-white text-sm">{referenceDateUTC}</strong>
+          </div>
           <div className="px-3.5 py-2 rounded-xl bg-white/10 border border-white/15">
             <span className="text-rose-100">مطابقون للفلتر: </span>
             <strong className="font-mono text-[#F2D17B] text-sm">{absenteeRows.length}</strong>

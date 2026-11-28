@@ -1,26 +1,32 @@
 import React, { useMemo, useRef, useState } from 'react';
 import {
-  Check,
+  Calendar,
   Download,
   FileSpreadsheet,
   Layers,
+  Phone,
   Search,
   Table2,
+  Trash2,
   Upload,
-  Users,
+  UserCheck,
+  UserX,
   X,
 } from 'lucide-react';
 import * as XLSX from 'xlsx';
 import { useApp } from '../context/AppContext';
-import type { Gender } from '../types/app';
+import type { AttendanceRecord, Gender, Member } from '../types/app';
 import {
   ARABIC_MONTH_LABELS,
+  buildWhatsAppUrl,
   decodeSpreadsheetText,
   groupAttendanceDatesHierarchy,
   matchesMemberSearch,
+  parseAttendanceHtmlDocument,
   parseAttendanceSheetMatrix,
   type ParsedAttendanceHit,
 } from '../utils/augustineLogic';
+import { WhatsAppIcon } from './WhatsAppIcon';
 
 function formatShortArabicDay(dateUTC: string): string {
   const parts = dateUTC.split('-');
@@ -28,39 +34,31 @@ function formatShortArabicDay(dateUTC: string): string {
   const monthIdx = Number(parts[1]) - 1;
   const day = Number(parts[2]);
   const monthLabel = ARABIC_MONTH_LABELS[monthIdx] ?? parts[1];
-  return `${day} ${monthLabel}`;
+  return `${day} ${monthLabel} ${parts[0]}`;
 }
 
 export const AttendanceArchiveView: React.FC = () => {
   const {
     members,
     attendanceRecords,
-    toggleAttendance,
+    deleteAttendanceRecord,
     importAttendanceHits,
     pushToast,
   } = useApp();
 
+  const [viewMode, setViewMode] = useState<'attended' | 'never_attended'>('attended');
   const [selectedYear, setSelectedYear] = useState<string>('all');
   const [selectedMonthKey, setSelectedMonthKey] = useState<string>('all');
+  const [selectedDate, setSelectedDate] = useState<string>('all');
   const [search, setSearch] = useState('');
   const [genderFilter, setGenderFilter] = useState<'all' | Gender>('all');
-  const [onlyAttendees, setOnlyAttendees] = useState<boolean>(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
-  // Full Years -> Months -> Days hierarchy (NO calendar date picker!)
+  // Full Years -> Months -> Days hierarchy
   const yearGroups = useMemo(
     () => groupAttendanceDatesHierarchy(attendanceRecords),
     [attendanceRecords]
   );
-
-  // Lookup Set of `${memberId}::${dateUTC}` for O(1) ✔ matrix rendering
-  const attendanceSet = useMemo(() => {
-    const set = new Set<string>();
-    for (const r of attendanceRecords) {
-      set.add(`${r.memberId}::${r.dateUTC}`);
-    }
-    return set;
-  }, [attendanceRecords]);
 
   // Available months based on selected year
   const availableMonths = useMemo(() => {
@@ -70,7 +68,7 @@ export const AttendanceArchiveView: React.FC = () => {
     return yearGroups.find((y) => y.year === selectedYear)?.months ?? [];
   }, [yearGroups, selectedYear]);
 
-  // Visible month groups & flattened ordered date columns (all years/months/days by default)
+  // Visible month groups & individual days
   const visibleMonthGroups = useMemo(() => {
     if (selectedMonthKey !== 'all') {
       const exact = availableMonths.find((m) => m.monthKey === selectedMonthKey);
@@ -84,55 +82,87 @@ export const AttendanceArchiveView: React.FC = () => {
     [visibleMonthGroups]
   );
 
+  const activeDateSet = useMemo(() => {
+    if (selectedDate !== 'all' && visibleDates.includes(selectedDate)) {
+      return new Set<string>([selectedDate]);
+    }
+    return new Set<string>(visibleDates);
+  }, [selectedDate, visibleDates]);
+
   const totalUniqueDays = useMemo(
     () => yearGroups.reduce((sum, y) => sum + y.totalDays, 0),
     [yearGroups]
   );
-  const totalMonthsCount = useMemo(
-    () => yearGroups.reduce((sum, y) => sum + y.months.length, 0),
-    [yearGroups]
-  );
 
-  // Filtered members sorted so members with ✔ attendance appear at top
-  const displayedMembers = useMemo(() => {
-    const withCounts = members
+  // Map memberId -> all AttendanceRecords (sorted newest first)
+  const recordsByMemberId = useMemo(() => {
+    const map = new Map<string, AttendanceRecord[]>();
+    for (const rec of attendanceRecords) {
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(rec.dateUTC)) continue;
+      const list = map.get(rec.memberId);
+      if (list) {
+        list.push(rec);
+      } else {
+        map.set(rec.memberId, [rec]);
+      }
+    }
+    for (const list of map.values()) {
+      list.sort((a, b) => b.dateUTC.localeCompare(a.dateUTC));
+    }
+    return map;
+  }, [attendanceRecords]);
+
+  // Members who have NEVER attended (0 records in attendanceRecords)
+  const neverAttendedMembers = useMemo(() => {
+    return members
       .filter((m) => {
+        if (recordsByMemberId.has(m.id)) return false;
         if (genderFilter !== 'all' && m.gender !== genderFilter) return false;
         return matchesMemberSearch(m, search);
       })
-      .map((member) => {
-        let count = 0;
-        for (const d of visibleDates) {
-          if (attendanceSet.has(`${member.id}::${d}`)) {
-            count += 1;
-          }
-        }
-        return { member, count };
-      })
-      .filter((row) => (onlyAttendees ? row.count > 0 : true));
+      .sort((a, b) => a.fullName.localeCompare(b.fullName, 'ar'));
+  }, [members, recordsByMemberId, genderFilter, search]);
 
-    return withCounts.sort((a, b) => {
-      if (b.count !== a.count) return b.count - a.count;
+  const totalNeverAttendedCount = useMemo(
+    () => members.filter((m) => !recordsByMemberId.has(m.id)).length,
+    [members, recordsByMemberId]
+  );
+
+  // Attending rows (grouped per member with their exact recorded dates in the selected period — NO checkmarks!)
+  const attendedRows = useMemo(() => {
+    const list: { member: Member; records: AttendanceRecord[] }[] = [];
+    for (const member of members) {
+      if (genderFilter !== 'all' && member.gender !== genderFilter) continue;
+      if (!matchesMemberSearch(member, search)) continue;
+      const memberRecs = recordsByMemberId.get(member.id);
+      if (!memberRecs || memberRecs.length === 0) continue;
+
+      const scoped =
+        activeDateSet.size > 0
+          ? memberRecs.filter((r) => activeDateSet.has(r.dateUTC))
+          : memberRecs;
+
+      if (scoped.length > 0) {
+        list.push({ member, records: scoped });
+      }
+    }
+    return list.sort((a, b) => {
+      const latestA = a.records[0]?.dateUTC ?? '';
+      const latestB = b.records[0]?.dateUTC ?? '';
+      if (latestB !== latestA) return latestB.localeCompare(latestA);
       return a.member.fullName.localeCompare(b.member.fullName, 'ar');
     });
-  }, [members, genderFilter, search, visibleDates, attendanceSet, onlyAttendees]);
-
-  // Column totals (how many ✔ in each date column among displayed members)
-  const dailyTotals = useMemo(() => {
-    const map = new Map<string, number>();
-    for (const d of visibleDates) {
-      let count = 0;
-      for (const { member } of displayedMembers) {
-        if (attendanceSet.has(`${member.id}::${d}`)) count += 1;
-      }
-      map.set(d, count);
-    }
-    return map;
-  }, [visibleDates, displayedMembers, attendanceSet]);
+  }, [members, genderFilter, search, recordsByMemberId, activeDateSet]);
 
   const handleSelectYear = (year: string) => {
     setSelectedYear(year);
     setSelectedMonthKey('all');
+    setSelectedDate('all');
+  };
+
+  const handleSelectMonth = (monthKey: string) => {
+    setSelectedMonthKey(monthKey);
+    setSelectedDate('all');
   };
 
   const handleImportAttendanceFiles = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -141,28 +171,49 @@ export const AttendanceArchiveView: React.FC = () => {
 
     const collectedHits: ParsedAttendanceHit[] = [];
     let detectedFramesetShell = false;
+    let framesetRefs: string[] = [];
     let processedSheets = 0;
 
     try {
       for (const file of files) {
         const buffer = await file.arrayBuffer();
         const lowerName = file.name.toLowerCase();
-        let workbook: XLSX.WorkBook;
 
-        if (lowerName.endsWith('.csv') || lowerName.endsWith('.htm') || lowerName.endsWith('.html')) {
+        if (
+          lowerName.endsWith('.htm') ||
+          lowerName.endsWith('.html') ||
+          lowerName.endsWith('.mht') ||
+          lowerName.endsWith('.mhtml')
+        ) {
           const text = decodeSpreadsheetText(buffer);
-          if (
-            (lowerName.endsWith('.htm') || lowerName.endsWith('.html')) &&
-            /<frameset[\s>]/i.test(text) &&
-            !/<table[\s>]/i.test(text)
-          ) {
+          const htmlParsed = parseAttendanceHtmlDocument(text, file.name);
+          if (htmlParsed.isFramesetShell) {
             detectedFramesetShell = true;
+            framesetRefs = htmlParsed.referencedSheets;
             continue;
           }
-          workbook = XLSX.read(text, { type: 'string', raw: true });
-        } else {
-          workbook = XLSX.read(buffer, { type: 'array' });
+          processedSheets += 1;
+          if (htmlParsed.hits.length > 0) {
+            collectedHits.push(...htmlParsed.hits);
+            continue;
+          }
+          // Fallback to XLSX HTML reader if table used non-standard markup
+          const wb = XLSX.read(text, { type: 'string', raw: true });
+          for (const sheetName of wb.SheetNames) {
+            const sheet = wb.Sheets[sheetName];
+            if (!sheet) continue;
+            const matrix = XLSX.utils.sheet_to_json<unknown[]>(sheet, { header: 1, defval: '' });
+            const effectiveHint =
+              wb.SheetNames.length === 1 && sheetName === 'Sheet1' ? file.name : sheetName;
+            const parsed = parseAttendanceSheetMatrix(matrix, effectiveHint);
+            if (parsed.hits.length > 0) collectedHits.push(...parsed.hits);
+          }
+          continue;
         }
+
+        const workbook = lowerName.endsWith('.csv')
+          ? XLSX.read(decodeSpreadsheetText(buffer), { type: 'string', raw: true })
+          : XLSX.read(buffer, { type: 'array' });
 
         for (const sheetName of workbook.SheetNames) {
           const sheet = workbook.Sheets[sheetName];
@@ -171,7 +222,6 @@ export const AttendanceArchiveView: React.FC = () => {
             header: 1,
             defval: '',
           });
-          // Pass sheet name or filename as hint (useful for CSV/sheet002.htm named by month)
           const effectiveHint =
             workbook.SheetNames.length === 1 && sheetName === 'Sheet1' ? file.name : sheetName;
           const parsed = parseAttendanceSheetMatrix(matrix, effectiveHint);
@@ -184,20 +234,25 @@ export const AttendanceArchiveView: React.FC = () => {
 
       if (collectedHits.length > 0) {
         importAttendanceHits(collectedHits);
+        setViewMode('attended');
       } else if (detectedFramesetShell) {
+        const sheetsTip =
+          framesetRefs.length > 0
+            ? ` (${framesetRefs.join(' ، ')})`
+            : ' (مثل sheet002.htm و sheet003.htm)';
         pushToast(
-          'ملف HTML هذا هو فهرس إكسل فقط بدون أوراق الشهور — يرجى رفع ملف Excel (.xlsx) الأصلي أو ملفات CSV أو أوراق الشهور (sheet002.htm / sheet003.htm).',
+          `ملف HTML هذا هو ملف فهرس الإطارات فقط بدون جدول الأسماء — يرجى رفع ملف Excel (.xlsx) الأصلي أو أوراق الشهور داخل مجلد _files${sheetsTip}.`,
           'warning'
         );
       } else if (processedSheets > 0) {
         pushToast(
-          'لم يتم العثور على علامات حضور (✔) مع تواريخ في رأس الأعمدة داخل الملف.',
+          'لم يتم العثور على أسماء بجانبها علامة (✔) تحت تواريخ الأعمدة داخل الملف.',
           'warning'
         );
       }
     } catch {
       pushToast(
-        'تعذر قراءة ملف سجل الحضور — يرجى رفع ملف Excel (.xlsx / .xls) أو CSV صالح',
+        'تعذر قراءة ملف سجل الحضور — يرجى رفع ملف HTML أو Excel (.xlsx / .xls) أو CSV صالح',
         'error'
       );
     } finally {
@@ -205,33 +260,42 @@ export const AttendanceArchiveView: React.FC = () => {
     }
   };
 
-  const handleExportMatrixExcel = () => {
-    if (visibleDates.length === 0) {
-      pushToast('لا توجد تواريخ حضور مسجلة للتصدير حالياً', 'warning');
+  const handleExportExcel = () => {
+    if (viewMode === 'never_attended') {
+      if (neverAttendedMembers.length === 0) {
+        pushToast('لا يوجد مخدومون في قائمة لم يحضروا أبداً للتصدير', 'info');
+        return;
+      }
+      const rows = neverAttendedMembers.map((m, idx) => ({
+        '#': idx + 1,
+        الاسم: m.fullName,
+        القطاع: m.gender === 'male' ? 'شباب' : 'شابات',
+        المرحلة: m.stage || '—',
+        'رقم التليفون': m.phone || '—',
+        الحالة: 'لم يحضر بعد',
+      }));
+      const wb = XLSX.utils.book_new();
+      const ws = XLSX.utils.json_to_sheet(rows);
+      XLSX.utils.book_append_sheet(wb, ws, 'لم يحضروا أبداً');
+      XLSX.writeFile(wb, `st-augustine-never-attended.xlsx`);
+      pushToast('تم تصدير قائمة من لم يحضروا أبداً بصيغة Excel بنجاح', 'success');
       return;
     }
 
-    const rows = displayedMembers.map(({ member, count }) => {
-      const rowObj: Record<string, string | number> = {
-        الاسم: member.fullName,
-        القطاع: member.gender === 'male' ? 'شباب' : 'شابات',
-        'إجمالي الحضور': count,
-      };
-      for (const d of visibleDates) {
-        rowObj[d] = attendanceSet.has(`${member.id}::${d}`) ? '✔' : '';
-      }
-      return rowObj;
-    });
-
-    const footerObj: Record<string, string | number> = {
-      الاسم: 'إجمالي الحضور اليومي',
-      القطاع: '—',
-      'إجمالي الحضور': displayedMembers.reduce((sum, r) => sum + r.count, 0),
-    };
-    for (const d of visibleDates) {
-      footerObj[d] = dailyTotals.get(d) ?? 0;
+    if (attendedRows.length === 0) {
+      pushToast('لا توجد سجلات حضور مسجلة للتصدير حالياً', 'warning');
+      return;
     }
-    rows.push(footerObj);
+
+    const rows = attendedRows.flatMap(({ member, records }) =>
+      records.map((rec) => ({
+        الاسم: member.fullName,
+        'تاريخ الحضور': rec.dateUTC,
+        'رقم التليفون': member.phone || '—',
+        القطاع: member.gender === 'male' ? 'شباب' : 'شابات',
+        المرحلة: member.stage || '—',
+      }))
+    );
 
     const wb = XLSX.utils.book_new();
     const ws = XLSX.utils.json_to_sheet(rows);
@@ -240,8 +304,16 @@ export const AttendanceArchiveView: React.FC = () => {
       wb,
       `st-augustine-attendance-archive-${new Date().toISOString().split('T')[0]}.xlsx`
     );
-    pushToast('تم تصدير جدول بيانات سجل الحضور بصيغة Excel بنجاح', 'success');
+    pushToast('تم تصدير بيانات سجل الحضور بصيغة Excel بنجاح', 'success');
   };
+
+  const dayCountMap = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const r of attendanceRecords) {
+      map.set(r.dateUTC, (map.get(r.dateUTC) ?? 0) + 1);
+    }
+    return map;
+  }, [attendanceRecords]);
 
   return (
     <div className="space-y-6">
@@ -255,8 +327,8 @@ export const AttendanceArchiveView: React.FC = () => {
             </h2>
           </div>
           <p className="text-xs sm:text-sm text-blue-100/90">
-            جدول شامل لكل حضور الأسرة عبر السنين والشهور والأيام بعلامة (✔) متزامن مباشرة مع سجل
-            الحضور بالتاريخ
+            يستورد الأسماء الحاضرة من ملفات HTML أو Excel بتواريخها الفعلية وبيانات التواصل بدون علامة
+            صح، مع فلتر مستقل لمن لم يحضروا أبداً
           </p>
         </div>
 
@@ -264,7 +336,7 @@ export const AttendanceArchiveView: React.FC = () => {
           <input
             ref={fileInputRef}
             type="file"
-            accept=".xlsx,.xls,.csv,.htm,.html"
+            accept=".html,.htm,.mht,.mhtml,.xlsx,.xls,.csv"
             multiple
             onChange={handleImportAttendanceFiles}
             className="hidden"
@@ -275,11 +347,11 @@ export const AttendanceArchiveView: React.FC = () => {
             className="inline-flex items-center gap-1.5 px-4 py-2.5 text-xs font-bold bg-[#C99B3B] hover:bg-[#D9AE4E] text-[#0E2A47] rounded-xl shadow-xs cursor-pointer whitespace-nowrap"
           >
             <Upload className="w-4 h-4" aria-hidden="true" />
-            <span>استيراد سجل الحضور (✔) من Excel / CSV</span>
+            <span>استيراد سجل الحضور (HTML / Excel / CSV)</span>
           </button>
           <button
             type="button"
-            onClick={handleExportMatrixExcel}
+            onClick={handleExportExcel}
             className="inline-flex items-center gap-1.5 px-3.5 py-2.5 text-xs font-bold bg-white/15 hover:bg-white/25 text-white border border-white/20 rounded-xl cursor-pointer whitespace-nowrap"
           >
             <Download className="w-4 h-4" aria-hidden="true" />
@@ -290,19 +362,27 @@ export const AttendanceArchiveView: React.FC = () => {
 
       {/* Overview KPI Cards */}
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-        <div className="bg-white dark:bg-slate-900 border border-emerald-200/80 dark:border-slate-800 rounded-2xl p-4 shadow-xs flex items-center justify-between">
+        <button
+          type="button"
+          onClick={() => setViewMode('attended')}
+          className={`text-start bg-white dark:bg-slate-900 border rounded-2xl p-4 shadow-xs flex items-center justify-between transition-all cursor-pointer ${
+            viewMode === 'attended'
+              ? 'border-emerald-400 ring-2 ring-emerald-500/20'
+              : 'border-emerald-200/80 dark:border-slate-800 hover:border-emerald-300'
+          }`}
+        >
           <div>
             <p className="text-xs font-semibold text-slate-500 dark:text-slate-400">
-              إجمالي علامات الحضور (✔)
+              إجمالي تسجيلات الحضور
             </p>
             <p className="text-2xl font-extrabold text-emerald-700 dark:text-emerald-400 font-mono tabular-nums mt-1">
               {attendanceRecords.length}
             </p>
           </div>
           <div className="w-11 h-11 rounded-xl bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-400 flex items-center justify-center">
-            <Check className="w-5 h-5" aria-hidden="true" />
+            <UserCheck className="w-5 h-5" aria-hidden="true" />
           </div>
-        </div>
+        </button>
 
         <div className="bg-white dark:bg-slate-900 border border-amber-200/80 dark:border-slate-800 rounded-2xl p-4 shadow-xs flex items-center justify-between">
           <div>
@@ -318,30 +398,35 @@ export const AttendanceArchiveView: React.FC = () => {
           </div>
         </div>
 
-        <div className="bg-white dark:bg-slate-900 border border-indigo-200/80 dark:border-slate-800 rounded-2xl p-4 shadow-xs flex items-center justify-between">
+        <button
+          type="button"
+          onClick={() => setViewMode('never_attended')}
+          className={`text-start bg-white dark:bg-slate-900 border rounded-2xl p-4 shadow-xs flex items-center justify-between transition-all cursor-pointer ${
+            viewMode === 'never_attended'
+              ? 'border-rose-400 ring-2 ring-rose-500/20'
+              : 'border-rose-200/80 dark:border-slate-800 hover:border-rose-300'
+          }`}
+        >
           <div>
             <p className="text-xs font-semibold text-slate-500 dark:text-slate-400">
-              السنين والشهور المسجلة
+              لم يحضروا أبداً
             </p>
-            <p className="text-2xl font-extrabold text-[#1E3A8A] dark:text-indigo-300 tabular-nums mt-1">
-              <span className="font-mono">{yearGroups.length}</span>{' '}
-              <span className="text-xs font-semibold text-slate-500">سنة</span> ·{' '}
-              <span className="font-mono">{totalMonthsCount}</span>{' '}
-              <span className="text-xs font-semibold text-slate-500">شهر</span>
+            <p className="text-2xl font-extrabold text-rose-700 dark:text-rose-400 font-mono tabular-nums mt-1">
+              {totalNeverAttendedCount}
             </p>
           </div>
-          <div className="w-11 h-11 rounded-xl bg-indigo-50 dark:bg-indigo-950/40 text-[#1E3A8A] dark:text-indigo-300 flex items-center justify-center">
-            <Users className="w-5 h-5" aria-hidden="true" />
+          <div className="w-11 h-11 rounded-xl bg-rose-50 dark:bg-rose-950/40 text-rose-700 dark:text-rose-400 flex items-center justify-center">
+            <UserX className="w-5 h-5" aria-hidden="true" />
           </div>
-        </div>
+        </button>
       </div>
 
-      {/* Years & Months Hierarchy Strip (NO Calendar Picker) */}
-      {yearGroups.length > 0 && (
+      {/* Years -> Months -> Days Hierarchy Strip */}
+      {yearGroups.length > 0 && viewMode === 'attended' && (
         <div className="bg-white dark:bg-slate-900 border border-amber-200/70 dark:border-slate-800 rounded-2xl p-4 shadow-xs space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <h3 className="text-sm font-bold text-[#0E2A47] dark:text-slate-100">
-              ملخص السنين والشهور
+              تصفية حسب السنة والشهر واليوم
             </h3>
             <div className="flex flex-wrap items-center gap-1.5">
               <button
@@ -376,14 +461,14 @@ export const AttendanceArchiveView: React.FC = () => {
           <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-2.5">
             <button
               type="button"
-              onClick={() => setSelectedMonthKey('all')}
+              onClick={() => handleSelectMonth('all')}
               className={`p-3 rounded-xl border text-start transition-all cursor-pointer ${
                 selectedMonthKey === 'all'
                   ? 'bg-[#0E2A47] text-white border-[#0E2A47] shadow-xs'
                   : 'bg-[#FCF9F2] dark:bg-slate-950 border-amber-200/70 dark:border-slate-800 hover:border-[#C99B3B]'
               }`}
             >
-              <p className="text-xs font-bold">كل الشهور والأيام</p>
+              <p className="text-xs font-bold">كل الشهور</p>
               <p
                 className={`text-[11px] mt-1 tabular-nums ${
                   selectedMonthKey === 'all' ? 'text-[#F2D17B]' : 'text-slate-500'
@@ -392,11 +477,11 @@ export const AttendanceArchiveView: React.FC = () => {
                 <span className="font-mono font-bold">
                   {availableMonths.reduce((s, m) => s + m.dates.length, 0)}
                 </span>{' '}
-                يوم ·{' '}
+                أيام ·{' '}
                 <span className="font-mono font-bold">
                   {availableMonths.reduce((s, m) => s + m.totalCheckins, 0)}
                 </span>{' '}
-                ✔
+                حضور
               </p>
             </button>
 
@@ -406,7 +491,7 @@ export const AttendanceArchiveView: React.FC = () => {
                 <button
                   key={mg.monthKey}
                   type="button"
-                  onClick={() => setSelectedMonthKey(mg.monthKey)}
+                  onClick={() => handleSelectMonth(mg.monthKey)}
                   className={`p-3 rounded-xl border text-start transition-all cursor-pointer ${
                     isSelected
                       ? 'bg-emerald-700 text-white border-emerald-700 shadow-xs'
@@ -420,16 +505,54 @@ export const AttendanceArchiveView: React.FC = () => {
                     }`}
                   >
                     <span className="font-mono font-bold">{mg.dates.length}</span> أيام ·{' '}
-                    <span className="font-mono font-bold">{mg.totalCheckins}</span> ✔
+                    <span className="font-mono font-bold">{mg.totalCheckins}</span> حضور
                   </p>
                 </button>
               );
             })}
           </div>
+
+          {/* Individual Days Strip */}
+          {visibleDates.length > 0 && (
+            <div className="pt-2 border-t border-slate-100 dark:border-slate-800 flex flex-wrap items-center gap-2">
+              <span className="text-xs font-bold text-slate-500 dark:text-slate-400 flex items-center gap-1">
+                <Calendar className="w-3.5 h-3.5 text-[#C99B3B]" aria-hidden="true" />
+                <span>أيام الحضور:</span>
+              </span>
+              <button
+                type="button"
+                onClick={() => setSelectedDate('all')}
+                className={`px-2.5 py-1 text-xs font-bold rounded-lg transition-all cursor-pointer ${
+                  selectedDate === 'all'
+                    ? 'bg-[#0E2A47] text-white'
+                    : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-amber-50'
+                }`}
+              >
+                كل الأيام ({visibleDates.length})
+              </button>
+              {visibleDates.map((dateUTC) => {
+                const isDaySelected = selectedDate === dateUTC;
+                return (
+                  <button
+                    key={dateUTC}
+                    type="button"
+                    onClick={() => setSelectedDate(dateUTC)}
+                    className={`px-2.5 py-1 text-xs font-bold rounded-lg transition-all cursor-pointer tabular-nums ${
+                      isDaySelected
+                        ? 'bg-[#C99B3B] text-[#0E2A47] shadow-xs'
+                        : 'bg-[#FCF9F2] dark:bg-slate-950 text-[#0E2A47] dark:text-slate-200 border border-amber-200/80 dark:border-slate-700 hover:border-[#C99B3B]'
+                    }`}
+                  >
+                    <span className="font-mono">{dateUTC}</span> ({dayCountMap.get(dateUTC) ?? 0})
+                  </button>
+                );
+              })}
+            </div>
+          )}
         </div>
       )}
 
-      {/* Search & Sector Toolbar (NO Calendar Filter) */}
+      {/* Search, View Mode & Sector Toolbar */}
       <div className="bg-white dark:bg-slate-900 border border-amber-200/70 dark:border-slate-800 rounded-2xl p-4 shadow-xs flex flex-wrap items-center justify-between gap-3">
         <div className="relative flex-1 min-w-[230px]">
           <Search
@@ -457,6 +580,32 @@ export const AttendanceArchiveView: React.FC = () => {
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          {/* Primary Attendance vs Never-Attended Filter */}
+          <div className="flex items-center gap-1 p-1 bg-slate-100 dark:bg-slate-800 rounded-xl">
+            <button
+              type="button"
+              onClick={() => setViewMode('attended')}
+              className={`px-3 py-1.5 text-xs font-bold rounded-lg transition-colors cursor-pointer whitespace-nowrap ${
+                viewMode === 'attended'
+                  ? 'bg-emerald-600 text-white shadow-xs'
+                  : 'text-slate-600 dark:text-slate-300 hover:text-[#0E2A47]'
+              }`}
+            >
+              الحاضرون المسجلون ({attendedRows.length})
+            </button>
+            <button
+              type="button"
+              onClick={() => setViewMode('never_attended')}
+              className={`px-3 py-1.5 text-xs font-bold rounded-lg transition-colors cursor-pointer whitespace-nowrap ${
+                viewMode === 'never_attended'
+                  ? 'bg-rose-700 text-white shadow-xs'
+                  : 'text-slate-600 dark:text-slate-300 hover:text-rose-700'
+              }`}
+            >
+              لم يحضروا أبداً ({neverAttendedMembers.length})
+            </button>
+          </div>
+
           <div className="flex items-center gap-1 p-1 bg-slate-100 dark:bg-slate-800 rounded-xl">
             {(
               [
@@ -479,51 +628,147 @@ export const AttendanceArchiveView: React.FC = () => {
               </button>
             ))}
           </div>
-
-          <button
-            type="button"
-            onClick={() => setOnlyAttendees((prev) => !prev)}
-            className={`px-3 py-1.5 text-xs font-bold rounded-xl border transition-colors cursor-pointer whitespace-nowrap ${
-              onlyAttendees
-                ? 'bg-emerald-600 text-white border-emerald-600'
-                : 'bg-white dark:bg-slate-950 text-slate-700 dark:text-slate-300 border-slate-300 dark:border-slate-700 hover:bg-emerald-50'
-            }`}
-          >
-            {onlyAttendees ? 'عرض الحاضرين فقط (✔)' : 'إظهار الحاضرين فقط'}
-          </button>
         </div>
       </div>
 
-      {/* Full Attendance Matrix Table */}
+      {/* Main Data Table */}
       <div className="bg-white dark:bg-slate-900 border border-amber-200/70 dark:border-slate-800 rounded-2xl shadow-sm overflow-hidden">
         <div className="px-4 py-2.5 bg-amber-50/50 dark:bg-slate-950/60 border-b border-amber-200/50 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600 dark:text-slate-400">
           <span className="flex items-center gap-2">
             <FileSpreadsheet className="w-4 h-4 text-[#C99B3B] shrink-0" aria-hidden="true" />
             <span>
-              يقرأ الاستيراد جميع أوراق الشهور (مثل أكتوبر ونوفمبر) ويضع علامة (✔) في نفس التاريخ
-              الموجود بأول كل عمود — ويمكنك الضغط على أي خلية لتعديل الحضور فوراً.
+              {viewMode === 'never_attended'
+                ? 'المخدومون الذين لا يوجد لهم أي سجل حضور مسجل في بيانات سجل الحضور حتى الآن.'
+                : 'يظهر كل مخدوم حاضر مع تاريخ الحضور المسجل وبيانات التواصل (بدون علامة صح).'}
             </span>
           </span>
           <span className="tabular-nums font-bold text-[#0E2A47] dark:text-amber-300">
-            <span className="font-mono">{displayedMembers.length}</span> مخدوم ·{' '}
-            <span className="font-mono">{visibleDates.length}</span> تاريخ
+            {viewMode === 'never_attended' ? (
+              <>
+                <span className="font-mono">{neverAttendedMembers.length}</span> مخدوم لم يحضر بعد
+              </>
+            ) : (
+              <>
+                <span className="font-mono">{attendedRows.length}</span> مخدوم حاضر ·{' '}
+                <span className="font-mono">
+                  {attendedRows.reduce((sum, r) => sum + r.records.length, 0)}
+                </span>{' '}
+                تسجيل
+              </>
+            )}
           </span>
         </div>
 
-        {visibleDates.length === 0 ? (
+        {viewMode === 'never_attended' ? (
+          neverAttendedMembers.length === 0 ? (
+            <div className="p-10 text-center text-sm font-semibold text-slate-500 dark:text-slate-400">
+              جميع المخدومين المطابقين للبحث لديهم سجل حضور مسجل بالفعل.
+            </div>
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="w-full text-sm border-collapse">
+                <thead>
+                  <tr className="bg-[#0E2A47] text-white text-xs font-bold">
+                    <th className="py-3.5 px-4 text-start w-12">#</th>
+                    <th className="py-3.5 px-4 text-start">الاسم والقطاع</th>
+                    <th className="py-3.5 px-4 text-start">الحالة</th>
+                    <th className="py-3.5 px-4 text-start">رقم التليفون</th>
+                    <th className="py-3.5 px-4 text-end">التواصل</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                  {neverAttendedMembers.map((member, idx) => {
+                    const hasValidPhone = Boolean(member.phone && member.phone !== '—');
+                    return (
+                      <tr
+                        key={member.id}
+                        className="hover:bg-amber-50/30 dark:hover:bg-slate-800/40 transition-colors"
+                      >
+                        <td className="py-3 px-4 font-mono tabular-nums text-xs text-slate-400">
+                          {idx + 1}
+                        </td>
+                        <td className="py-3 px-4">
+                          <p className="font-bold text-[#0E2A47] dark:text-slate-100">
+                            {member.fullName}
+                          </p>
+                          <div className="flex flex-wrap items-center gap-1.5 mt-0.5">
+                            <span
+                              className={`px-2 py-0.5 rounded text-[10px] font-bold ${
+                                member.gender === 'male'
+                                  ? 'bg-indigo-100 text-indigo-800 dark:bg-indigo-950/60 dark:text-indigo-300'
+                                  : 'bg-rose-100 text-rose-800 dark:bg-rose-950/60 dark:text-rose-300'
+                              }`}
+                            >
+                              {member.gender === 'male' ? 'شباب' : 'شابات'}
+                            </span>
+                            {member.stage && (
+                              <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                                {member.stage}
+                              </span>
+                            )}
+                          </div>
+                        </td>
+                        <td className="py-3 px-4 whitespace-nowrap">
+                          <span className="inline-flex items-center px-2.5 py-1 rounded-lg text-xs font-bold bg-rose-100 text-rose-800 dark:bg-rose-950/60 dark:text-rose-300">
+                            لم يحضر بعد
+                          </span>
+                        </td>
+                        <td className="py-3 px-4 font-mono tabular-nums text-xs text-slate-700 dark:text-slate-300 whitespace-nowrap">
+                          {member.phone || '—'}
+                        </td>
+                        <td className="py-3 px-4">
+                          <div className="flex items-center justify-end gap-1.5 flex-wrap">
+                            {hasValidPhone ? (
+                              <>
+                                <a
+                                  href={`tel:${member.phone}`}
+                                  aria-label={`اتصال بـ ${member.fullName}`}
+                                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 hover:bg-indigo-100 text-xs font-bold transition-colors whitespace-nowrap"
+                                >
+                                  <Phone className="w-3.5 h-3.5" aria-hidden="true" />
+                                  <span>اتصال</span>
+                                </a>
+                                <a
+                                  href={buildWhatsAppUrl(
+                                    member.phone,
+                                    `سلام ونعمة يا ${member.fullName.split(' ')[0]}، بنطمن عليك ونتمنى نشوفك معانا في أسرة القديس أغسطينوس.`
+                                  )}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  aria-label={`واتساب ${member.fullName}`}
+                                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#25D366]/15 dark:bg-[#25D366]/20 text-[#128C7E] dark:text-[#4ADE80] hover:bg-[#25D366]/25 text-xs font-bold transition-colors whitespace-nowrap"
+                                >
+                                  <WhatsAppIcon className="w-3.5 h-3.5 shrink-0" />
+                                  <span>واتساب</span>
+                                </a>
+                              </>
+                            ) : (
+                              <span className="text-xs text-slate-400">بدون رقم</span>
+                            )}
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )
+        ) : attendanceRecords.length === 0 ? (
           <div className="p-10 text-center space-y-4">
             <div className="mx-auto w-14 h-14 rounded-2xl bg-amber-50 dark:bg-slate-800 text-[#C99B3B] flex items-center justify-center">
               <FileSpreadsheet className="w-7 h-7" aria-hidden="true" />
             </div>
             <div className="space-y-1.5 max-w-lg mx-auto">
               <h3 className="text-base font-bold text-[#0E2A47] dark:text-slate-100">
-                لا توجد تواريخ حضور مسجلة في السجل حتى الآن
+                لا توجد سجلات حضور مسجلة حتى الآن
               </h3>
               <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
-                قم برفع ملف سجل الحضور (ملف Excel بصيغة <span className="font-mono">.xlsx</span> أو
-                ملفات الشهور بصيغة <span className="font-mono">.csv</span> أو{' '}
-                <span className="font-mono">sheet002.htm / sheet003.htm</span>) لاستيراد جميع
-                المخدومين الذين عليهم علامة (✔) تلقائياً في نفس التاريخ بأول العمود.
+                قم برفع ملف سجل الحضور بصيغة <span className="font-mono">.html / .htm</span> (أوراق
+                الشهور مثل <span className="font-mono">sheet002.htm</span> و{' '}
+                <span className="font-mono">sheet003.htm</span>) أو ملف Excel الأصلي (
+                <span className="font-mono">.xlsx</span>) لاستيراد الأسماء الحاضرة تلقائياً بتواريخها
+                وأرقام التواصل.
               </p>
             </div>
             <button
@@ -532,158 +777,144 @@ export const AttendanceArchiveView: React.FC = () => {
               className="inline-flex items-center gap-2 px-5 py-2.5 text-xs font-bold bg-[#C99B3B] hover:bg-[#D9AE4E] text-[#0E2A47] rounded-xl shadow-xs cursor-pointer"
             >
               <Upload className="w-4 h-4" aria-hidden="true" />
-              <span>استيراد سجل الحضور (✔) من Excel / CSV</span>
+              <span>استيراد سجل الحضور (HTML / Excel / CSV)</span>
             </button>
           </div>
-        ) : displayedMembers.length === 0 ? (
+        ) : attendedRows.length === 0 ? (
           <div className="p-10 text-center space-y-2">
             <p className="text-sm font-bold text-[#0E2A47] dark:text-slate-100">
-              لا توجد نتائج مطابقة للبحث أو الفلتر الحالي
+              لا توجد سجلات حضور مطابقة للبحث أو الفلتر الحالي
             </p>
             <button
               type="button"
               onClick={() => {
                 setSearch('');
                 setGenderFilter('all');
-                setOnlyAttendees(false);
+                setSelectedYear('all');
+                setSelectedMonthKey('all');
+                setSelectedDate('all');
               }}
               className="text-xs font-semibold text-indigo-700 dark:text-amber-300 hover:underline cursor-pointer"
             >
-              إعادة عرض جميع المخدومين
+              إعادة عرض جميع الحاضرين
             </button>
           </div>
         ) : (
           <div className="overflow-x-auto">
-            <table className="w-full text-xs border-collapse">
+            <table className="w-full text-sm border-collapse">
               <thead>
-                {/* Tier 1: Month & Year Group Headers */}
-                <tr className="bg-[#0E2A47] text-white border-b border-white/15">
-                  <th
-                    rowSpan={2}
-                    className="sticky start-0 z-20 bg-[#0E2A47] py-3 px-4 text-start font-bold min-w-[195px] border-e border-white/15"
-                  >
-                    اسم المخدوم
-                  </th>
-                  <th
-                    rowSpan={2}
-                    className="py-3 px-3 text-center font-bold whitespace-nowrap border-e border-white/15"
-                  >
-                    إجمالي (✔)
-                  </th>
-                  {visibleMonthGroups.map((mg) => (
-                    <th
-                      key={mg.monthKey}
-                      colSpan={mg.dates.length}
-                      className="py-2 px-3 text-center font-bold text-[#F2D17B] border-e border-white/15 whitespace-nowrap"
-                    >
-                      {mg.monthLabel}
-                    </th>
-                  ))}
-                </tr>
-
-                {/* Tier 2: Individual Date Columns */}
-                <tr className="bg-[#163B6B] text-blue-50 border-b border-amber-200/60">
-                  {visibleDates.map((dateUTC) => (
-                    <th
-                      key={dateUTC}
-                      className="py-2 px-2.5 text-center font-semibold border-e border-white/10 min-w-[96px] whitespace-nowrap"
-                    >
-                      <div className="font-mono tabular-nums text-[11px] font-bold text-white">
-                        {dateUTC}
-                      </div>
-                      <div className="text-[10px] text-blue-200 mt-0.5">
-                        {formatShortArabicDay(dateUTC)}
-                      </div>
-                    </th>
-                  ))}
+                <tr className="bg-[#0E2A47] text-white text-xs font-bold">
+                  <th className="py-3.5 px-4 text-start w-12">#</th>
+                  <th className="py-3.5 px-4 text-start">اسم المخدوم والبيانات</th>
+                  <th className="py-3.5 px-4 text-start">تاريخ الحضور المسجل</th>
+                  <th className="py-3.5 px-4 text-start">رقم التليفون</th>
+                  <th className="py-3.5 px-4 text-end">التواصل</th>
                 </tr>
               </thead>
-
               <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                {displayedMembers.map(({ member, count }) => (
-                  <tr
-                    key={member.id}
-                    className="hover:bg-amber-50/35 dark:hover:bg-slate-800/40 transition-colors"
-                  >
-                    <td className="sticky start-0 z-10 bg-white dark:bg-slate-900 py-2.5 px-4 border-e border-slate-200/70 dark:border-slate-800">
-                      <p className="font-bold text-[#0E2A47] dark:text-slate-100 text-xs sm:text-sm truncate max-w-[200px]">
-                        {member.fullName}
-                      </p>
-                      <span
-                        className={`text-[10px] font-semibold ${
-                          member.gender === 'male'
-                            ? 'text-indigo-700 dark:text-indigo-300'
-                            : 'text-rose-700 dark:text-rose-300'
-                        }`}
-                      >
-                        {member.gender === 'male' ? 'شباب' : 'شابات'}
-                      </span>
-                    </td>
-
-                    <td className="py-2.5 px-3 text-center border-e border-slate-100 dark:border-slate-800">
-                      <span
-                        className={`inline-flex items-center justify-center min-w-[28px] px-2 py-0.5 rounded-lg font-mono tabular-nums font-bold ${
-                          count > 0
-                            ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300'
-                            : 'bg-slate-100 text-slate-400 dark:bg-slate-800'
-                        }`}
-                      >
-                        {count}
-                      </span>
-                    </td>
-
-                    {visibleDates.map((dateUTC) => {
-                      const isPresent = attendanceSet.has(`${member.id}::${dateUTC}`);
-                      return (
-                        <td
-                          key={dateUTC}
-                          className="py-2 px-2 text-center border-e border-slate-100 dark:border-slate-800"
-                        >
-                          <button
-                            type="button"
-                            onClick={() => toggleAttendance(member.id, dateUTC)}
-                            aria-label={`${isPresent ? 'إلغاء حضور' : 'تسجيل حضور'} ${
-                              member.fullName
-                            } بتاريخ ${dateUTC}`}
-                            aria-pressed={isPresent}
-                            title={
-                              isPresent
-                                ? `حاضر بتاريخ ${dateUTC} — اضغط للإلغاء`
-                                : `تسجيل حضور بتاريخ ${dateUTC}`
-                            }
-                            className={`w-8 h-8 mx-auto rounded-lg flex items-center justify-center font-bold transition-all cursor-pointer ${
-                              isPresent
-                                ? 'bg-emerald-600 hover:bg-emerald-700 text-white shadow-xs text-sm'
-                                : 'bg-slate-50 hover:bg-amber-50 dark:bg-slate-800/60 dark:hover:bg-slate-700 text-slate-300 dark:text-slate-600'
+                {attendedRows.map(({ member, records }, idx) => {
+                  const hasValidPhone = Boolean(member.phone && member.phone !== '—');
+                  return (
+                    <tr
+                      key={member.id}
+                      className="hover:bg-amber-50/35 dark:hover:bg-slate-800/40 transition-colors"
+                    >
+                      <td className="py-3 px-4 font-mono tabular-nums text-xs text-slate-400 align-top">
+                        {idx + 1}
+                      </td>
+                      <td className="py-3 px-4 align-top">
+                        <p className="font-bold text-[#0E2A47] dark:text-slate-100">
+                          {member.fullName}
+                        </p>
+                        <div className="flex flex-wrap items-center gap-1.5 mt-1">
+                          <span
+                            className={`px-2 py-0.5 rounded text-[10px] font-bold ${
+                              member.gender === 'male'
+                                ? 'bg-indigo-100 text-indigo-800 dark:bg-indigo-950/60 dark:text-indigo-300'
+                                : 'bg-rose-100 text-rose-800 dark:bg-rose-950/60 dark:text-rose-300'
                             }`}
                           >
-                            {isPresent ? '✔' : '—'}
-                          </button>
-                        </td>
-                      );
-                    })}
-                  </tr>
-                ))}
-              </tbody>
+                            {member.gender === 'male' ? 'شباب' : 'شابات'}
+                          </span>
+                          {member.stage && (
+                            <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                              {member.stage}
+                            </span>
+                          )}
+                          <span className="text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+                            ({records.length} {records.length === 1 ? 'مرة' : 'مرات'})
+                          </span>
+                        </div>
+                      </td>
 
-              <tfoot>
-                <tr className="bg-amber-50/90 dark:bg-slate-950 border-t-2 border-amber-300/80 dark:border-slate-700 font-bold">
-                  <td className="sticky start-0 z-10 bg-amber-50 dark:bg-slate-950 py-3 px-4 text-[#0E2A47] dark:text-amber-200 border-e border-amber-200/70 dark:border-slate-800">
-                    إجمالي الحضور اليومي (✔)
-                  </td>
-                  <td className="py-3 px-3 text-center font-mono tabular-nums text-emerald-700 dark:text-emerald-400 border-e border-amber-200/70 dark:border-slate-800">
-                    {displayedMembers.reduce((sum, r) => sum + r.count, 0)}
-                  </td>
-                  {visibleDates.map((dateUTC) => (
-                    <td
-                      key={dateUTC}
-                      className="py-3 px-2 text-center font-mono tabular-nums text-[#0E2A47] dark:text-amber-300 border-e border-amber-200/50 dark:border-slate-800"
-                    >
-                      {dailyTotals.get(dateUTC) ?? 0}
-                    </td>
-                  ))}
-                </tr>
-              </tfoot>
+                      <td className="py-3 px-4 align-top">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          {records.map((rec) => (
+                            <span
+                              key={rec.id}
+                              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#FCF9F2] dark:bg-slate-800 border border-amber-200/90 dark:border-slate-700 text-xs font-bold text-[#0E2A47] dark:text-amber-200 tabular-nums"
+                            >
+                              <Calendar
+                                className="w-3 h-3 text-[#C99B3B] shrink-0"
+                                aria-hidden="true"
+                              />
+                              <span className="font-mono">{rec.dateUTC}</span>
+                              <span className="text-[10px] font-medium text-slate-500 dark:text-slate-400">
+                                ({formatShortArabicDay(rec.dateUTC)})
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => deleteAttendanceRecord(rec.id)}
+                                aria-label={`حذف حضور ${member.fullName} بتاريخ ${rec.dateUTC}`}
+                                title="حذف هذا التاريخ"
+                                className="text-slate-400 hover:text-red-600 transition-colors cursor-pointer"
+                              >
+                                <Trash2 className="w-3 h-3" aria-hidden="true" />
+                              </button>
+                            </span>
+                          ))}
+                        </div>
+                      </td>
+
+                      <td className="py-3 px-4 font-mono tabular-nums text-xs text-slate-700 dark:text-slate-300 whitespace-nowrap align-top">
+                        {member.phone || '—'}
+                      </td>
+
+                      <td className="py-3 px-4 align-top">
+                        <div className="flex items-center justify-end gap-1.5 flex-wrap">
+                          {hasValidPhone ? (
+                            <>
+                              <a
+                                href={`tel:${member.phone}`}
+                                aria-label={`اتصال بـ ${member.fullName}`}
+                                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 hover:bg-indigo-100 text-xs font-bold transition-colors whitespace-nowrap"
+                              >
+                                <Phone className="w-3.5 h-3.5" aria-hidden="true" />
+                                <span>اتصال</span>
+                              </a>
+                              <a
+                                href={buildWhatsAppUrl(
+                                  member.phone,
+                                  `سلام ونعمة يا ${member.fullName.split(' ')[0]}، يسعدنا دايماً وجودك معانا في أسرة القديس أغسطينوس.`
+                                )}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                aria-label={`واتساب ${member.fullName}`}
+                                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#25D366]/15 dark:bg-[#25D366]/20 text-[#128C7E] dark:text-[#4ADE80] hover:bg-[#25D366]/25 text-xs font-bold transition-colors whitespace-nowrap"
+                              >
+                                <WhatsAppIcon className="w-3.5 h-3.5 shrink-0" />
+                                <span>واتساب</span>
+                              </a>
+                            </>
+                          ) : (
+                            <span className="text-xs text-slate-400">بدون رقم</span>
+                          )}
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
             </table>
           </div>
         )}

@@ -761,6 +761,23 @@ export function parseImportedMemberRows(
 
 export function decodeSpreadsheetText(buffer: ArrayBuffer): string {
   const bytes = new Uint8Array(buffer);
+  // Inspect ASCII header first for explicit Windows-1256 / Arabic Excel charset declarations
+  const probeLen = Math.min(bytes.length, 4096);
+  let asciiHead = '';
+  for (let i = 0; i < probeLen; i++) {
+    asciiHead += bytes[i] < 128 ? String.fromCharCode(bytes[i]) : ' ';
+  }
+  const declaredArabicWin =
+    /charset\s*=\s*["']?\s*(windows-1256|cp1256|iso-8859-6)/i.test(asciiHead);
+
+  if (declaredArabicWin) {
+    try {
+      return new TextDecoder('windows-1256').decode(bytes).replace(/^\uFEFF/, '');
+    } catch {
+      // fall through to utf-8
+    }
+  }
+
   const utf8 = new TextDecoder('utf-8', { fatal: false }).decode(bytes).replace(/^\uFEFF/, '');
   // If UTF-8 produced replacement characters, fall back to Windows-1256 (Arabic Excel ANSI)
   if (utf8.includes('\uFFFD')) {
@@ -822,8 +839,14 @@ export const ARABIC_MONTH_LABELS = [
   'ديسمبر',
 ];
 
+function toAsciiDigits(text: string): string {
+  return text
+    .replace(/[٠-٩]/g, (d) => String('٠١٢٣٤٥٦٧٨٩'.indexOf(d)))
+    .replace(/[۰-۹]/g, (d) => String('۰۱۲۳۴۵۶۷۸۹'.indexOf(d)));
+}
+
 function extractYearMonthHint(text: string): { year: number; month: number } | null {
-  const norm = normalizeArabic(text.replace(/\u00A0/g, ' '));
+  const norm = normalizeArabic(toAsciiDigits(text).replace(/\u00A0/g, ' '));
   const yearMatch = norm.match(/\b(20\d{2})\b/);
   if (!yearMatch) return null;
   const year = Number(yearMatch[1]);
@@ -850,13 +873,14 @@ export function extractDateFromHeaderCell(
     }
   }
 
+  const str = toAsciiDigits(String(raw))
+    .replace(/\u00A0/g, ' ')
+    .trim();
+  if (!str) return null;
+
   // Day-only number when sheet has a clear "أكتوبر 2026" hint
-  if (
-    sheetYearMonthHint &&
-    ((typeof raw === 'number' && Number.isInteger(raw) && raw >= 1 && raw <= 31) ||
-      (typeof raw === 'string' && /^\d{1,2}$/.test(raw.trim())))
-  ) {
-    const day = Number(String(raw).trim());
+  if (sheetYearMonthHint && /^\d{1,2}$/.test(str)) {
+    const day = Number(str);
     if (day >= 1 && day <= 31) {
       return `${sheetYearMonthHint.year}-${String(sheetYearMonthHint.month).padStart(
         2,
@@ -865,12 +889,7 @@ export function extractDateFromHeaderCell(
     }
   }
 
-  const str = String(raw)
-    .replace(/\u00A0/g, ' ')
-    .trim();
-  if (!str) return null;
-
-  // YYYY-MM-DD or YYYY/MM/DD anywhere inside the header cell
+  // YYYY-MM-DD or YYYY/MM/DD or YYYY.MM.DD anywhere inside the header cell
   const isoMatch = str.match(/\b(20\d{2})[/.-](\d{1,2})[/.-](\d{1,2})\b/);
   if (isoMatch) {
     const y = isoMatch[1];
@@ -881,7 +900,7 @@ export function extractDateFromHeaderCell(
     }
   }
 
-  // DD/MM/YYYY or MM/DD/YYYY anywhere inside header cell
+  // DD/MM/YYYY or DD.MM.YYYY or DD-MM-YYYY anywhere inside header cell
   const dmyMatch = str.match(/\b(\d{1,2})[/.-](\d{1,2})[/.-](20\d{2}|\d{2})\b/);
   if (dmyMatch) {
     const first = Number(dmyMatch[1]);
@@ -894,12 +913,33 @@ export function extractDateFromHeaderCell(
     if (second > 12 && first <= 12) {
       month = first;
       day = second;
-    } else if (sheetYearMonthHint && first === sheetYearMonthHint.month && second <= 31) {
+    } else if (
+      sheetYearMonthHint &&
+      first === sheetYearMonthHint.month &&
+      second <= 31 &&
+      second !== sheetYearMonthHint.month
+    ) {
       month = first;
       day = second;
     }
     if (month >= 1 && month <= 12 && day >= 1 && day <= 31) {
       return `${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+    }
+  }
+
+  // Inline Arabic month header: e.g. "13 أكتوبر 2026" or "13 اكتوبر" (with sheet year hint)
+  const normCell = normalizeArabic(str);
+  for (const [monthKey, monthNum] of Object.entries(ARABIC_MONTH_NAME_TO_NUM)) {
+    if (normCell.includes(monthKey)) {
+      const yearInCell = normCell.match(/\b(20\d{2})\b/);
+      const dayMatch = normCell.match(/\b(\d{1,2})\b/);
+      const resolvedYear = yearInCell ? Number(yearInCell[1]) : sheetYearMonthHint?.year;
+      if (dayMatch && resolvedYear) {
+        const day = Number(dayMatch[1]);
+        if (day >= 1 && day <= 31) {
+          return `${resolvedYear}-${String(monthNum).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+        }
+      }
     }
   }
 
@@ -1020,7 +1060,7 @@ export function parseAttendanceSheetMatrix(
       dateCols = candidateDates;
       break;
     }
-    // Also handle case where dates are on the row immediately above or below the الاسم header
+    // Also handle case where dates are on the row immediately BELOW the الاسم header
     if (candidateNameCol !== -1 && candidateDates.length === 0 && r + 1 < matrix.length) {
       const nextRow = matrix[r + 1];
       if (Array.isArray(nextRow)) {
@@ -1033,6 +1073,63 @@ export function parseAttendanceSheetMatrix(
           headerRowIndex = r + 1;
           nameCol = candidateNameCol;
           dateCols = nextDates;
+          break;
+        }
+      }
+    }
+
+    // Also handle case where dates are in the first cell ABOVE the الاسم header (row r - 1)
+    if (candidateNameCol !== -1 && candidateDates.length === 0 && r > 0) {
+      const prevRow = matrix[r - 1];
+      if (Array.isArray(prevRow)) {
+        const prevDates: { colIdx: number; dateUTC: string }[] = [];
+        prevRow.forEach((cell, idx) => {
+          const parsedDate = extractDateFromHeaderCell(cell, idx > 1 ? hint : null);
+          if (parsedDate) prevDates.push({ colIdx: idx, dateUTC: parsedDate });
+        });
+        if (prevDates.length > 0) {
+          headerRowIndex = r;
+          nameCol = candidateNameCol;
+          dateCols = prevDates;
+          break;
+        }
+      }
+    }
+  }
+
+  // Fallback: dates appear directly in row 0 (first cell of each column) without an explicit "الاسم" header
+  if (headerRowIndex === -1) {
+    for (let r = 0; r < Math.min(matrix.length, 6); r++) {
+      const row = matrix[r];
+      if (!Array.isArray(row)) continue;
+      const foundDates: { colIdx: number; dateUTC: string }[] = [];
+      row.forEach((cell, idx) => {
+        const parsedDate = extractDateFromHeaderCell(cell, idx > 1 ? hint : null);
+        if (parsedDate) foundDates.push({ colIdx: idx, dateUTC: parsedDate });
+      });
+      if (foundDates.length > 0) {
+        const dateColSet = new Set(foundDates.map((d) => d.colIdx));
+        const maxCols = Math.max(row.length, ...matrix.slice(r + 1, r + 15).map((rw) => rw.length));
+        let bestCol = -1;
+        let bestScore = 0;
+        for (let c = 0; c < maxCols; c++) {
+          if (dateColSet.has(c)) continue;
+          let score = 0;
+          for (let rr = r + 1; rr < Math.min(matrix.length, r + 20); rr++) {
+            const val = String(matrix[rr]?.[c] ?? '').trim();
+            if (/[\u0600-\u06FF]{2,}/.test(val) && !isAttendanceCheckmarkCell(val)) {
+              score += 1;
+            }
+          }
+          if (score > bestScore) {
+            bestScore = score;
+            bestCol = c;
+          }
+        }
+        if (bestCol !== -1) {
+          headerRowIndex = r;
+          nameCol = bestCol;
+          dateCols = foundDates;
           break;
         }
       }
@@ -1079,6 +1176,186 @@ export function parseAttendanceSheetMatrix(
     hits,
     datesFound: Array.from(new Set(dateCols.map((d) => d.dateUTC))).sort(),
   };
+}
+
+function decodeHtmlEntitiesBasic(str: string): string {
+  return str
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#x([0-9a-f]+);/gi, (_, hex) => String.fromCodePoint(parseInt(hex, 16)))
+    .replace(/&#(\d+);/g, (_, dec) => String.fromCodePoint(Number(dec)));
+}
+
+/**
+ * Extracts every HTML <table> into a clean 2D matrix (handling colspan, rowspan,
+ * HTML checkmark entities &#10004;, and Wingdings checkmarks).
+ * Works seamlessly in both browsers (DOMParser) and Node unit tests.
+ */
+export function parseHtmlTablesToMatrices(html: string): string[][][] {
+  if (!html || !/<table[\s>]/i.test(html)) return [];
+
+  if (typeof DOMParser !== 'undefined') {
+    const doc = new DOMParser().parseFromString(html, 'text/html');
+    const tables = Array.from(doc.querySelectorAll('table'));
+    const matrices: string[][][] = [];
+
+    for (const table of tables) {
+      const grid: string[][] = [];
+      const rows = Array.from(table.querySelectorAll('tr'));
+      rows.forEach((tr, rowIdx) => {
+        if (!grid[rowIdx]) grid[rowIdx] = [];
+        let colIdx = 0;
+        const cells = Array.from(tr.children).filter(
+          (el) => el.tagName === 'TD' || el.tagName === 'TH'
+        );
+        for (const cell of cells) {
+          while (grid[rowIdx][colIdx] !== undefined) colIdx += 1;
+          const colspan = Math.max(1, Number(cell.getAttribute('colspan')) || 1);
+          const rowspan = Math.max(1, Number(cell.getAttribute('rowspan')) || 1);
+          let text = (cell.textContent ?? '').replace(/\u00A0/g, ' ').replace(/\s+/g, ' ').trim();
+          const styleAttr = (cell.getAttribute('style') ?? '') + ' ' + cell.innerHTML;
+          if (
+            /wingdings|webdings|marlett/i.test(styleAttr) &&
+            (text === 'ü' || text === 'a' || text === 'P' || text === 'þ')
+          ) {
+            text = '✔';
+          }
+          for (let r = 0; r < rowspan; r++) {
+            if (!grid[rowIdx + r]) grid[rowIdx + r] = [];
+            for (let c = 0; c < colspan; c++) {
+              grid[rowIdx + r][colIdx + c] = r === 0 && c === 0 ? text : '';
+            }
+          }
+          colIdx += colspan;
+        }
+      });
+      if (grid.length > 0) matrices.push(grid);
+    }
+    return matrices;
+  }
+
+  // Lightweight fallback for Node.js environments without DOMParser
+  const matrices: string[][][] = [];
+  const tableMatches = html.match(/<table\b[\s\S]*?<\/table>/gi) ?? [];
+  for (const tableHtml of tableMatches) {
+    const grid: string[][] = [];
+    const trMatches = tableHtml.match(/<tr\b[\s\S]*?<\/tr>/gi) ?? [];
+    trMatches.forEach((trHtml, rowIdx) => {
+      if (!grid[rowIdx]) grid[rowIdx] = [];
+      let colIdx = 0;
+      const cellRegex = /<(td|th)\b([^>]*)>([\s\S]*?)<\/\1>/gi;
+      let match: RegExpExecArray | null;
+      while ((match = cellRegex.exec(trHtml)) !== null) {
+        while (grid[rowIdx][colIdx] !== undefined) colIdx += 1;
+        const attrs = match[2] ?? '';
+        const inner = match[3] ?? '';
+        const colspan = Math.max(1, Number(attrs.match(/colspan\s*=\s*["']?(\d+)/i)?.[1]) || 1);
+        const rowspan = Math.max(1, Number(attrs.match(/rowspan\s*=\s*["']?(\d+)/i)?.[1]) || 1);
+        let text = decodeHtmlEntitiesBasic(inner.replace(/<[^>]+>/g, ' '))
+          .replace(/\u00A0/g, ' ')
+          .replace(/\s+/g, ' ')
+          .trim();
+        if (
+          /wingdings|webdings|marlett/i.test(attrs + ' ' + inner) &&
+          (text === 'ü' || text === 'a' || text === 'P' || text === 'þ')
+        ) {
+          text = '✔';
+        }
+        for (let r = 0; r < rowspan; r++) {
+          if (!grid[rowIdx + r]) grid[rowIdx + r] = [];
+          for (let c = 0; c < colspan; c++) {
+            grid[rowIdx + r][colIdx + c] = r === 0 && c === 0 ? text : '';
+          }
+        }
+        colIdx += colspan;
+      }
+    });
+    if (grid.length > 0) matrices.push(grid);
+  }
+  return matrices;
+}
+
+export interface ParsedAttendanceHtmlResult {
+  hits: ParsedAttendanceHit[];
+  datesFound: string[];
+  isFramesetShell: boolean;
+  referencedSheets: string[];
+}
+
+/**
+ * Parses an uploaded HTML / HTM / MHT attendance file:
+ * - Detects Excel Frameset shell files (which only point to sheet002.htm / sheet003.htm).
+ * - Extracts all HTML tables and reads ONLY rows with ✔ checkmarks under each column's header date.
+ */
+export function parseAttendanceHtmlDocument(
+  htmlText: string,
+  filenameHint = ''
+): ParsedAttendanceHtmlResult {
+  const hasTable = /<table[\s>]/i.test(htmlText);
+  const hasFrameset = /<frameset[\s>]/i.test(htmlText);
+
+  if (hasFrameset && !hasTable) {
+    const refs: string[] = [];
+    const nameRegex = /<x:Name>([^<]+)<\/x:Name>[\s\S]*?<x:WorksheetSource\s+HRef="([^"]+)"/gi;
+    let m: RegExpExecArray | null;
+    while ((m = nameRegex.exec(htmlText)) !== null) {
+      const sheetLabel = m[1].trim();
+      const filePart = decodeURIComponent(m[2].split('/').pop() ?? m[2]);
+      refs.push(`${filePart} (${sheetLabel})`);
+    }
+    return {
+      hits: [],
+      datesFound: [],
+      isFramesetShell: true,
+      referencedSheets: refs,
+    };
+  }
+
+  // Extract optional title/heading month-year hint
+  const titleMatch = htmlText.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+  const combinedHint = `${filenameHint} ${titleMatch ? decodeHtmlEntitiesBasic(titleMatch[1]) : ''}`;
+
+  const matrices = parseHtmlTablesToMatrices(htmlText);
+  const allHits: ParsedAttendanceHit[] = [];
+  const allDates = new Set<string>();
+  const seenKey = new Set<string>();
+
+  for (const matrix of matrices) {
+    const parsed = parseAttendanceSheetMatrix(matrix, combinedHint);
+    for (const d of parsed.datesFound) allDates.add(d);
+    for (const hit of parsed.hits) {
+      const k = `${normalizeArabic(hit.memberName)}::${hit.dateUTC}`;
+      if (!seenKey.has(k)) {
+        seenKey.add(k);
+        allHits.push(hit);
+      }
+    }
+  }
+
+  return {
+    hits: allHits,
+    datesFound: Array.from(allDates).sort(),
+    isFramesetShell: false,
+    referencedSheets: [],
+  };
+}
+
+/**
+ * Returns the latest recorded meeting date (YYYY-MM-DD) in attendanceRecords,
+ * or null if no attendance has been recorded yet.
+ */
+export function getLatestAttendanceDate(records: AttendanceRecord[]): string | null {
+  let latest: string | null = null;
+  for (const r of records) {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(r.dateUTC)) continue;
+    if (!latest || r.dateUTC > latest) {
+      latest = r.dateUTC;
+    }
+  }
+  return latest;
 }
 
 export interface MonthAttendanceGroup {
