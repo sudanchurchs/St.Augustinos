@@ -113,7 +113,7 @@ export const InteractiveCalendarPopover: React.FC<InteractiveCalendarPopoverProp
         }`}
       >
         <CalendarIcon className="w-4 h-4 text-[#E6B84C] shrink-0" aria-hidden="true" />
-        <span>التاريخ (UTC):</span>
+        <span>التاريخ (مصر):</span>
         <span className="font-mono tabular-nums">{selectedDate}</span>
         {isToday && (
           <span className="text-[11px] text-[#F5D37D] font-bold">· اليوم</span>
@@ -232,7 +232,7 @@ export const InteractiveCalendarPopover: React.FC<InteractiveCalendarPopoverProp
               }}
               className="text-indigo-700 dark:text-amber-400 font-semibold hover:underline"
             >
-              العودة لتاريخ اليوم (UTC)
+              العودة لتاريخ اليوم (مصر)
             </button>
             <span className="text-[11px] text-emerald-700 dark:text-emerald-400">
               ● يوجد حضور

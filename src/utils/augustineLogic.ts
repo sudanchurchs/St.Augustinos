@@ -2,6 +2,7 @@ import type {
   AbsenceDurationUnit,
   AssignmentPeriodType,
   AttendanceRecord,
+  CloudSyncConfig,
   Gender,
   Member,
   SpecialVisitationAssignment,
@@ -20,18 +21,70 @@ export function safeParseJson<T>(raw: string | null, fallback: T): T {
   }
 }
 
+export const EGYPT_TIMEZONE = 'Africa/Cairo';
+
+/**
+ * Returns the exact current date (YYYY-MM-DD) in Egypt timezone (Africa/Cairo),
+ * accounting accurately for UTC+2 / DST transitions.
+ */
+export function getCurrentEgyptDate(now: Date = new Date()): string {
+  try {
+    const parts = new Intl.DateTimeFormat('en-CA', {
+      timeZone: EGYPT_TIMEZONE,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).formatToParts(now);
+    const y = parts.find((p) => p.type === 'year')?.value;
+    const m = parts.find((p) => p.type === 'month')?.value;
+    const d = parts.find((p) => p.type === 'day')?.value;
+    if (y && m && d) {
+      return `${y}-${m}-${d}`;
+    }
+  } catch {
+    // Fallback to UTC+2 offset if Intl timezone data is unavailable
+  }
+  const cairoMs = now.getTime() + 2 * 60 * 60 * 1000;
+  return new Date(cairoMs).toISOString().split('T')[0];
+}
+
+/**
+ * Alias kept for backward compatibility — always returns live Egypt (Africa/Cairo) date YYYY-MM-DD.
+ */
 export function getCurrentUTCDate(now: Date = new Date()): string {
-  return now.toISOString().split('T')[0];
+  return getCurrentEgyptDate(now);
+}
+
+/**
+ * Returns the live second-accurate wall-clock time in Egypt (Africa/Cairo), e.g. "12:08:42 ص".
+ */
+export function getCurrentEgyptTime(now: Date = new Date()): string {
+  try {
+    return new Intl.DateTimeFormat('ar-EG', {
+      timeZone: EGYPT_TIMEZONE,
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hour12: true,
+      numberingSystem: 'latn',
+    }).format(now);
+  } catch {
+    const cairoMs = now.getTime() + 2 * 60 * 60 * 1000;
+    return new Date(cairoMs).toISOString().slice(11, 19);
+  }
 }
 
 export function formatTimeFromUTC(iso: string): string {
   try {
     const d = new Date(iso);
     if (Number.isNaN(d.getTime())) return '';
-    return d.toLocaleTimeString('ar-EG', {
+    return new Intl.DateTimeFormat('ar-EG', {
+      timeZone: EGYPT_TIMEZONE,
       hour: '2-digit',
       minute: '2-digit',
-    });
+      hour12: true,
+      numberingSystem: 'latn',
+    }).format(d);
   } catch {
     return '';
   }
@@ -1154,6 +1207,123 @@ export interface AbsenteeSummary {
   weeksAbsent: number | null;
 }
 
+export type AbsencePresetFilter =
+  | '1w'
+  | '2w'
+  | '3w'
+  | '1m'
+  | '2m'
+  | 'never_attended'
+  | 'custom';
+
+export interface AbsenceDayRange {
+  minDays: number;
+  maxDaysExclusive: number;
+}
+
+/**
+ * Returns the exact mutually-exclusive [minDays, maxDaysExclusive) window for a
+ * custom amount + unit so members only appear in the exact duration they match.
+ * Aligned to weekly meetings:
+ * - 1 week = 7..13 days, 2 weeks = 14..20 days, 3 weeks = 21..27 days
+ * - 1 month = 28..55 days (4 weekly meetings, e.g. attended 3.11 -> absent on 1.12 = 28 days)
+ * - 2 months = 56..83 days, 3 months = 84..119 days, 4+ months = [n*30, (n+1)*30)
+ */
+export function getExactAbsenceDayRange(
+  amount: number,
+  unit: AbsenceDurationUnit
+): AbsenceDayRange {
+  const n = Math.max(1, Math.floor(Number.isFinite(amount) ? amount : 1));
+  switch (unit) {
+    case 'day':
+      return { minDays: n, maxDaysExclusive: n + 1 };
+    case 'week':
+      return { minDays: n * 7, maxDaysExclusive: (n + 1) * 7 };
+    case 'month':
+      if (n === 1) return { minDays: 28, maxDaysExclusive: 56 };
+      if (n === 2) return { minDays: 56, maxDaysExclusive: 84 };
+      if (n === 3) return { minDays: 84, maxDaysExclusive: 120 };
+      return { minDays: n * 30, maxDaysExclusive: (n + 1) * 30 };
+    case 'year':
+      return { minDays: n * 365, maxDaysExclusive: (n + 1) * 365 };
+  }
+}
+
+export function getPresetAbsenceDayRange(
+  preset: Exclude<AbsencePresetFilter, 'never_attended' | 'custom'>
+): AbsenceDayRange {
+  switch (preset) {
+    case '1w':
+      return { minDays: 7, maxDaysExclusive: 14 };
+    case '2w':
+      return { minDays: 14, maxDaysExclusive: 21 };
+    case '3w':
+      return { minDays: 21, maxDaysExclusive: 28 };
+    case '1m':
+      return { minDays: 28, maxDaysExclusive: 56 };
+    case '2m':
+      return { minDays: 56, maxDaysExclusive: 84 };
+  }
+}
+
+/**
+ * Strictly filters members by exact non-overlapping absence bucket:
+ * - Never-attended members (no attendance record ever) ONLY appear in 'never_attended'.
+ * - Attended members ONLY appear in the exact duration bucket matching their absence days.
+ */
+export function filterMembersByExactAbsenceBucket(
+  members: Member[],
+  records: AttendanceRecord[],
+  filter:
+    | { mode: 'never_attended' }
+    | { mode: '1w' | '2w' | '3w' | '1m' | '2m' }
+    | { mode: 'custom'; amount: number; unit: AbsenceDurationUnit },
+  todayUTC: string = getCurrentUTCDate()
+): AbsenteeSummary[] {
+  const results: AbsenteeSummary[] = [];
+
+  if (filter.mode === 'never_attended') {
+    for (const member of members) {
+      const { lastDateUTC } = getMemberAttendanceSummary(member.id, records);
+      if (lastDateUTC === null) {
+        results.push({
+          member,
+          lastDateUTC: null,
+          daysAbsent: null,
+          weeksAbsent: null,
+        });
+      }
+    }
+    return results.sort((a, b) => a.member.fullName.localeCompare(b.member.fullName, 'ar'));
+  }
+
+  const range =
+    filter.mode === 'custom'
+      ? getExactAbsenceDayRange(filter.amount, filter.unit)
+      : getPresetAbsenceDayRange(filter.mode);
+
+  for (const member of members) {
+    const { lastDateUTC } = getMemberAttendanceSummary(member.id, records);
+    const daysAbsent = getDaysSinceLastAttendance(member.id, records, todayUTC);
+    if (daysAbsent === null) continue;
+    if (daysAbsent >= range.minDays && daysAbsent < range.maxDaysExclusive) {
+      results.push({
+        member,
+        lastDateUTC,
+        daysAbsent,
+        weeksAbsent: Math.floor(daysAbsent / 7),
+      });
+    }
+  }
+
+  return results.sort((a, b) => {
+    const scoreA = a.daysAbsent ?? 0;
+    const scoreB = b.daysAbsent ?? 0;
+    if (scoreB !== scoreA) return scoreB - scoreA;
+    return a.member.fullName.localeCompare(b.member.fullName, 'ar');
+  });
+}
+
 export function filterMembersByAbsenceDuration(
   members: Member[],
   records: AttendanceRecord[],
@@ -1166,21 +1336,21 @@ export function filterMembersByAbsenceDuration(
   for (const member of members) {
     const { lastDateUTC } = getMemberAttendanceSummary(member.id, records);
     const daysAbsent = getDaysSinceLastAttendance(member.id, records, todayUTC);
-    const matches = minDays === 0 || daysAbsent === null || daysAbsent >= minDays;
-    if (matches) {
+    // Exclude never-attended members from duration-based reports
+    if (daysAbsent === null) continue;
+    if (minDays === 0 || daysAbsent >= minDays) {
       results.push({
         member,
         lastDateUTC,
         daysAbsent,
-        weeksAbsent: daysAbsent !== null ? Math.floor(daysAbsent / 7) : null,
+        weeksAbsent: Math.floor(daysAbsent / 7),
       });
     }
   }
 
-  // Longest absence first (members with recorded history sorted descending, never-attended at top if filtering)
   return results.sort((a, b) => {
-    const scoreA = a.daysAbsent === null ? Number.MAX_SAFE_INTEGER : a.daysAbsent;
-    const scoreB = b.daysAbsent === null ? Number.MAX_SAFE_INTEGER : b.daysAbsent;
+    const scoreA = a.daysAbsent ?? 0;
+    const scoreB = b.daysAbsent ?? 0;
     if (scoreB !== scoreA) return scoreB - scoreA;
     return a.member.fullName.localeCompare(b.member.fullName, 'ar');
   });
@@ -1281,5 +1451,58 @@ export function sortMembersUnvisitedFirst<
     return a.fullName.localeCompare(b.fullName, 'ar');
   });
 }
+
+export const DEFAULT_CLOUD_WEB_APP_URL =
+  'https://script.google.com/macros/s/AKfycbwa52cb5kJIOhtEI2Us07KZYuT7JCK00jU5xUSkBATMt6pbTUPIq3j4qN3Un0Ujtm7A/exec';
+
+/**
+ * Resolves initial Google Sheets CloudSyncConfig.
+ * Ensures any fresh device or browser with a previously empty webAppUrl automatically
+ * connects to the default Apps Script database with Auto-Sync enabled.
+ */
+export function resolveInitialCloudSyncConfig(
+  stored: Partial<CloudSyncConfig> | null | undefined,
+  defaultUrl: string = DEFAULT_CLOUD_WEB_APP_URL
+): CloudSyncConfig {
+  const storedUrl = typeof stored?.webAppUrl === 'string' ? stored.webAppUrl.trim() : '';
+  if (!storedUrl) {
+    return {
+      webAppUrl: defaultUrl,
+      autoSync: true,
+      lastSyncedAtUTC: stored?.lastSyncedAtUTC,
+    };
+  }
+  return {
+    webAppUrl: storedUrl,
+    autoSync: typeof stored?.autoSync === 'boolean' ? stored.autoSync : true,
+    lastSyncedAtUTC: stored?.lastSyncedAtUTC,
+  };
+}
+
+/**
+ * Validates and extracts the persisted app state snapshot returned by Apps Script doGet().
+ * Returns `null` when the sheet is brand new and has not been seeded yet (`{ ok: true, data: null }`),
+ * returns the payload object when populated, and throws on `{ ok: false }` or invalid responses.
+ */
+export function extractCloudPayload(responseJson: unknown): Record<string, unknown> | null {
+  if (!responseJson || typeof responseJson !== 'object') {
+    throw new Error('Invalid cloud response');
+  }
+  const envelope = responseJson as Record<string, unknown>;
+  if (envelope.ok === false) {
+    throw new Error(typeof envelope.error === 'string' ? envelope.error : 'Apps Script error');
+  }
+  if ('data' in envelope) {
+    if (envelope.data === null || envelope.data === undefined) {
+      return null;
+    }
+    if (typeof envelope.data === 'object' && !Array.isArray(envelope.data)) {
+      return envelope.data as Record<string, unknown>;
+    }
+    throw new Error('Malformed cloud data payload');
+  }
+  return envelope;
+}
+
 
 

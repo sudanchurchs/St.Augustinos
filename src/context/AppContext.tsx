@@ -1,4 +1,4 @@
-import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import {
   INITIAL_ASSIGNMENTS,
   INITIAL_ATTENDANCE,
@@ -24,12 +24,16 @@ import type {
 } from '../types/app';
 import {
   autoDistributeVisitation,
+  DEFAULT_CLOUD_WEB_APP_URL,
+  extractCloudPayload,
   getAllowedTabsForUser,
-  getCurrentUTCDate,
+  getCurrentEgyptDate,
+  getCurrentEgyptTime,
   normalizeArabic,
   normalizeImportedGender,
   type ParsedAttendanceHit,
   resetVisitationCycle,
+  resolveInitialCloudSyncConfig,
   safeParseJson,
   selectMembersForSpecialAssignment,
   toggleMemberAttendance,
@@ -51,6 +55,7 @@ const STORAGE_KEYS = {
 
 interface AppContextValue {
   todayUTC: string;
+  currentEgyptTime: string;
   theme: ThemeMode;
   toggleTheme: () => void;
   users: UserAccount[];
@@ -129,10 +134,11 @@ interface AppContextValue {
     text: string
   ) => boolean;
   toggleNoteReviewed: (noteId: string) => void;
-  // Cloud Sync
+  // Cloud Sync (Google Sheets + Apps Script)
   cloudSync: CloudSyncConfig;
   updateCloudSync: (cfg: Partial<CloudSyncConfig>) => void;
-  syncNowToCloud: () => Promise<boolean>;
+  syncNowToCloud: (silent?: boolean) => Promise<boolean>;
+  loadFromCloud: (silent?: boolean) => Promise<boolean>;
   // Toasts
   toasts: ToastMessage[];
   pushToast: (text: string, tone?: ToastMessage['tone']) => void;
@@ -142,7 +148,8 @@ interface AppContextValue {
 const AppContext = createContext<AppContextValue | null>(null);
 
 export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const [todayUTC, setTodayUTC] = useState<string>(() => getCurrentUTCDate());
+  const [todayUTC, setTodayUTC] = useState<string>(() => getCurrentEgyptDate());
+  const [currentEgyptTime, setCurrentEgyptTime] = useState<string>(() => getCurrentEgyptTime());
   const [theme, setTheme] = useState<ThemeMode>(() =>
     localStorage.getItem(STORAGE_KEYS.theme) === 'dark' ? 'dark' : 'light'
   );
@@ -207,37 +214,70 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     )
   );
 
-  const [cloudSync, setCloudSync] = useState<CloudSyncConfig>(() =>
-    safeParseJson<CloudSyncConfig>(localStorage.getItem(STORAGE_KEYS.cloudSync), {
-      webAppUrl: '',
-      autoSync: false,
-    })
-  );
+  const [cloudSync, setCloudSync] = useState<CloudSyncConfig>(() => {
+    const stored = safeParseJson<Partial<CloudSyncConfig> | null>(
+      localStorage.getItem(STORAGE_KEYS.cloudSync),
+      null
+    );
+    return resolveInitialCloudSyncConfig(stored, DEFAULT_CLOUD_WEB_APP_URL);
+  });
+
+  // Cloud synchronization lifecycle refs (prevents stale mount overwrites & handles trailing edits)
+  const cloudHydratedRef = useRef<boolean>(false);
+  const skipNextAutoSyncRef = useRef<boolean>(false);
+  const isPushingCloudRef = useRef<boolean>(false);
+  const pendingCloudPushRef = useRef<boolean>(false);
+  const hasMountedStoreEffectRef = useRef<boolean>(false);
 
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
 
   const currentUser = users.find((u) => u.id === currentUserId) ?? null;
   const allowedTabs = currentUser ? getAllowedTabsForUser(currentUser) : [];
 
-  const [activeTab, setActiveTabState] = useState<TabId>('admin_analytics');
+  const [activeTabState, setActiveTabState] = useState<TabId>('admin_analytics');
+  const activeTab: TabId =
+    allowedTabs.length > 0 && allowedTabs.includes(activeTabState)
+      ? activeTabState
+      : allowedTabs[0] ?? 'admin_analytics';
 
-  // Keep UTC date fresh if app remains open across midnight
+  // Live real-time 1-second Egypt (Africa/Cairo) date & clock ticker
   useEffect(() => {
-    const timer = window.setInterval(() => {
-      const fresh = getCurrentUTCDate();
-      setTodayUTC((prev) => (prev === fresh ? prev : fresh));
-    }, 60_000);
+    const tick = () => {
+      const now = new Date();
+      const freshDate = getCurrentEgyptDate(now);
+      setTodayUTC((prev) => (prev === freshDate ? prev : freshDate));
+      setCurrentEgyptTime(getCurrentEgyptTime(now));
+    };
+    tick();
+    const timer = window.setInterval(tick, 1000);
     return () => window.clearInterval(timer);
   }, []);
 
-  // Ensure activeTab is always within user's permitted tabs
+  // Ensure activeTabState stays synced within user's permitted tabs
   useEffect(() => {
     if (!currentUser) return;
     const tabs = getAllowedTabsForUser(currentUser);
-    if (tabs.length > 0 && !tabs.includes(activeTab)) {
+    if (tabs.length > 0 && !tabs.includes(activeTabState)) {
       setActiveTabState(tabs[0]);
     }
-  }, [currentUser, activeTab]);
+  }, [currentUser, activeTabState]);
+
+  // Live cross-tab sync so permission revocations/grants take effect immediately across tabs
+  useEffect(() => {
+    const onStorage = (e: StorageEvent) => {
+      if (e.key === STORAGE_KEYS.users && e.newValue) {
+        setUsers(safeParseJson<UserAccount[]>(e.newValue, INITIAL_USERS));
+      } else if (e.key === STORAGE_KEYS.visitationMode && e.newValue) {
+        setVisitationModeState(e.newValue === 'special' ? 'special' : 'general');
+      } else if (e.key === STORAGE_KEYS.attendance && e.newValue) {
+        setAttendanceRecords(safeParseJson<AttendanceRecord[]>(e.newValue, INITIAL_ATTENDANCE));
+      } else if (e.key === STORAGE_KEYS.specialAssignments && e.newValue) {
+        setSpecialAssignments(safeParseJson<SpecialVisitationAssignment[]>(e.newValue, []));
+      }
+    };
+    window.addEventListener('storage', onStorage);
+    return () => window.removeEventListener('storage', onStorage);
+  }, []);
 
   // Enforce Arabic RTL and light/dark class on <html>
   useEffect(() => {
@@ -781,8 +821,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     if (!member) return;
 
     const nextState = !member.isVisited;
-    const nowISO = new Date().toISOString();
-    const dateStr = nowISO.split('T')[0];
+    const nowDate = new Date();
+    const nowISO = nowDate.toISOString();
+    const dateStr = getCurrentEgyptDate(nowDate);
 
     setMembers((prev) =>
       prev.map((m) =>
@@ -861,7 +902,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       return 0;
     }
 
-    const nowISO = new Date().toISOString();
+    const nowDate = new Date();
+    const nowISO = nowDate.toISOString();
     const newAssignment: SpecialVisitationAssignment = {
       id: `sp-asg-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
       servantId: matchedUser?.id,
@@ -869,7 +911,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       gender: params.gender,
       assignedCount: selected.length,
       durationDays: Math.max(1, params.durationDays),
-      startDate: nowISO.split('T')[0],
+      startDate: getCurrentEgyptDate(nowDate),
       createdAtUTC: nowISO,
       members: selected.map((m) => ({
         memberId: m.id,
@@ -895,8 +937,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     if (!targetItem) return;
 
     const nextState = !targetItem.isVisited;
-    const nowISO = new Date().toISOString();
-    const dateStr = nowISO.split('T')[0];
+    const nowDate = new Date();
+    const nowISO = nowDate.toISOString();
+    const dateStr = getCurrentEgyptDate(nowDate);
     const actorName =
       currentUser.role === 'servant' ? currentUser.fullName : assign.servantName;
 
@@ -968,8 +1011,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const markMemberVisited = (memberId: string, assignmentId?: string) => {
     if (!currentUser) return;
-    const nowISO = new Date().toISOString();
-    const dateStr = nowISO.split('T')[0];
+    const nowDate = new Date();
+    const nowISO = nowDate.toISOString();
+    const dateStr = getCurrentEgyptDate(nowDate);
     const member = members.find((m) => m.id === memberId);
 
     setMembers((prev) =>
@@ -1066,41 +1110,255 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setCloudSync((prev) => ({ ...prev, ...cfg }));
   };
 
-  const syncNowToCloud = async (): Promise<boolean> => {
-    if (!cloudSync.webAppUrl.trim()) {
-      pushToast('يرجى إدخال رابط Google Apps Script أولاً', 'warning');
-      return false;
+  const applyCloudSnapshot = useCallback((data: Record<string, unknown>) => {
+    skipNextAutoSyncRef.current = true;
+    if (Array.isArray(data.users) && data.users.length > 0) {
+      const cloudUsers = data.users as UserAccount[];
+      const hasAdmin = cloudUsers.some((u) => u.role === 'admin');
+      setUsers(hasAdmin ? cloudUsers : [INITIAL_USERS[0], ...cloudUsers]);
     }
-    try {
-      const payload = {
-        syncedAtUTC: new Date().toISOString(),
-        users,
-        members,
-        attendanceRecords,
-        visitationAssignments,
-        confidentialNotes,
-      };
-      const res = await fetch(cloudSync.webAppUrl.trim(), {
-        method: 'POST',
-        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-        body: JSON.stringify(payload),
-      });
-      if (!res.ok) {
-        throw new Error(`HTTP ${res.status}`);
+    if (Array.isArray(data.members) && data.members.length > 0) {
+      setMembers(data.members as Member[]);
+    }
+    if (Array.isArray(data.attendanceRecords)) {
+      setAttendanceRecords(data.attendanceRecords as AttendanceRecord[]);
+    }
+    if (Array.isArray(data.visitationAssignments)) {
+      setVisitationAssignments(data.visitationAssignments as VisitationAssignment[]);
+    }
+    if (Array.isArray(data.specialAssignments)) {
+      setSpecialAssignments(data.specialAssignments as SpecialVisitationAssignment[]);
+    }
+    if (Array.isArray(data.visitHistory)) {
+      setVisitHistory(data.visitHistory as VisitLog[]);
+    }
+    if (data.visitationMode === 'general' || data.visitationMode === 'special') {
+      setVisitationModeState(data.visitationMode);
+    }
+    if (Array.isArray(data.confidentialNotes)) {
+      setConfidentialNotes(data.confidentialNotes as ConfidentialNote[]);
+    }
+  }, []);
+
+  // Keep a live ref to latest state snapshot so async pushes always send the freshest data
+  const latestPayloadRef = useRef({
+    users,
+    members,
+    attendanceRecords,
+    visitationAssignments,
+    specialAssignments,
+    visitHistory,
+    visitationMode,
+    confidentialNotes,
+  });
+  useEffect(() => {
+    latestPayloadRef.current = {
+      users,
+      members,
+      attendanceRecords,
+      visitationAssignments,
+      specialAssignments,
+      visitHistory,
+      visitationMode,
+      confidentialNotes,
+    };
+  }, [
+    users,
+    members,
+    attendanceRecords,
+    visitationAssignments,
+    specialAssignments,
+    visitHistory,
+    visitationMode,
+    confidentialNotes,
+  ]);
+
+  const syncNowToCloud = useCallback(
+    async (silent = false): Promise<boolean> => {
+      const url = cloudSync.webAppUrl.trim();
+      if (!url) {
+        if (!silent) pushToast('يرجى إدخال رابط Google Apps Script أولاً', 'warning');
+        return false;
       }
-      setCloudSync((prev) => ({ ...prev, lastSyncedAtUTC: new Date().toISOString() }));
-      pushToast('تمت المزامنة السحابية مع Google Sheets بنجاح', 'success');
-      return true;
-    } catch {
-      pushToast('تعذر الاتصال برابط Google Sheets — تأكد من صلاحية النشر (Anyone)', 'error');
-      return false;
+      if (isPushingCloudRef.current) {
+        pendingCloudPushRef.current = true;
+        return true;
+      }
+      isPushingCloudRef.current = true;
+      try {
+        const now = new Date();
+        const snap = latestPayloadRef.current;
+        const payload = {
+          syncedAtUTC: now.toISOString(),
+          syncedAtEgypt: `${getCurrentEgyptDate(now)} ${getCurrentEgyptTime(now)}`,
+          users: snap.users,
+          members: snap.members,
+          attendanceRecords: snap.attendanceRecords,
+          visitationAssignments: snap.visitationAssignments,
+          specialAssignments: snap.specialAssignments,
+          visitHistory: snap.visitHistory,
+          visitationMode: snap.visitationMode,
+          confidentialNotes: snap.confidentialNotes,
+        };
+        const res = await fetch(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+          body: JSON.stringify(payload),
+        });
+        if (!res.ok) {
+          throw new Error(`HTTP ${res.status}`);
+        }
+        try {
+          const bodyJson = await res.json();
+          if (bodyJson && bodyJson.ok === false) {
+            throw new Error(String(bodyJson.error || 'Apps Script error'));
+          }
+        } catch (parseErr) {
+          if (parseErr instanceof Error && parseErr.message !== 'Unexpected end of JSON input') {
+            // Re-throw explicit Apps Script error payloads
+            if (parseErr.message.includes('Apps Script') || parseErr.message.includes('Error')) {
+              throw parseErr;
+            }
+          }
+        }
+        cloudHydratedRef.current = true;
+        setCloudSync((prev) => ({
+          ...prev,
+          lastSyncedAtUTC: `${getCurrentEgyptDate(now)} · ${getCurrentEgyptTime(now)}`,
+        }));
+        if (!silent) {
+          pushToast('تمت مزامنة قاعدة البيانات بالكامل مع Google Sheets بنجاح ✅', 'success');
+        }
+        return true;
+      } catch {
+        if (!silent) {
+          pushToast('تعذر الاتصال برابط Google Sheets — تأكد من نشر Web App بصلاحية (Anyone)', 'error');
+        }
+        return false;
+      } finally {
+        isPushingCloudRef.current = false;
+        if (pendingCloudPushRef.current) {
+          pendingCloudPushRef.current = false;
+          window.setTimeout(() => {
+            void syncNowToCloud(true);
+          }, 400);
+        }
+      }
+    },
+    [cloudSync.webAppUrl, pushToast]
+  );
+
+  const loadFromCloud = useCallback(
+    async (silent = false): Promise<boolean> => {
+      const url = cloudSync.webAppUrl.trim();
+      if (!url) {
+        if (!silent) pushToast('يرجى إدخال رابط Google Apps Script أولاً', 'warning');
+        return false;
+      }
+      try {
+        const res = await fetch(url, { method: 'GET', cache: 'no-store' });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const json = await res.json();
+        const data = extractCloudPayload(json);
+
+        if (data === null) {
+          // Sheet is connected & brand-new (empty): seed it once with the initial database
+          cloudHydratedRef.current = true;
+          const seeded = await syncNowToCloud(true);
+          if (!silent) {
+            pushToast(
+              seeded
+                ? 'تم تهيئة قاعدة البيانات ورفع جميع الجداول إلى Google Sheets لأول مرة ✅'
+                : 'الشيت متصل ولكنه فارغ حالياً — اضغط رفع ومزامنة الآن لتهيئة الجداول',
+              seeded ? 'success' : 'info'
+            );
+          }
+          return seeded;
+        }
+
+        applyCloudSnapshot(data);
+        cloudHydratedRef.current = true;
+
+        const now = new Date();
+        setCloudSync((prev) => ({
+          ...prev,
+          lastSyncedAtUTC: `${getCurrentEgyptDate(now)} · ${getCurrentEgyptTime(now)}`,
+        }));
+        if (!silent) {
+          pushToast('تم تحميل واستعادة قاعدة البيانات من Google Sheets بنجاح ✅', 'success');
+        }
+        return true;
+      } catch {
+        if (!silent) {
+          pushToast('تعذر تحميل البيانات من Google Sheets — تأكد من الرابط وتفعيل دالة doGet', 'error');
+        }
+        return false;
+      }
+    },
+    [cloudSync.webAppUrl, applyCloudSnapshot, syncNowToCloud, pushToast]
+  );
+
+  // Automatic initial hydration from Google Sheets on startup (runs even before login)
+  useEffect(() => {
+    const url = cloudSync.webAppUrl.trim();
+    if (!url || !url.startsWith('https://') || !url.includes('/exec')) return;
+    cloudHydratedRef.current = false;
+    const timer = window.setTimeout(() => {
+      void loadFromCloud(true);
+    }, 150);
+    return () => window.clearTimeout(timer);
+  }, [cloudSync.webAppUrl, loadFromCloud]);
+
+  // Refresh quietly from Google Sheets when returning to the browser tab
+  useEffect(() => {
+    const onVisibilityChange = () => {
+      if (
+        document.visibilityState === 'visible' &&
+        cloudSync.webAppUrl.trim() &&
+        !isPushingCloudRef.current &&
+        !pendingCloudPushRef.current
+      ) {
+        void loadFromCloud(true);
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => document.removeEventListener('visibilitychange', onVisibilityChange);
+  }, [cloudSync.webAppUrl, loadFromCloud]);
+
+  // Debounced Auto-Sync to Google Sheets after local edits (strictly gated after cloud hydration)
+  useEffect(() => {
+    if (!hasMountedStoreEffectRef.current) {
+      hasMountedStoreEffectRef.current = true;
+      return;
     }
-  };
+    if (skipNextAutoSyncRef.current) {
+      skipNextAutoSyncRef.current = false;
+      return;
+    }
+    if (!cloudSync.autoSync || !cloudSync.webAppUrl.trim() || !cloudHydratedRef.current) return;
+    const timer = window.setTimeout(() => {
+      void syncNowToCloud(true);
+    }, 1400);
+    return () => window.clearTimeout(timer);
+  }, [
+    cloudSync.autoSync,
+    cloudSync.webAppUrl,
+    users,
+    members,
+    attendanceRecords,
+    visitationAssignments,
+    specialAssignments,
+    visitHistory,
+    visitationMode,
+    confidentialNotes,
+    syncNowToCloud,
+  ]);
 
   return (
     <AppContext.Provider
       value={{
         todayUTC,
+        currentEgyptTime,
         theme,
         toggleTheme,
         users,
@@ -1144,6 +1402,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         cloudSync,
         updateCloudSync,
         syncNowToCloud,
+        loadFromCloud,
         toasts,
         pushToast,
         dismissToast,

@@ -34,16 +34,22 @@ const MainRouter: React.FC = () => {
   }
 
   const effectiveTab = allowedTabs.includes(activeTab) ? activeTab : allowedTabs[0];
+  const canAccessAttendance = currentUser.role === 'admin' || currentUser.canTakeAttendance;
+  const canAccessVisitation = currentUser.role === 'admin' || currentUser.canDoVisitation;
 
   return (
     <AppShell>
       {effectiveTab === 'admin_analytics' && currentUser.role === 'admin' && (
         <AdminAnalyticsNotesView />
       )}
-      {effectiveTab === 'attendance' && <AttendanceView mode="register" />}
-      {effectiveTab === 'today_attendance' && <AttendanceView mode="today" />}
-      {effectiveTab === 'visitation' && <VisitationView />}
-      {effectiveTab === 'absence_tracking' && <AbsenceTrackingView />}
+      {effectiveTab === 'attendance' && canAccessAttendance && (
+        <AttendanceView mode="register" />
+      )}
+      {effectiveTab === 'today_attendance' && canAccessAttendance && (
+        <AttendanceView mode="today" />
+      )}
+      {effectiveTab === 'visitation' && canAccessVisitation && <VisitationView />}
+      {effectiveTab === 'absence_tracking' && canAccessVisitation && <AbsenceTrackingView />}
       {effectiveTab === 'attendance_by_date' && currentUser.role === 'admin' && (
         <AttendanceByDateView />
       )}

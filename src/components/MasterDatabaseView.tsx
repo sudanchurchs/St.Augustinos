@@ -188,7 +188,7 @@ export const MasterDatabaseView: React.FC = () => {
     }));
     const logRows = attendanceRecords.map((r) => ({
       المخدوم: memberMap.get(r.memberId)?.fullName ?? '',
-      'التاريخ (UTC)': r.dateUTC,
+      'التاريخ (مصر)': r.dateUTC,
       'وقت التسجيل': formatTimeFromUTC(r.timestampUTC),
       'بواسطة الخادم': r.recordedByName,
     }));
@@ -493,7 +493,7 @@ export const MasterDatabaseView: React.FC = () => {
                 <thead>
                   <tr className="bg-amber-50/70 dark:bg-slate-950/70 border-b border-amber-200/60 dark:border-slate-800 text-xs font-bold text-[#0E2A47] dark:text-amber-200">
                     <th className="py-3 px-4 text-start">المخدوم</th>
-                    <th className="py-3 px-4 text-start">التاريخ (UTC)</th>
+                    <th className="py-3 px-4 text-start">التاريخ (مصر)</th>
                     <th className="py-3 px-4 text-start">وقت التسجيل</th>
                     <th className="py-3 px-4 text-start">بواسطة</th>
                     <th className="py-3 px-4 text-end">حذف</th>

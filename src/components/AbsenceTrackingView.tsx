@@ -4,9 +4,10 @@ import { useApp } from '../context/AppContext';
 import type { AbsenceDurationUnit, Gender } from '../types/app';
 import {
   ABSENCE_UNIT_LABELS,
+  type AbsencePresetFilter,
   buildWhatsAppUrl,
-  convertAbsenceDurationToDays,
-  filterMembersByAbsenceDuration,
+  filterMembersByExactAbsenceBucket,
+  getExactAbsenceDayRange,
   getVisibleMembersForUser,
   matchesMemberSearch,
 } from '../utils/augustineLogic';
@@ -22,7 +23,7 @@ export const AbsenceTrackingView: React.FC = () => {
     pushToast,
   } = useApp();
 
-  const [presetMode, setPresetMode] = useState<'14' | '21' | '30' | '60' | 'custom'>('14');
+  const [presetMode, setPresetMode] = useState<AbsencePresetFilter>('2w');
   const [customAmount, setCustomAmount] = useState<string>('2');
   const [customUnit, setCustomUnit] = useState<AbsenceDurationUnit>('week');
   const [search, setSearch] = useState('');
@@ -37,30 +38,109 @@ export const AbsenceTrackingView: React.FC = () => {
     [members, currentUser, adminGenderFilter]
   );
 
-  const effectiveThresholdDays = useMemo(() => {
-    if (presetMode === 'custom') {
-      const parsed = Math.max(1, Number(customAmount) || 1);
-      return convertAbsenceDurationToDays(parsed, customUnit);
-    }
-    return Number(presetMode);
-  }, [presetMode, customAmount, customUnit]);
+  const filteredCandidates = useMemo(
+    () =>
+      visibleMembers.filter(
+        (m) => (!onlyUnvisited || !m.isVisited) && matchesMemberSearch(m, search)
+      ),
+    [visibleMembers, onlyUnvisited, search]
+  );
+
+  const parsedCustomAmount = Math.max(1, Number(customAmount) || 1);
+
+  const customRange = useMemo(
+    () => getExactAbsenceDayRange(parsedCustomAmount, customUnit),
+    [parsedCustomAmount, customUnit]
+  );
+
+  const bucketCounts = useMemo(() => {
+    return {
+      '1w': filterMembersByExactAbsenceBucket(
+        filteredCandidates,
+        attendanceRecords,
+        { mode: '1w' },
+        todayUTC
+      ).length,
+      '2w': filterMembersByExactAbsenceBucket(
+        filteredCandidates,
+        attendanceRecords,
+        { mode: '2w' },
+        todayUTC
+      ).length,
+      '3w': filterMembersByExactAbsenceBucket(
+        filteredCandidates,
+        attendanceRecords,
+        { mode: '3w' },
+        todayUTC
+      ).length,
+      '1m': filterMembersByExactAbsenceBucket(
+        filteredCandidates,
+        attendanceRecords,
+        { mode: '1m' },
+        todayUTC
+      ).length,
+      '2m': filterMembersByExactAbsenceBucket(
+        filteredCandidates,
+        attendanceRecords,
+        { mode: '2m' },
+        todayUTC
+      ).length,
+      never_attended: filterMembersByExactAbsenceBucket(
+        filteredCandidates,
+        attendanceRecords,
+        { mode: 'never_attended' },
+        todayUTC
+      ).length,
+    };
+  }, [filteredCandidates, attendanceRecords, todayUTC]);
 
   const absenteeRows = useMemo(() => {
-    const candidates = visibleMembers.filter(
-      (m) => (!onlyUnvisited || !m.isVisited) && matchesMemberSearch(m, search)
-    );
-    return filterMembersByAbsenceDuration(
-      candidates,
+    if (presetMode === 'custom') {
+      return filterMembersByExactAbsenceBucket(
+        filteredCandidates,
+        attendanceRecords,
+        { mode: 'custom', amount: parsedCustomAmount, unit: customUnit },
+        todayUTC
+      );
+    }
+    return filterMembersByExactAbsenceBucket(
+      filteredCandidates,
       attendanceRecords,
-      effectiveThresholdDays,
+      { mode: presetMode },
       todayUTC
     );
-  }, [visibleMembers, onlyUnvisited, search, attendanceRecords, effectiveThresholdDays, todayUTC]);
+  }, [
+    filteredCandidates,
+    attendanceRecords,
+    presetMode,
+    parsedCustomAmount,
+    customUnit,
+    todayUTC,
+  ]);
 
-  const longAbsentCount = useMemo(
-    () => absenteeRows.filter((r) => r.daysAbsent === null || r.daysAbsent > 30).length,
-    [absenteeRows]
-  );
+  const activeFilterHeading = useMemo(() => {
+    switch (presetMode) {
+      case '1w':
+        return 'الغائبون لمدة أسبوع فقط (7 – 13 يوماً)';
+      case '2w':
+        return 'الغائبون لمدة أسبوعين فقط (14 – 20 يوماً)';
+      case '3w':
+        return 'الغائبون لمدة 3 أسابيع فقط (21 – 27 يوماً)';
+      case '1m':
+        return 'الغائبون لمدة شهر فقط (28 – 55 يوماً)';
+      case '2m':
+        return 'الغائبون لمدة شهرين فقط (56 – 83 يوماً)';
+      case 'never_attended':
+        return 'المخدومون الذين لم يحضروا بعد (بدون أي سجل حضور)';
+      case 'custom': {
+        const rangeText =
+          customRange.maxDaysExclusive - customRange.minDays === 1
+            ? `${customRange.minDays} يوماً بالضبط`
+            : `${customRange.minDays} – ${customRange.maxDaysExclusive - 1} يوماً`;
+        return `الغائبون لمدة ${parsedCustomAmount} ${ABSENCE_UNIT_LABELS[customUnit]} فقط (${rangeText})`;
+      }
+    }
+  }, [presetMode, parsedCustomAmount, customUnit, customRange]);
 
   return (
     <div className="space-y-6">
@@ -75,19 +155,21 @@ export const AbsenceTrackingView: React.FC = () => {
               لوحة متابعة الغياب والافتقاد الرعوي
             </h2>
             <p className="text-xs sm:text-sm text-rose-100/90 mt-1">
-              رصد فوري للمنقطعين من بيانات سجل الحضور الفعلية (أسبوعين، 3 أسابيع، شهر، شهرين أو أي مدة مخصصة باليوم والأسبوع والشهر والسنة)
+              تصنيف دقيق وغير متداخل للمنقطعين حسب مدة الغياب الفعلية من سجل الحضور، مع فصل المخدومين الذين لم يحضروا بعد في فلتر مستقل
             </p>
           </div>
         </div>
 
         <div className="flex flex-wrap items-center gap-3 text-xs tabular-nums">
           <div className="px-3.5 py-2 rounded-xl bg-white/10 border border-white/15">
-            <span className="text-rose-100">مطابقون للمعيار: </span>
+            <span className="text-rose-100">مطابقون للفلتر: </span>
             <strong className="font-mono text-[#F2D17B] text-sm">{absenteeRows.length}</strong>
           </div>
           <div className="px-3.5 py-2 rounded-xl bg-rose-950/50 border border-rose-300/30">
-            <span className="text-rose-100">انقطاع طويل (+30 يوم): </span>
-            <strong className="font-mono text-white text-sm">{longAbsentCount}</strong>
+            <span className="text-rose-100">لم يحضروا بعد: </span>
+            <strong className="font-mono text-white text-sm">
+              {bucketCounts.never_attended}
+            </strong>
           </div>
         </div>
       </section>
@@ -96,8 +178,8 @@ export const AbsenceTrackingView: React.FC = () => {
       <div className="bg-amber-50 dark:bg-amber-950/30 border-s-4 border-[#C99B3B] p-4 rounded-2xl shadow-xs flex items-start gap-3">
         <AlertTriangle className="w-5 h-5 text-[#C99B3B] shrink-0 mt-0.5" aria-hidden="true" />
         <p className="text-xs text-slate-700 dark:text-amber-100/85 leading-relaxed">
-          يتم حساب مدة الانقطاع تلقائياً من واقع أحدث تاريخ حضور مسجل لكل مخدوم في{' '}
-          <strong>بيانات سجل الحضور</strong>. يمكنك الاتصال هاتفياً أو مراسلة المخدوم عبر واتساب مباشرة بنقرة واحدة، ثم تأكيد الافتقاد.
+          كل مخدوم يظهر <strong>فقط</strong> في المدة المطابقة لغيابه الفعلي (مثلاً: الغائب أسبوعين يظهر في أسبوعين فقط، وعند إتمامه 3 أسابيع ينتقل تلقائياً إلى 3 أسابيع ثم إلى شهر)، بينما يظهر من لا يوجد له أي سجل حضور في فلتر{' '}
+          <strong>«لم يحضروا بعد»</strong> فقط.
         </p>
       </div>
 
@@ -106,7 +188,7 @@ export const AbsenceTrackingView: React.FC = () => {
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2 text-sm font-bold text-[#0E2A47] dark:text-amber-200">
             <Filter className="w-4 h-4 text-[#C99B3B]" aria-hidden="true" />
-            <span>اختر فترة الانقطاع المستهدفة:</span>
+            <span>اختر فترة الغياب المطابقة:</span>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
@@ -147,30 +229,55 @@ export const AbsenceTrackingView: React.FC = () => {
           </div>
         </div>
 
-        {/* Preset Duration Buttons */}
-        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2.5">
+        {/* Preset Duration & Never-Attended Buttons */}
+        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-7 gap-2.5">
           {(
             [
-              { id: '14', label: 'أسبوعين (14 يوم)' },
-              { id: '21', label: '3 أسابيع (21 يوم)' },
-              { id: '30', label: 'شهر (30 يوم)' },
-              { id: '60', label: 'شهرين (60 يوم)' },
-              { id: 'custom', label: 'مدة مخصصة...' },
+              { id: '1w', label: 'أسبوع', count: bucketCounts['1w'] },
+              { id: '2w', label: 'أسبوعين', count: bucketCounts['2w'] },
+              { id: '3w', label: '3 أسابيع', count: bucketCounts['3w'] },
+              { id: '1m', label: 'شهر', count: bucketCounts['1m'] },
+              { id: '2m', label: 'شهرين', count: bucketCounts['2m'] },
+              {
+                id: 'never_attended',
+                label: 'لم يحضروا بعد',
+                count: bucketCounts.never_attended,
+              },
+              { id: 'custom', label: 'مدة مخصصة...', count: null },
             ] as const
-          ).map((preset) => (
-            <button
-              key={preset.id}
-              type="button"
-              onClick={() => setPresetMode(preset.id)}
-              className={`px-3 py-2.5 rounded-xl text-xs font-bold transition-all border cursor-pointer ${
-                presetMode === preset.id
-                  ? 'bg-[#9F1239] text-white border-[#9F1239] shadow-sm'
-                  : 'bg-[#FCF9F2] dark:bg-slate-950 text-slate-700 dark:text-slate-300 border-amber-200/70 dark:border-slate-700 hover:border-rose-400'
-              }`}
-            >
-              {preset.label}
-            </button>
-          ))}
+          ).map((preset) => {
+            const isActive = presetMode === preset.id;
+            const isNeverTab = preset.id === 'never_attended';
+            return (
+              <button
+                key={preset.id}
+                type="button"
+                onClick={() => setPresetMode(preset.id)}
+                className={`px-3 py-2.5 rounded-xl text-xs font-bold transition-all border cursor-pointer flex items-center justify-center gap-1.5 ${
+                  isActive
+                    ? isNeverTab
+                      ? 'bg-[#0E2A47] text-white border-[#0E2A47] shadow-sm'
+                      : 'bg-[#9F1239] text-white border-[#9F1239] shadow-sm'
+                    : isNeverTab
+                    ? 'bg-slate-100/90 dark:bg-slate-800/80 text-[#0E2A47] dark:text-amber-200 border-slate-300 dark:border-slate-700 hover:border-[#0E2A47]'
+                    : 'bg-[#FCF9F2] dark:bg-slate-950 text-slate-700 dark:text-slate-300 border-amber-200/70 dark:border-slate-700 hover:border-rose-400'
+                }`}
+              >
+                <span>{preset.label}</span>
+                {preset.count !== null && (
+                  <span
+                    className={`px-1.5 py-0.5 rounded-md font-mono text-[10px] tabular-nums ${
+                      isActive
+                        ? 'bg-white/20 text-white'
+                        : 'bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-700'
+                    }`}
+                  >
+                    {preset.count}
+                  </span>
+                )}
+              </button>
+            );
+          })}
         </div>
 
         {/* Custom Duration Controls with Day / Week / Month / Year Selector */}
@@ -180,7 +287,7 @@ export const AbsenceTrackingView: React.FC = () => {
               htmlFor="absence-custom-amount"
               className="text-xs font-bold text-[#0E2A47] dark:text-amber-200"
             >
-              غائب منذ أكثر من:
+              مدة الغياب المطابقة:
             </label>
             <input
               id="absence-custom-amount"
@@ -203,7 +310,13 @@ export const AbsenceTrackingView: React.FC = () => {
               ))}
             </select>
             <span className="text-xs text-slate-500 dark:text-slate-400">
-              (يعادل <strong className="font-mono text-[#0E2A47] dark:text-amber-300">{effectiveThresholdDays}</strong> يوم على الأقل)
+              (النطاق المطابق:{' '}
+              <strong className="font-mono text-[#0E2A47] dark:text-amber-300">
+                {customRange.maxDaysExclusive - customRange.minDays === 1
+                  ? `${customRange.minDays} يوم`
+                  : `${customRange.minDays} – ${customRange.maxDaysExclusive - 1} يوم`}
+              </strong>
+              )
             </span>
           </div>
         )}
@@ -230,11 +343,7 @@ export const AbsenceTrackingView: React.FC = () => {
         <div className="px-5 py-3.5 bg-rose-50/70 dark:bg-slate-950/70 border-b border-rose-200/60 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2">
           <div>
             <h3 className="text-sm font-bold text-[#0E2A47] dark:text-slate-100">
-              قائمة المنقطعين لأكثر من{' '}
-              <span className="font-mono text-rose-700 dark:text-rose-400">
-                {effectiveThresholdDays}
-              </span>{' '}
-              يوماً
+              {activeFilterHeading}
             </h3>
             <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
               إجمالي المطابقين:{' '}
@@ -248,7 +357,9 @@ export const AbsenceTrackingView: React.FC = () => {
 
         {absenteeRows.length === 0 ? (
           <div className="p-10 text-center text-sm text-slate-500 dark:text-slate-400">
-            لا يوجد مخدومون منقطعون لهذه الفترة المحددة. الكل مواظب!
+            {presetMode === 'never_attended'
+              ? 'جميع المخدومين لديهم سجل حضور مسجل بالفعل.'
+              : 'لا يوجد مخدومون مطابقون لهذه المدة المحددة.'}
           </div>
         ) : (
           <div className="overflow-x-auto">
@@ -266,8 +377,9 @@ export const AbsenceTrackingView: React.FC = () => {
               <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
                 {absenteeRows.map(
                   ({ member: m, lastDateUTC, daysAbsent, weeksAbsent }, idx) => {
-                    const isVeryLong = daysAbsent === null || daysAbsent > 30;
-                    const isWarning = daysAbsent !== null && daysAbsent >= 14 && daysAbsent <= 30;
+                    const isNeverAttended = daysAbsent === null;
+                    const isVeryLong = daysAbsent !== null && daysAbsent >= 28;
+                    const isWarning = daysAbsent !== null && daysAbsent >= 14 && daysAbsent < 28;
                     const hasValidPhone = Boolean(m.phone && m.phone !== '—');
                     const pastoralMessage = `سلام ونعمة يا ${m.fullName.split(' ')[0]}، وحشتنا جداً في أسرة القديس أغسطينوس للشباب الجامعي والخريجين! بنطمن عليك ونتمنى نشوفك في الاجتماع القادم.`;
 
@@ -307,27 +419,30 @@ export const AbsenceTrackingView: React.FC = () => {
                         </td>
 
                         <td className="py-3 px-4 font-mono tabular-nums text-xs text-slate-600 dark:text-slate-300 whitespace-nowrap">
-                          {lastDateUTC || 'لم يحضر بعد'}
+                          {lastDateUTC || 'لم يحضروا بعد'}
                         </td>
 
                         <td className="py-3 px-4 text-center whitespace-nowrap">
                           <span
                             className={`inline-flex items-center px-2.5 py-1 rounded-lg text-xs font-extrabold tabular-nums ${
-                              isVeryLong
+                              isNeverAttended
+                                ? 'bg-slate-200 text-slate-700 dark:bg-slate-800 dark:text-slate-200'
+                                : isVeryLong
                                 ? 'bg-red-100 text-red-700 dark:bg-red-950/60 dark:text-red-300'
                                 : isWarning
                                 ? 'bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300'
                                 : 'bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300'
                             }`}
                           >
-                            {daysAbsent === null ? (
-                              'غائب منذ التسجيل'
+                            {isNeverAttended ? (
+                              'لم يحضروا بعد'
                             ) : (
                               <>
                                 <span className="font-mono">{daysAbsent}</span>&nbsp;يوم
                                 {weeksAbsent !== null && weeksAbsent > 0 && (
                                   <>
-                                    &nbsp;(<span className="font-mono">{weeksAbsent}</span>&nbsp;أسابيع)
+                                    &nbsp;(<span className="font-mono">{weeksAbsent}</span>&nbsp;
+                                    {weeksAbsent === 1 ? 'أسبوع' : 'أسابيع'})
                                   </>
                                 )}
                               </>

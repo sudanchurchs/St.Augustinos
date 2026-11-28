@@ -49,6 +49,7 @@ export const AppShell: React.FC<AppShellProps> = ({ children }) => {
     theme,
     toggleTheme,
     todayUTC,
+    currentEgyptTime,
     toasts,
     dismissToast,
     confidentialNotes,
@@ -241,10 +242,22 @@ export const AppShell: React.FC<AppShellProps> = ({ children }) => {
             </div>
           </div>
 
-          <div className="flex items-center gap-3 shrink-0 text-xs text-slate-600 dark:text-slate-400 whitespace-nowrap">
-            <span className="hidden md:inline">التاريخ اليوم (UTC):</span>
-            <span className="font-mono tabular-nums font-bold text-[#0E2A47] dark:text-amber-300">
+          <div className="flex items-center gap-2 sm:gap-3 shrink-0 text-xs text-slate-600 dark:text-slate-400 whitespace-nowrap">
+            <span className="hidden md:inline">التاريخ والوقت (مصر):</span>
+            <span
+              data-testid="live-egypt-date"
+              className="font-mono tabular-nums font-bold text-[#0E2A47] dark:text-amber-300"
+            >
               {todayUTC}
+            </span>
+            <span className="text-amber-400" aria-hidden="true">
+              ·
+            </span>
+            <span
+              data-testid="live-egypt-time"
+              className="font-mono tabular-nums font-bold text-emerald-700 dark:text-emerald-400"
+            >
+              {currentEgyptTime}
             </span>
           </div>
         </header>
@@ -262,7 +275,8 @@ export const AppShell: React.FC<AppShellProps> = ({ children }) => {
               <div>
                 <h2 className="text-xl font-bold text-[#0E2A47]">{FAMILY_BRAND_NAME}</h2>
                 <p className="text-xs text-slate-600 mt-1">
-                  تقرير رسمي · تاريخ الطباعة (UTC): <span className="font-mono">{todayUTC}</span>
+                  تقرير رسمي · تاريخ الطباعة (توقيت مصر):{' '}
+                  <span className="font-mono">{todayUTC} · {currentEgyptTime}</span>
                 </p>
               </div>
             </div>

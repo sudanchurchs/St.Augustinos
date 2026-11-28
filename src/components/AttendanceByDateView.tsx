@@ -44,7 +44,7 @@ export const AttendanceByDateView: React.FC = () => {
       الاسم: member?.fullName ?? '',
       القطاع: member?.gender === 'male' ? 'شباب' : 'شابات',
       'رقم التليفون': member?.phone ?? '',
-      'التاريخ (UTC)': record.dateUTC,
+      'التاريخ (مصر)': record.dateUTC,
       'وقت التسجيل': formatTimeFromUTC(record.timestampUTC),
       'بواسطة الخادم': record.recordedByName,
     }));

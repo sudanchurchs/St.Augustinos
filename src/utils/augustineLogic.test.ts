@@ -4,10 +4,17 @@ import {
   autoDistributeVisitation,
   computeTodayAttendanceStats,
   convertAbsenceDurationToDays,
+  DEFAULT_CLOUD_WEB_APP_URL,
+  extractCloudPayload,
   filterMembersByAbsenceDuration,
+  filterMembersByExactAbsenceBucket,
   findDatabaseSheetName,
   getAllowedTabsForUser,
+  getCurrentEgyptDate,
+  getCurrentEgyptTime,
+  getCurrentUTCDate,
   getDaysSinceLastAttendance,
+  getExactAbsenceDayRange,
   getUpcomingBirthdays,
   getVisibleMembersForUser,
   groupAttendanceDatesHierarchy,
@@ -18,6 +25,7 @@ import {
   parseImportedMemberRows,
   parseSheetMatrixToMembers,
   resetVisitationCycle,
+  resolveInitialCloudSyncConfig,
   selectMembersForSpecialAssignment,
   sortMembersUnvisitedFirst,
   toggleMemberAttendance,
@@ -65,12 +73,21 @@ test('Strict gender isolation prevents servants from ever seeing opposite gender
   assert.equal(adminAll.length, 4);
 });
 
-test('Strict permission-based tab visibility hides unauthorized tabs', () => {
+test('Strict permission-based tab visibility links attendance + today_attendance together and hides unauthorized tabs', () => {
   const attendanceOnlyTabs = getAllowedTabsForUser(users[2]);
   assert.deepEqual(attendanceOnlyTabs, ['attendance', 'today_attendance']);
 
   const visitationOnlyTabs = getAllowedTabsForUser(users[3]);
   assert.deepEqual(visitationOnlyTabs, ['visitation', 'absence_tracking']);
+  assert.equal(visitationOnlyTabs.includes('attendance'), false);
+  assert.equal(visitationOnlyTabs.includes('today_attendance'), false);
+
+  const noPermissionServant: UserAccount = {
+    ...users[2],
+    canTakeAttendance: false,
+    canDoVisitation: false,
+  };
+  assert.deepEqual(getAllowedTabsForUser(noPermissionServant), []);
 
   const adminTabs = getAllowedTabsForUser(users[0]);
   assert.ok(adminTabs.includes('admin_analytics'));
@@ -244,19 +261,87 @@ test('Live today KPI stats and absentee duration presets compute accurately', ()
   assert.equal(stats.presentFemaleCount, 0);
   assert.equal(stats.femaleRate, 0);
 
-  // 2 weeks (14 days): includes member 4 (never), member 3 (39d), member 2 (18d); excludes member 1 (0d)
-  const twoWeeks = filterMembersByAbsenceDuration(members, recs, 14, '2026-11-28');
-  assert.equal(twoWeeks.length, 3);
-  assert.equal(twoWeeks[0].member.id, '4');
-  assert.equal(twoWeeks[1].member.id, '3');
-  assert.equal(twoWeeks[1].daysAbsent, 39);
-  assert.equal(twoWeeks[1].weeksAbsent, 5);
-  assert.equal(twoWeeks[2].member.id, '2');
+  // Legacy threshold helper excludes never-attended member 4
+  const twoWeeksMin = filterMembersByAbsenceDuration(members, recs, 14, '2026-11-28');
+  assert.deepEqual(twoWeeksMin.map((x) => x.member.id), ['3', '2']);
+  assert.equal(twoWeeksMin[0].daysAbsent, 39);
+  assert.equal(twoWeeksMin[0].weeksAbsent, 5);
 
-  // 1 month (30 days): includes member 4 (never) and member 3 (39d) only
-  const oneMonth = filterMembersByAbsenceDuration(members, recs, 30, '2026-11-28');
-  assert.equal(oneMonth.length, 2);
-  assert.deepEqual(oneMonth.map((x) => x.member.id), ['4', '3']);
+  const oneMonthMin = filterMembersByAbsenceDuration(members, recs, 30, '2026-11-28');
+  assert.deepEqual(oneMonthMin.map((x) => x.member.id), ['3']);
+});
+
+test('Exact mutually-exclusive absence buckets follow 3.11 -> 17.11 (2w) -> 24.11 (3w) -> 1.12 (1m) and isolate never-attended members', () => {
+  const recs: AttendanceRecord[] = [
+    // Member 1 attended on 2026-11-03
+    { id: 'r1', memberId: '1', dateUTC: '2026-11-03', timestampUTC: '2026-11-03T17:00:00Z', recordedById: 'a1', recordedByName: 'admin' },
+    // Member 2 attended on 2026-11-10
+    { id: 'r2', memberId: '2', dateUTC: '2026-11-10', timestampUTC: '2026-11-10T17:00:00Z', recordedById: 'a1', recordedByName: 'admin' },
+    // Member 3 attended on 2026-10-06
+    { id: 'r3', memberId: '3', dateUTC: '2026-10-06', timestampUTC: '2026-10-06T17:00:00Z', recordedById: 'a1', recordedByName: 'admin' },
+    // Member 4 has NEVER attended
+  ];
+
+  // On 2026-11-17: Member 1 missed 10.11 & 17.11 (14 days) -> ONLY in '2w'
+  assert.deepEqual(
+    filterMembersByExactAbsenceBucket(members, recs, { mode: '2w' }, '2026-11-17').map((r) => r.member.id),
+    ['1']
+  );
+  assert.deepEqual(
+    filterMembersByExactAbsenceBucket(members, recs, { mode: '3w' }, '2026-11-17').map((r) => r.member.id),
+    []
+  );
+  // Member 2 missed only 17.11 (7 days) -> ONLY in '1w'
+  assert.deepEqual(
+    filterMembersByExactAbsenceBucket(members, recs, { mode: '1w' }, '2026-11-17').map((r) => r.member.id),
+    ['2']
+  );
+
+  // On 2026-11-24: Member 1 also missed 24.11 (21 days) -> ONLY in '3w', NOT in '2w' or '1m'
+  assert.deepEqual(
+    filterMembersByExactAbsenceBucket(members, recs, { mode: '2w' }, '2026-11-24').map((r) => r.member.id),
+    ['2']
+  );
+  assert.deepEqual(
+    filterMembersByExactAbsenceBucket(members, recs, { mode: '3w' }, '2026-11-24').map((r) => r.member.id),
+    ['1']
+  );
+  assert.deepEqual(
+    filterMembersByExactAbsenceBucket(members, recs, { mode: '1m' }, '2026-11-24').map((r) => r.member.id),
+    ['3']
+  );
+
+  // On 2026-12-01: Member 1 also missed 1.12 (28 days) -> ONLY in '1m', NOT in '2w' or '3w'
+  assert.deepEqual(
+    filterMembersByExactAbsenceBucket(members, recs, { mode: '2w' }, '2026-12-01').map((r) => r.member.id),
+    []
+  );
+  assert.deepEqual(
+    filterMembersByExactAbsenceBucket(members, recs, { mode: '3w' }, '2026-12-01').map((r) => r.member.id),
+    ['2']
+  );
+  assert.deepEqual(
+    filterMembersByExactAbsenceBucket(members, recs, { mode: '1m' }, '2026-12-01').map((r) => r.member.id),
+    ['1']
+  );
+  // Member 3 on 2026-12-01 is 56 days -> ONLY in '2m'
+  assert.deepEqual(
+    filterMembersByExactAbsenceBucket(members, recs, { mode: '2m' }, '2026-12-01').map((r) => r.member.id),
+    ['3']
+  );
+
+  // Member 4 (never attended) NEVER appears in any duration filter and ONLY appears in 'never_attended'
+  assert.deepEqual(
+    filterMembersByExactAbsenceBucket(members, recs, { mode: 'never_attended' }, '2026-12-01').map((r) => r.member.id),
+    ['4']
+  );
+  assert.deepEqual(
+    filterMembersByExactAbsenceBucket(members, recs, { mode: 'custom', amount: 1, unit: 'month' }, '2026-12-01').map((r) => r.member.id),
+    ['1']
+  );
+  assert.deepEqual(getExactAbsenceDayRange(2, 'week'), { minDays: 14, maxDaysExclusive: 21 });
+  assert.deepEqual(getExactAbsenceDayRange(1, 'month'), { minDays: 28, maxDaysExclusive: 56 });
+  assert.deepEqual(getExactAbsenceDayRange(10, 'day'), { minDays: 10, maxDaysExclusive: 11 });
 });
 
 test('Absence duration unit converter and special assignment selection work accurately', () => {
@@ -304,5 +389,47 @@ test('sortMembersUnvisitedFirst places unvisited members at top and visited memb
   assert.equal(sorted[2].isVisited, true);
   assert.equal(sorted[3].isVisited, true);
 });
+
+test('Egypt timezone (Africa/Cairo) rolls over to 2026-11-29 accurately at 22:00:00Z and formats seconds', () => {
+  // 2026-11-28 21:59:59 UTC = 2026-11-28 23:59:59 Cairo
+  assert.equal(getCurrentEgyptDate(new Date('2026-11-28T21:59:59Z')), '2026-11-28');
+  // 2026-11-28 22:00:00 UTC = 2026-11-29 00:00:00 Cairo (midnight rollover!)
+  assert.equal(getCurrentEgyptDate(new Date('2026-11-28T22:00:00Z')), '2026-11-29');
+  assert.equal(getCurrentUTCDate(new Date('2026-11-28T22:06:56Z')), '2026-11-29');
+
+  const timeStr = getCurrentEgyptTime(new Date('2026-11-28T22:06:56Z'));
+  assert.match(timeStr, /12:06:56/);
+});
+
+test('Google Sheets cloud sync config defaults to live Apps Script URL with autoSync and safely parses responses', () => {
+  assert.ok(DEFAULT_CLOUD_WEB_APP_URL.startsWith('https://script.google.com/macros/s/'));
+  assert.ok(DEFAULT_CLOUD_WEB_APP_URL.endsWith('/exec'));
+
+  // Fresh device or browser with previously empty URL upgrades automatically
+  const fresh = resolveInitialCloudSyncConfig(null);
+  assert.equal(fresh.webAppUrl, DEFAULT_CLOUD_WEB_APP_URL);
+  assert.equal(fresh.autoSync, true);
+
+  const previouslyEmpty = resolveInitialCloudSyncConfig({ webAppUrl: '   ', autoSync: false });
+  assert.equal(previouslyEmpty.webAppUrl, DEFAULT_CLOUD_WEB_APP_URL);
+  assert.equal(previouslyEmpty.autoSync, true);
+
+  // Explicit custom URL is preserved
+  const custom = resolveInitialCloudSyncConfig({
+    webAppUrl: 'https://script.google.com/macros/s/custom/exec',
+    autoSync: false,
+  });
+  assert.equal(custom.webAppUrl, 'https://script.google.com/macros/s/custom/exec');
+  assert.equal(custom.autoSync, false);
+
+  // Empty brand-new Google Sheet returns null (signals safe initial seed)
+  assert.equal(extractCloudPayload({ ok: true, data: null }), null);
+  // Populated Google Sheet returns snapshot object
+  const snap = extractCloudPayload({ ok: true, data: { members: [{ id: '1' }] } });
+  assert.deepEqual(snap, { members: [{ id: '1' }] });
+  // Script error throws clearly
+  assert.throws(() => extractCloudPayload({ ok: false, error: 'Permission denied' }), /Permission denied/);
+});
+
 
 

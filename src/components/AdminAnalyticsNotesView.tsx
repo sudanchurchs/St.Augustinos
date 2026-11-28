@@ -18,9 +18,9 @@ import type { AbsenceDurationUnit, Gender } from '../types/app';
 import {
   ABSENCE_UNIT_LABELS,
   buildWhatsAppUrl,
-  convertAbsenceDurationToDays,
-  filterMembersByAbsenceDuration,
+  filterMembersByExactAbsenceBucket,
   formatTimeFromUTC,
+  getExactAbsenceDayRange,
   getUpcomingBirthdays,
   matchesArabicSearch,
 } from '../utils/augustineLogic';
@@ -105,19 +105,19 @@ export const AdminAnalyticsNotesView: React.FC = () => {
     [visitHistory]
   );
 
-  const absenceDaysThreshold = useMemo(
-    () => convertAbsenceDurationToDays(absenceDurationAmount, absenceDurationUnit),
+  const absenceDayRange = useMemo(
+    () => getExactAbsenceDayRange(absenceDurationAmount, absenceDurationUnit),
     [absenceDurationAmount, absenceDurationUnit]
   );
 
   const absenteesReport = useMemo(() => {
-    return filterMembersByAbsenceDuration(
+    return filterMembersByExactAbsenceBucket(
       members,
       attendanceRecords,
-      absenceDaysThreshold,
+      { mode: 'custom', amount: absenceDurationAmount, unit: absenceDurationUnit },
       todayUTC
     );
-  }, [members, attendanceRecords, todayUTC, absenceDaysThreshold]);
+  }, [members, attendanceRecords, todayUTC, absenceDurationAmount, absenceDurationUnit]);
 
   const upcomingBirthdays = useMemo(
     () => getUpcomingBirthdays(members, 30, todayUTC),
@@ -194,7 +194,7 @@ export const AdminAnalyticsNotesView: React.FC = () => {
 
         <div className="bg-white dark:bg-slate-900 border border-amber-200/70 dark:border-slate-800 rounded-2xl p-5 shadow-sm">
           <div className="flex items-center justify-between">
-            <p className="text-xs font-bold text-slate-500 dark:text-slate-400">حضور اليوم (UTC)</p>
+            <p className="text-xs font-bold text-slate-500 dark:text-slate-400">حضور اليوم (توقيت مصر)</p>
             <div className="p-2 rounded-xl bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300">
               <UserCheck className="w-4 h-4" aria-hidden="true" />
             </div>
@@ -623,7 +623,7 @@ export const AdminAnalyticsNotesView: React.FC = () => {
 
             <div className="flex flex-wrap items-center gap-1.5 text-xs">
               <label htmlFor="abs-days-input" className="text-slate-500 dark:text-slate-400">
-                غائب أكثر من:
+                مدة الغياب:
               </label>
               <input
                 id="abs-days-input"
@@ -653,16 +653,18 @@ export const AdminAnalyticsNotesView: React.FC = () => {
           </div>
 
           <p className="text-[11px] text-slate-500 dark:text-slate-400">
-            يتم جلب المخدومين تلقائياً من <strong>بيانات سجل الحضور</strong> لمن تجاوز غيابهم{' '}
+            يتم جلب المخدومين المطابقين فقط من <strong>بيانات سجل الحضور</strong> ضمن النطاق{' '}
             <strong className="font-mono text-[#0E2A47] dark:text-amber-300">
-              {absenceDaysThreshold}
+              {absenceDayRange.maxDaysExclusive - absenceDayRange.minDays === 1
+                ? `${absenceDayRange.minDays} يوم`
+                : `${absenceDayRange.minDays} – ${absenceDayRange.maxDaysExclusive - 1} يوم`}
             </strong>{' '}
-            يوم.
+            (بدون المخدومين الذين لم يحضروا بعد).
           </p>
 
           {absenteesReport.length === 0 ? (
             <p className="py-8 text-center text-xs text-slate-500">
-              لا يوجد مخدومون غائبون لمدة تزيد عن {absenceDurationAmount}{' '}
+              لا يوجد مخدومون مطابقون لمدة غياب {absenceDurationAmount}{' '}
               {ABSENCE_UNIT_LABELS[absenceDurationUnit]}.
             </p>
           ) : (
@@ -681,7 +683,7 @@ export const AdminAnalyticsNotesView: React.FC = () => {
                       </p>
                       <p className="text-amber-700 dark:text-amber-400 mt-0.5">
                         {daysAbsent === null ? (
-                          'لم يحضر منذ التسجيل'
+                          'لم يحضروا بعد'
                         ) : (
                           <>
                             غائب منذ <span className="font-mono font-bold">{daysAbsent}</span> يوم

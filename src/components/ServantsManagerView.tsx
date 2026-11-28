@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import {
   Cloud,
+  CloudDownload,
   Copy,
   Pencil,
   Plus,
@@ -13,21 +14,203 @@ import {
 import { useApp } from '../context/AppContext';
 import type { Gender, Role, UserAccount } from '../types/app';
 
-const APPS_SCRIPT_SNIPPET = `function doPost(e) {
-  var data = JSON.parse(e.postData.contents);
-  var ss = SpreadsheetApp.getActiveSpreadsheet();
-  var sheet = ss.getSheetByName('SyncBackup') || ss.insertSheet('SyncBackup');
-  sheet.clear();
-  sheet.appendRow(['SyncedAtUTC', 'MembersCount', 'AttendanceCount', 'NotesCount', 'RawJSON']);
-  sheet.appendRow([
-    data.syncedAtUTC,
-    (data.members || []).length,
-    (data.attendanceRecords || []).length,
-    (data.confidentialNotes || []).length,
-    JSON.stringify(data)
-  ]);
-  return ContentService.createTextOutput(JSON.stringify({ ok: true }))
-    .setMimeType(ContentService.MimeType.JSON);
+export const APPS_SCRIPT_SNIPPET = `/**
+ * قاعدة بيانات أسرة القديس أغسطينوس للشباب الجامعي والخريجين
+ * Google Sheets + Apps Script (حفظ واسترجاع ثنائي الاتجاه بدون حدود حجم)
+ */
+var STATE_SHEET = '_AppStateJSON';
+var CHUNK_SIZE = 40000;
+
+function getOrCreateSheet_(ss, name) {
+  return ss.getSheetByName(name) || ss.insertSheet(name);
+}
+
+function writeTable_(ss, sheetName, headers, rows) {
+  var sheet = getOrCreateSheet_(ss, sheetName);
+  sheet.clearContents();
+  sheet.setRightToLeft(true);
+  var allRows = [headers].concat(rows);
+  sheet.getRange(1, 1, allRows.length, headers.length).setValues(allRows);
+  sheet.getRange(1, 1, 1, headers.length).setFontWeight('bold').setBackground('#0E2A47').setFontColor('#FFFFFF');
+  sheet.setFrozenRows(1);
+}
+
+function saveChunkedState_(ss, data) {
+  var sheet = getOrCreateSheet_(ss, STATE_SHEET);
+  sheet.clearContents();
+  var raw = JSON.stringify(data);
+  var rows = [['ChunkIndex', 'SyncedAtEgypt', 'PayloadChunk']];
+  for (var i = 0; i < raw.length; i += CHUNK_SIZE) {
+    rows.push([
+      Math.floor(i / CHUNK_SIZE),
+      data.syncedAtEgypt || data.syncedAtUTC || '',
+      raw.substring(i, i + CHUNK_SIZE)
+    ]);
+  }
+  sheet.getRange(1, 1, rows.length, 3).setValues(rows);
+}
+
+function readChunkedState_(ss) {
+  var sheet = ss.getSheetByName(STATE_SHEET);
+  if (!sheet || sheet.getLastRow() < 2) return null;
+  var values = sheet.getRange(2, 3, sheet.getLastRow() - 1, 1).getValues();
+  var raw = values.map(function (r) { return r[0] || ''; }).join('');
+  return raw ? JSON.parse(raw) : null;
+}
+
+function doPost(e) {
+  var lock = LockService.getScriptLock();
+  lock.waitLock(20000);
+  try {
+    var data = JSON.parse(e.postData.contents);
+    var ss = SpreadsheetApp.getActiveSpreadsheet();
+    var members = data.members || [];
+    var attendance = data.attendanceRecords || [];
+    var users = data.users || [];
+    var notes = data.confidentialNotes || [];
+    var visitHistory = data.visitHistory || [];
+    var specialAssignments = data.specialAssignments || [];
+
+    var memberNameById = {};
+    members.forEach(function (m) { memberNameById[m.id] = m.fullName; });
+
+    // 1. جدول قاعدة البيانات (المخدومين)
+    writeTable_(
+      ss,
+      'قاعدة البيانات',
+      ['المعرف', 'الاسم الكامل', 'رقم التليفون', 'تاريخ الميلاد', 'القطاع', 'المرحلة', 'تم الافتقاد', 'تاريخ الافتقاد', 'بواسطة'],
+      members.map(function (m) {
+        return [
+          m.id || '',
+          m.fullName || '',
+          m.phone || '',
+          m.birthDate || '',
+          m.gender === 'female' ? 'شابات' : 'شباب',
+          m.stage || '',
+          m.isVisited ? 'نعم' : 'لا',
+          m.visitedAtUTC || '',
+          m.visitedByServantName || ''
+        ];
+      })
+    );
+
+    // 2. جدول سجل الحضور
+    writeTable_(
+      ss,
+      'سجل الحضور',
+      ['المعرف', 'التاريخ', 'الوقت', 'اسم المخدوم', 'مسجل الحضور'],
+      attendance.map(function (r) {
+        return [
+          r.id || '',
+          r.dateUTC || '',
+          r.timestampUTC || '',
+          memberNameById[r.memberId] || r.memberId || '',
+          r.recordedByName || ''
+        ];
+      })
+    );
+
+    // 3. جدول الخدام والصلاحيات
+    writeTable_(
+      ss,
+      'الخدام والصلاحيات',
+      ['المعرف', 'الاسم', 'رقم التليفون', 'الدور', 'القطاع', 'صلاحية الحضور', 'صلاحية الافتقاد'],
+      users.map(function (u) {
+        return [
+          u.id || '',
+          u.fullName || '',
+          u.phone || '',
+          u.role === 'admin' ? 'مسؤول' : 'خادم',
+          u.gender === 'female' ? 'شابات' : 'شباب',
+          u.canTakeAttendance ? 'مفعّلة' : 'ملغاة',
+          u.canDoVisitation ? 'مفعّلة' : 'ملغاة'
+        ];
+      })
+    );
+
+    // 4. جدول التكليفات الخاصة
+    var specialRows = [];
+    specialAssignments.forEach(function (a) {
+      (a.members || []).forEach(function (item) {
+        specialRows.push([
+          a.servantName || '',
+          a.gender === 'female' ? 'شابات' : 'شباب',
+          a.startDate || '',
+          a.durationDays || '',
+          item.memberName || '',
+          item.phone || '',
+          item.isVisited ? 'تم الافتقاد' : 'لم يتم بعد',
+          item.visitTimestampUTC || ''
+        ]);
+      });
+    });
+    writeTable_(
+      ss,
+      'التكليفات الخاصة',
+      ['الخادم المكلف', 'القطاع', 'تاريخ البدء', 'المدة (أيام)', 'المخدوم', 'التليفون', 'الحالة', 'وقت التنفيذ'],
+      specialRows
+    );
+
+    // 5. جدول سجل حركة الافتقاد
+    writeTable_(
+      ss,
+      'سجل حركة الافتقاد',
+      ['التاريخ', 'النظام', 'الخادم', 'المخدوم', 'الوقت'],
+      visitHistory.map(function (v) {
+        return [
+          v.visitDate || '',
+          v.mode === 'special' ? 'خاص' : 'عام',
+          v.servantName || '',
+          v.memberName || '',
+          v.timestampUTC || ''
+        ];
+      })
+    );
+
+    // 6. جدول الملاحظات
+    writeTable_(
+      ss,
+      'الملاحظات',
+      ['المخدوم', 'الخادم', 'القسم', 'نص الملاحظة', 'التاريخ والوقت', 'تمت المراجعة'],
+      notes.map(function (n) {
+        return [
+          memberNameById[n.memberId] || n.memberId || '',
+          n.servantName || '',
+          n.category === 'visitation' ? 'افتقاد' : 'حضور',
+          n.text || '',
+          n.timestampUTC || '',
+          n.reviewedByAdmin ? 'نعم' : 'لا'
+        ];
+      })
+    );
+
+    // 7. حفظ النسخة الكاملة المقسّمة للاسترجاع السريع على أي جهاز
+    saveChunkedState_(ss, data);
+
+    return ContentService.createTextOutput(
+      JSON.stringify({ ok: true, syncedAt: data.syncedAtEgypt || data.syncedAtUTC || '' })
+    ).setMimeType(ContentService.MimeType.JSON);
+  } catch (err) {
+    return ContentService.createTextOutput(
+      JSON.stringify({ ok: false, error: String(err) })
+    ).setMimeType(ContentService.MimeType.JSON);
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function doGet() {
+  try {
+    var ss = SpreadsheetApp.getActiveSpreadsheet();
+    var data = readChunkedState_(ss);
+    return ContentService.createTextOutput(
+      JSON.stringify({ ok: true, data: data })
+    ).setMimeType(ContentService.MimeType.JSON);
+  } catch (err) {
+    return ContentService.createTextOutput(
+      JSON.stringify({ ok: false, error: String(err) })
+    ).setMimeType(ContentService.MimeType.JSON);
+  }
 }`;
 
 export const ServantsManagerView: React.FC = () => {
@@ -40,6 +223,7 @@ export const ServantsManagerView: React.FC = () => {
     cloudSync,
     updateCloudSync,
     syncNowToCloud,
+    loadFromCloud,
     pushToast,
   } = useApp();
 
@@ -56,6 +240,7 @@ export const ServantsManagerView: React.FC = () => {
 
   const [cloudModalOpen, setCloudModalOpen] = useState(false);
   const [syncing, setSyncing] = useState(false);
+  const [loadingCloud, setLoadingCloud] = useState(false);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
 
   const openAddModal = () => {
@@ -134,13 +319,19 @@ export const ServantsManagerView: React.FC = () => {
 
   const handleCloudSync = async () => {
     setSyncing(true);
-    await syncNowToCloud();
+    await syncNowToCloud(false);
     setSyncing(false);
+  };
+
+  const handleLoadFromCloud = async () => {
+    setLoadingCloud(true);
+    await loadFromCloud();
+    setLoadingCloud(false);
   };
 
   const handleCopySnippet = () => {
     navigator.clipboard?.writeText(APPS_SCRIPT_SNIPPET);
-    pushToast('تم نسخ كود Google Apps Script بنجاح', 'info');
+    pushToast('تم نسخ كود Google Apps Script بالكامل بنجاح', 'info');
   };
 
   return (
@@ -192,8 +383,18 @@ export const ServantsManagerView: React.FC = () => {
                 <th className="py-3.5 px-4 text-start">الاسم الثلاثي</th>
                 <th className="py-3.5 px-4 text-start">رقم التليفون</th>
                 <th className="py-3.5 px-4 text-start">النوع والدور</th>
-                <th className="py-3.5 px-4 text-center">صلاحية الحضور</th>
-                <th className="py-3.5 px-4 text-center">صلاحية الافتقاد</th>
+                <th className="py-3.5 px-4 text-center">
+                  <span>صلاحية الحضور</span>
+                  <span className="block text-[10px] font-medium text-slate-500 dark:text-slate-400">
+                    (تسجيل الحضور + حضور اليوم)
+                  </span>
+                </th>
+                <th className="py-3.5 px-4 text-center">
+                  <span>صلاحية الافتقاد</span>
+                  <span className="block text-[10px] font-medium text-slate-500 dark:text-slate-400">
+                    (الافتقاد + متابعة الغياب)
+                  </span>
+                </th>
                 <th className="py-3.5 px-4 text-center">صلاحية مسؤول</th>
                 <th className="py-3.5 px-4 text-end">إدارة</th>
               </tr>
@@ -240,26 +441,37 @@ export const ServantsManagerView: React.FC = () => {
                           مفعّلة
                         </span>
                       ) : (
-                        <button
-                          type="button"
-                          role="switch"
-                          aria-checked={u.canTakeAttendance}
-                          aria-label={`صلاحية الحضور لـ ${u.fullName}`}
-                          onClick={() =>
-                            updateUser({ ...u, canTakeAttendance: !u.canTakeAttendance })
-                          }
-                          className={`relative inline-flex h-6 w-11 items-center rounded-full transition-colors cursor-pointer ${
-                            u.canTakeAttendance
-                              ? 'bg-emerald-600'
-                              : 'bg-slate-300 dark:bg-slate-700'
-                          }`}
-                        >
-                          <span
-                            className={`inline-block h-4 w-4 transform rounded-full bg-white transition-transform ${
-                              u.canTakeAttendance ? '-translate-x-6' : '-translate-x-1'
+                        <div className="inline-flex flex-col items-center gap-1">
+                          <button
+                            type="button"
+                            role="switch"
+                            aria-checked={u.canTakeAttendance}
+                            aria-label={`صلاحية الحضور (تسجيل الحضور وحضور اليوم) لـ ${u.fullName}`}
+                            onClick={() =>
+                              updateUser({ ...u, canTakeAttendance: !u.canTakeAttendance })
+                            }
+                            className={`relative inline-flex h-6 w-11 items-center rounded-full transition-colors cursor-pointer ${
+                              u.canTakeAttendance
+                                ? 'bg-emerald-600'
+                                : 'bg-slate-300 dark:bg-slate-700'
                             }`}
-                          />
-                        </button>
+                          >
+                            <span
+                              className={`inline-block h-4 w-4 transform rounded-full bg-white transition-transform ${
+                                u.canTakeAttendance ? '-translate-x-6' : '-translate-x-1'
+                              }`}
+                            />
+                          </button>
+                          <span
+                            className={`text-[10px] font-bold ${
+                              u.canTakeAttendance
+                                ? 'text-emerald-700 dark:text-emerald-400'
+                                : 'text-slate-400 dark:text-slate-500'
+                            }`}
+                          >
+                            {u.canTakeAttendance ? 'مفعّلة' : 'ملغاة'}
+                          </span>
+                        </div>
                       )}
                     </td>
 
@@ -269,24 +481,35 @@ export const ServantsManagerView: React.FC = () => {
                           مفعّلة
                         </span>
                       ) : (
-                        <button
-                          type="button"
-                          role="switch"
-                          aria-checked={u.canDoVisitation}
-                          aria-label={`صلاحية الافتقاد لـ ${u.fullName}`}
-                          onClick={() =>
-                            updateUser({ ...u, canDoVisitation: !u.canDoVisitation })
-                          }
-                          className={`relative inline-flex h-6 w-11 items-center rounded-full transition-colors cursor-pointer ${
-                            u.canDoVisitation ? 'bg-[#C99B3B]' : 'bg-slate-300 dark:bg-slate-700'
-                          }`}
-                        >
-                          <span
-                            className={`inline-block h-4 w-4 transform rounded-full bg-white transition-transform ${
-                              u.canDoVisitation ? '-translate-x-6' : '-translate-x-1'
+                        <div className="inline-flex flex-col items-center gap-1">
+                          <button
+                            type="button"
+                            role="switch"
+                            aria-checked={u.canDoVisitation}
+                            aria-label={`صلاحية الافتقاد لـ ${u.fullName}`}
+                            onClick={() =>
+                              updateUser({ ...u, canDoVisitation: !u.canDoVisitation })
+                            }
+                            className={`relative inline-flex h-6 w-11 items-center rounded-full transition-colors cursor-pointer ${
+                              u.canDoVisitation ? 'bg-[#C99B3B]' : 'bg-slate-300 dark:bg-slate-700'
                             }`}
-                          />
-                        </button>
+                          >
+                            <span
+                              className={`inline-block h-4 w-4 transform rounded-full bg-white transition-transform ${
+                                u.canDoVisitation ? '-translate-x-6' : '-translate-x-1'
+                              }`}
+                            />
+                          </button>
+                          <span
+                            className={`text-[10px] font-bold ${
+                              u.canDoVisitation
+                                ? 'text-amber-700 dark:text-amber-400'
+                                : 'text-slate-400 dark:text-slate-500'
+                            }`}
+                          >
+                            {u.canDoVisitation ? 'مفعّلة' : 'ملغاة'}
+                          </span>
+                        </div>
                       )}
                     </td>
 
@@ -494,7 +717,7 @@ export const ServantsManagerView: React.FC = () => {
                       checked={canTakeAttendance}
                       onChange={(e) => setCanTakeAttendance(e.target.checked)}
                     />
-                    <span>صلاحية الحضور (تسجيل الحضور + حضور اليوم)</span>
+                    <span>صلاحية الحضور (يظهر له تسجيل الحضور + حضور اليوم فقط)</span>
                   </label>
                   <label className="flex items-center gap-2 text-xs font-semibold cursor-pointer">
                     <input
@@ -502,7 +725,7 @@ export const ServantsManagerView: React.FC = () => {
                       checked={canDoVisitation}
                       onChange={(e) => setCanDoVisitation(e.target.checked)}
                     />
-                    <span>صلاحية الافتقاد (الافتقاد والمتابعة)</span>
+                    <span>صلاحية الافتقاد (الافتقاد والمتابعة + متابعة الغياب)</span>
                   </label>
                 </div>
               )}
@@ -563,9 +786,8 @@ export const ServantsManagerView: React.FC = () => {
             </div>
 
             <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
-              قم بلصق رابط Google Apps Script Web App هنا لمزامنة جميع الجداول (المخدومين،
-              الحضور، الافتقاد، الملاحظات) عبر الأجهزة بصيغة{' '}
-              <span className="font-mono">text/plain;charset=utf-8</span> بدون أخطاء CORS.
+              افتح Google Sheet جديد ثم من قائمة <strong>Extensions &gt; Apps Script</strong> الصق الكود أدناه واضغط{' '}
+              <strong>Deploy &gt; New deployment &gt; Web app</strong> (اختر Execute as: <strong>Me</strong> و Who has access: <strong>Anyone</strong>)، ثم الصق الرابط هنا للمزامنة الكاملة (حفظ واسترجاع) لـ 6 جداول تلقائية.
             </p>
 
             <div>
@@ -584,9 +806,18 @@ export const ServantsManagerView: React.FC = () => {
                 placeholder="https://script.google.com/macros/s/.../exec"
                 className="w-full px-3.5 py-2 text-xs font-mono bg-[#FCF9F2]/60 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-xl"
               />
+              <label className="mt-2.5 inline-flex items-center gap-2 text-xs font-semibold text-[#0E2A47] dark:text-slate-200 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={cloudSync.autoSync}
+                  onChange={(e) => updateCloudSync({ autoSync: e.target.checked })}
+                  className="rounded border-slate-300 text-emerald-600 focus:ring-emerald-500"
+                />
+                <span>تفعيل المزامنة التلقائية الفورية مع Google Sheets عند كل تعديل</span>
+              </label>
               {cloudSync.lastSyncedAtUTC && (
-                <p className="mt-1 text-[11px] text-emerald-700 dark:text-emerald-400">
-                  آخر مزامنة ناجحة:{' '}
+                <p className="mt-1.5 text-[11px] text-emerald-700 dark:text-emerald-400">
+                  آخر مزامنة ناجحة (توقيت مصر):{' '}
                   <span className="font-mono">{cloudSync.lastSyncedAtUTC}</span>
                 </p>
               )}
@@ -595,7 +826,7 @@ export const ServantsManagerView: React.FC = () => {
             <div className="space-y-2">
               <div className="flex items-center justify-between">
                 <span className="text-xs font-bold text-slate-700 dark:text-slate-300">
-                  كود Google Apps Script الجاهز للنسخ:
+                  كود Google Apps Script الكامل (حفظ + استرجاع):
                 </span>
                 <button
                   type="button"
@@ -608,13 +839,13 @@ export const ServantsManagerView: React.FC = () => {
               </div>
               <pre
                 dir="ltr"
-                className="p-3 rounded-xl bg-slate-950 text-emerald-300 text-[11px] font-mono overflow-x-auto leading-relaxed"
+                className="p-3 rounded-xl bg-slate-950 text-emerald-300 text-[11px] font-mono overflow-x-auto max-h-60 overflow-y-auto leading-relaxed"
               >
                 {APPS_SCRIPT_SNIPPET}
               </pre>
             </div>
 
-            <div className="flex items-center justify-end gap-2 pt-2">
+            <div className="flex flex-wrap items-center justify-end gap-2 pt-2">
               <button
                 type="button"
                 onClick={() => setCloudModalOpen(false)}
@@ -624,12 +855,21 @@ export const ServantsManagerView: React.FC = () => {
               </button>
               <button
                 type="button"
-                disabled={syncing}
+                disabled={loadingCloud || syncing}
+                onClick={handleLoadFromCloud}
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-bold bg-[#0E2A47] hover:bg-[#1E3A8A] text-white rounded-xl disabled:opacity-50 cursor-pointer"
+              >
+                <CloudDownload className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>{loadingCloud ? 'جاري التحميل...' : 'سحب البيانات من Google Sheets'}</span>
+              </button>
+              <button
+                type="button"
+                disabled={syncing || loadingCloud}
                 onClick={handleCloudSync}
                 className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-bold bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl disabled:opacity-50 cursor-pointer"
               >
                 <RefreshCw className={`w-3.5 h-3.5 ${syncing ? 'animate-spin' : ''}`} aria-hidden="true" />
-                <span>{syncing ? 'جاري المزامنة...' : 'مزامنة الآن مع Google Sheets'}</span>
+                <span>{syncing ? 'جاري المزامنة...' : 'رفع ومزامنة الآن'}</span>
               </button>
             </div>
           </div>
