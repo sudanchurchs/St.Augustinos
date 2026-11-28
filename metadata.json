@@ -1,6 +1,6 @@
 {
-  "name": "St. Augustine Fellowship Operations & Analytics",
-  "description": "Real-time inventory, attendance, visitation follow-up, and analytics platform for St. Augustine University Youth & Graduates Fellowship.",
+  "name": "أسرة القديس اغسطينوس للشباب الجامعي و الخريجين",
+  "description": "أسرة القديس اغسطينوس للشباب الجامعي و الخريجين",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }
