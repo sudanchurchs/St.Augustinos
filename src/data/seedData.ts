@@ -7,7 +7,12 @@ import type {
 } from '../types/app';
 import { REAL_MEMBERS_DATABASE } from './realMembersData';
 
-export const FAMILY_LOGO_PATH = '/assets/aistudio/IMG_20261128_195447_1e944f14.png';
+const BASE_URL =
+  typeof import.meta !== 'undefined' && import.meta.env?.BASE_URL
+    ? import.meta.env.BASE_URL
+    : './';
+
+export const FAMILY_LOGO_PATH = `${BASE_URL}assets/aistudio/IMG_20261128_195447_1e944f14.png`;
 export const FAMILY_BRAND_NAME = 'أسرة القديس أغسطينوس للشباب الجامعي والخريجين';
 export const FAMILY_SHORT_NAME = 'أسرة القديس أغسطينوس';
 
