@@ -25,6 +25,11 @@
   font-variant-numeric: tabular-nums;
 }
 
+tbody tr {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 56px;
+}
+
 @media print {
   .no-print {
     display: none !important;

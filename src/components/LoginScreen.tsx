@@ -27,6 +27,7 @@ export const LoginScreen: React.FC = () => {
   const [loginPassword, setLoginPassword] = useState('');
   const [showLoginPassword, setShowLoginPassword] = useState(false);
   const [loginError, setLoginError] = useState('');
+  const [loginSubmitting, setLoginSubmitting] = useState(false);
 
   // Servant registration form state
   const [regName, setRegName] = useState('');
@@ -46,13 +47,19 @@ export const LoginScreen: React.FC = () => {
     }
   };
 
-  const handleLoginSubmit = (e: React.FormEvent) => {
+  const handleLoginSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    const res = login(loginName, loginPassword);
-    if (!res.ok) {
-      setLoginError(res.error);
-    } else {
-      setLoginError('');
+    if (loginSubmitting) return;
+    setLoginSubmitting(true);
+    try {
+      const res = await login(loginName, loginPassword);
+      if (!res.ok) {
+        setLoginError(res.error);
+      } else {
+        setLoginError('');
+      }
+    } finally {
+      setLoginSubmitting(false);
     }
   };
 
@@ -274,38 +281,40 @@ export const LoginScreen: React.FC = () => {
 
                   <button
                     type="submit"
-                    className="w-full py-3 px-4 bg-gradient-to-l from-[#0E2A47] to-[#1E3A8A] hover:brightness-110 text-white text-sm font-bold rounded-xl shadow-md shadow-indigo-900/15 transition-all cursor-pointer"
+                    disabled={loginSubmitting}
+                    className="w-full py-3 px-4 bg-gradient-to-l from-[#0E2A47] to-[#1E3A8A] hover:brightness-110 text-white text-sm font-bold rounded-xl shadow-md shadow-indigo-900/15 transition-all cursor-pointer disabled:opacity-60"
                   >
-                    تسجيل دخول
+                    {loginSubmitting ? 'جاري التحقق من البيانات...' : 'تسجيل دخول'}
                   </button>
                 </form>
               </div>
             )}
 
-            {/* REGISTRATION FORM OR GREEN SUCCESS CONFIRMATION */}
+            {/* REGISTRATION FORM OR PENDING APPROVAL CONFIRMATION */}
             {mode === 'register' &&
               (registeredSuccessName ? (
                 <div
                   role="status"
-                  className="py-6 px-4 text-center space-y-5 bg-emerald-50/80 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800 rounded-2xl"
+                  className="py-6 px-4 text-center space-y-5 bg-amber-50/90 dark:bg-amber-950/30 border border-amber-300 dark:border-amber-800 rounded-2xl"
                 >
                   <div className="mx-auto w-14 h-14 rounded-full bg-emerald-600 text-white flex items-center justify-center shadow-md">
                     <CheckCircle2 className="w-8 h-8" aria-hidden="true" />
                   </div>
                   <div className="space-y-1.5">
-                    <h2 className="text-xl font-bold text-emerald-800 dark:text-emerald-300">
-                      تم تسجيل العضوية بنجاح
+                    <h2 className="text-xl font-bold text-[#0E2A47] dark:text-amber-200">
+                      تم إرسال طلب التسجيل بنجاح
                     </h2>
-                    <p className="text-xs text-emerald-700 dark:text-emerald-400 leading-relaxed">
-                      تم حفظ حسابك باسم <strong className="font-bold">{registeredSuccessName}</strong>{' '}
-                      في قائمة الخدام المسجلين. يمكنك الآن تسجيل الدخول باستخدام الاسم الثلاثي وكلمة
-                      المرور.
+                    <p className="text-xs text-slate-700 dark:text-slate-300 leading-relaxed">
+                      تم إرسال طلب تسجيلك باسم{' '}
+                      <strong className="font-bold">{registeredSuccessName}</strong> إلى مسؤولي
+                      الأسرة للمراجعة والاعتماد. بمجرد قبول تسجيلك ستتمكن من تسجيل الدخول بالاسم
+                      الثلاثي وكلمة المرور وتفعيل صلاحياتك.
                     </p>
                   </div>
                   <button
                     type="button"
                     onClick={handleGoToLogin}
-                    className="w-full py-3 px-4 bg-gradient-to-l from-emerald-600 to-emerald-700 hover:brightness-110 text-white text-sm font-bold rounded-xl shadow-md transition-all cursor-pointer"
+                    className="w-full py-3 px-4 bg-gradient-to-l from-[#0E2A47] to-[#1E3A8A] hover:brightness-110 text-white text-sm font-bold rounded-xl shadow-md transition-all cursor-pointer"
                   >
                     الانتقال إلى صفحة تسجيل الدخول
                   </button>

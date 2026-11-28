@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useDeferredValue, useEffect, useMemo, useState } from 'react';
 import {
   Check,
   CheckCircle2,
@@ -22,6 +22,7 @@ import {
   getVisibleMembersForUser,
   isMemberPresentOnDate,
   matchesMemberSearch,
+  sortMembersAlphabetically,
 } from '../utils/augustineLogic';
 import { InteractiveCalendarPopover } from './InteractiveCalendarPopover';
 
@@ -42,6 +43,7 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({ mode }) => {
 
   const [selectedDate, setSelectedDate] = useState<string>(todayUTC);
   const [search, setSearch] = useState('');
+  const deferredSearch = useDeferredValue(search);
   const [manualMemberName, setManualMemberName] = useState('');
   const [adminGenderFilter, setAdminGenderFilter] = useState<'all' | Gender>('all');
 
@@ -83,8 +85,9 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({ mode }) => {
   );
 
   const filteredMembers = useMemo(() => {
-    return visibleMembers.filter((m) => matchesMemberSearch(m, search));
-  }, [visibleMembers, search]);
+    const filtered = visibleMembers.filter((m) => matchesMemberSearch(m, deferredSearch));
+    return sortMembersAlphabetically(filtered);
+  }, [visibleMembers, deferredSearch]);
 
   const todayRecordsByMember = useMemo(() => {
     const map = new Map<string, { timestampUTC: string; recordedByName: string }>();

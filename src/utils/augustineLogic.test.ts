@@ -8,20 +8,24 @@ import {
   extractCloudPayload,
   filterMembersByAbsenceDuration,
   filterMembersByExactAbsenceBucket,
+  filterServantsForCombobox,
   findDatabaseSheetName,
   getAllowedTabsForUser,
+  getApprovedUsers,
   getCurrentEgyptDate,
   getCurrentEgyptTime,
   getCurrentUTCDate,
   getDaysSinceLastAttendance,
   getExactAbsenceDayRange,
   getLatestAttendanceDate,
+  getPendingServantRegistrations,
   getUpcomingBirthdays,
   getVisibleMembersForUser,
   groupAttendanceDatesHierarchy,
   matchesArabicSearch,
   matchesMemberSearch,
   normalizeArabic,
+  normalizePasswordForCompare,
   parseAttendanceHtmlDocument,
   parseAttendanceSheetMatrix,
   parseImportedMemberRows,
@@ -29,6 +33,7 @@ import {
   resetVisitationCycle,
   resolveInitialCloudSyncConfig,
   selectMembersForSpecialAssignment,
+  sortMembersAlphabetically,
   sortMembersUnvisitedFirst,
   toggleMemberAttendance,
 } from './augustineLogic';
@@ -508,6 +513,79 @@ test('Session-anchored absence buckets: first day 13.10 -> missed 20.10 = 1w onl
     ['4']
   );
 });
+
+test('sortMembersAlphabetically places newly added members in strict Arabic alphabetical order rather than top', () => {
+  const unsorted = [
+    { id: 'new-1', fullName: 'يوسف زكريا' },
+    { id: 'm-1', fullName: 'أبانوب مجدي' },
+    { id: 'm-2', fullName: 'باسم عادل' },
+    { id: 'm-3', fullName: 'تامر فوزي' },
+    { id: 'new-2', fullName: 'إبراهيم سامي' },
+  ];
+  const sorted = sortMembersAlphabetically(unsorted);
+  assert.deepEqual(
+    sorted.map((m) => m.fullName),
+    ['أبانوب مجدي', 'إبراهيم سامي', 'باسم عادل', 'تامر فوزي', 'يوسف زكريا']
+  );
+});
+
+test('normalizePasswordForCompare trims whitespace and converts Arabic-Indic digits', () => {
+  assert.equal(normalizePasswordForCompare('  ١٢٣٤  '), '1234');
+  assert.equal(normalizePasswordForCompare('pass ٢٠٢٦'), 'pass 2026');
+  assert.equal(normalizePasswordForCompare('۰۹۸۷'), '0987');
+});
+
+test('Pending servant registrations are isolated from approved users and combobox filtering works with Arabic search', () => {
+  const mixedUsers: UserAccount[] = [
+    ...users,
+    {
+      id: 'p1',
+      fullName: 'مايكل نادر',
+      phone: '01234567890',
+      password: '9999',
+      role: 'servant',
+      gender: 'male',
+      canTakeAttendance: false,
+      canDoVisitation: false,
+      approvalStatus: 'pending',
+    },
+    {
+      id: 'ap1',
+      fullName: 'بيتر ماهر',
+      phone: '01234567891',
+      password: '8888',
+      role: 'servant',
+      gender: 'male',
+      canTakeAttendance: false,
+      canDoVisitation: false,
+      approvalStatus: 'approved',
+    },
+  ];
+
+  const pending = getPendingServantRegistrations(mixedUsers);
+  assert.deepEqual(pending.map((u) => u.id), ['p1']);
+
+  const approved = getApprovedUsers(mixedUsers);
+  assert.equal(approved.some((u) => u.id === 'p1'), false);
+  assert.equal(approved.some((u) => u.id === 'ap1'), true);
+
+  // Newly approved servant with zero permissions has NO tabs
+  const approvedZeroPerm = approved.find((u) => u.id === 'ap1')!;
+  assert.deepEqual(getAllowedTabsForUser(approvedZeroPerm), []);
+
+  // Combobox returns all approved users alphabetically when query is empty, never includes pending
+  const allCombobox = filterServantsForCombobox(mixedUsers, '');
+  assert.equal(allCombobox.some((u) => u.id === 'p1'), false);
+  assert.equal(allCombobox.length, approved.length);
+
+  // Combobox filters by Arabic normalized prefix/substring
+  const filtered = filterServantsForCombobox(mixedUsers, 'ابانوب');
+  assert.deepEqual(filtered.map((u) => u.fullName), ['أبانوب جرجس']);
+
+  const filteredPending = filterServantsForCombobox(mixedUsers, 'مايكل');
+  assert.equal(filteredPending.length, 0);
+});
+
 
 
 

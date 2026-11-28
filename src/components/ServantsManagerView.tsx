@@ -1,5 +1,7 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import {
+  BellRing,
+  CheckCircle2,
   Cloud,
   CloudDownload,
   Copy,
@@ -9,10 +11,12 @@ import {
   ShieldCheck,
   Trash2,
   UserCheck,
+  UserX,
   X,
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import type { Gender, Role, UserAccount } from '../types/app';
+import { getApprovedUsers, getPendingServantRegistrations } from '../utils/augustineLogic';
 
 export const APPS_SCRIPT_SNIPPET = `/**
  * قاعدة بيانات أسرة القديس أغسطينوس للشباب الجامعي والخريجين
@@ -220,6 +224,8 @@ export const ServantsManagerView: React.FC = () => {
     addUser,
     updateUser,
     deleteUser,
+    approveServantRegistration,
+    rejectServantRegistration,
     cloudSync,
     updateCloudSync,
     syncNowToCloud,
@@ -231,6 +237,7 @@ export const ServantsManagerView: React.FC = () => {
   const [editingUser, setEditingUser] = useState<UserAccount | null>(null);
   const [fullName, setFullName] = useState('');
   const [phone, setPhone] = useState('');
+  const [birthDate, setBirthDate] = useState('');
   const [password, setPassword] = useState('');
   const [role, setRole] = useState<Role>('servant');
   const [gender, setGender] = useState<Gender>('male');
@@ -243,11 +250,19 @@ export const ServantsManagerView: React.FC = () => {
   const [loadingCloud, setLoadingCloud] = useState(false);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
 
+  const pendingRegistrations = useMemo(
+    () => getPendingServantRegistrations(users),
+    [users]
+  );
+
+  const approvedUsers = useMemo(() => getApprovedUsers(users), [users]);
+
   const openAddModal = () => {
     setEditingUser(null);
     setFullName('');
     setPhone('');
-    setPassword('1234');
+    setBirthDate('');
+    setPassword('');
     setRole('servant');
     setGender('male');
     setCanTakeAttendance(true);
@@ -260,6 +275,7 @@ export const ServantsManagerView: React.FC = () => {
     setEditingUser(u);
     setFullName(u.fullName);
     setPhone(u.phone || '');
+    setBirthDate(u.birthDate || '');
     setPassword(u.password);
     setRole(u.role);
     setGender(u.gender);
@@ -281,9 +297,11 @@ export const ServantsManagerView: React.FC = () => {
         ...editingUser,
         fullName: fullName.trim(),
         phone: phone.trim(),
+        birthDate: birthDate.trim() || undefined,
         password: password.trim(),
         role,
         gender,
+        approvalStatus: 'approved',
         canTakeAttendance: role === 'admin' ? true : canTakeAttendance,
         canDoVisitation: role === 'admin' ? true : canDoVisitation,
       });
@@ -292,9 +310,11 @@ export const ServantsManagerView: React.FC = () => {
       const res = addUser({
         fullName: fullName.trim(),
         phone: phone.trim(),
+        birthDate: birthDate.trim() || undefined,
         password: password.trim(),
         role,
         gender,
+        approvalStatus: 'approved',
         canTakeAttendance: role === 'admin' ? true : canTakeAttendance,
         canDoVisitation: role === 'admin' ? true : canDoVisitation,
       });
@@ -367,12 +387,86 @@ export const ServantsManagerView: React.FC = () => {
         </div>
       </div>
 
+      {/* Pending Self-Registrations Notification Panel */}
+      {pendingRegistrations.length > 0 && (
+        <section
+          aria-label="طلبات تسجيل خدام جدد بانتظار المراجعة"
+          data-testid="servants-pending-panel"
+          className="bg-amber-50/90 dark:bg-amber-950/30 border-2 border-amber-400/90 dark:border-amber-700 rounded-2xl p-5 shadow-sm space-y-4"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2.5">
+              <div className="p-2 rounded-xl bg-amber-500 text-white shadow-xs">
+                <BellRing className="w-5 h-5" aria-hidden="true" />
+              </div>
+              <div>
+                <h3 className="text-base font-bold text-[#0E2A47] dark:text-amber-200">
+                  إشعار تسجيل خادم جديد ({pendingRegistrations.length})
+                </h3>
+                <p className="text-xs text-slate-600 dark:text-slate-300 mt-0.5">
+                  قام خادم جديد بالتسجيل عبر صفحة «تسجيل عضوية» — اختر قبول التسجيل ليظهر في قائمة
+                  الخدام (بدون صلاحيات حتى تقوم بتفعيلها) أو رفض التسجيل.
+                </p>
+              </div>
+            </div>
+          </div>
+
+          <div className="space-y-2.5">
+            {pendingRegistrations.map((req) => (
+              <div
+                key={req.id}
+                className="bg-white dark:bg-slate-900 border border-amber-200 dark:border-slate-700 rounded-xl p-4 flex flex-wrap items-center justify-between gap-3 shadow-2xs"
+              >
+                <div className="min-w-0 space-y-0.5">
+                  <p className="text-sm font-bold text-[#0E2A47] dark:text-slate-100">
+                    {req.fullName}
+                  </p>
+                  <p className="text-xs text-slate-500 dark:text-slate-400">
+                    هاتف: <span className="font-mono tabular-nums">{req.phone || '—'}</span> · النوع:{' '}
+                    <span className="font-semibold">
+                      {req.gender === 'male' ? 'ذكر (شباب)' : 'أنثى (شابات)'}
+                    </span>
+                    {req.registeredAtUTC && (
+                      <>
+                        {' · '}تاريخ الطلب:{' '}
+                        <span className="font-mono">{req.registeredAtUTC.split('T')[0]}</span>
+                      </>
+                    )}
+                  </p>
+                </div>
+
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => approveServantRegistration(req.id)}
+                    aria-label={`قبول تسجيل ${req.fullName}`}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-bold bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl shadow-xs transition-colors cursor-pointer whitespace-nowrap"
+                  >
+                    <CheckCircle2 className="w-4 h-4" aria-hidden="true" />
+                    <span>قبول التسجيل</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => rejectServantRegistration(req.id)}
+                    aria-label={`رفض تسجيل ${req.fullName}`}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-bold bg-red-600 hover:bg-red-700 text-white rounded-xl shadow-xs transition-colors cursor-pointer whitespace-nowrap"
+                  >
+                    <UserX className="w-4 h-4" aria-hidden="true" />
+                    <span>رفض التسجيل</span>
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
+
       {/* Users & Permissions Table */}
       <div className="bg-white dark:bg-slate-900 border border-amber-200/70 dark:border-slate-800 rounded-2xl shadow-sm overflow-hidden">
-        {users.filter((u) => u.role === 'servant').length === 0 && (
+        {approvedUsers.filter((u) => u.role === 'servant').length === 0 && (
           <div className="px-4 py-3 bg-amber-50/70 dark:bg-slate-950/70 border-b border-amber-200/60 dark:border-slate-800 text-xs text-slate-600 dark:text-slate-400">
-            لم يسجّل أي خادم عضويته بعد عبر صفحة «تسجيل عضوية». سيظهر كل خادم جديد هنا تلقائياً مع
-            إمكانية تعديل صلاحياته أو ترقيته إلى مسؤول.
+            لا يوجد خدام مقبولون حالياً. يمكنك إضافة خادم أو مسؤول فوراً من زر «إضافة مسؤول / خادم»،
+            أو قبول طلبات التسجيل الواردة من صفحة «تسجيل عضوية».
           </div>
         )}
 
@@ -400,7 +494,7 @@ export const ServantsManagerView: React.FC = () => {
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-              {users.map((u) => {
+              {approvedUsers.map((u) => {
                 const isAdminAccount = u.role === 'admin';
                 const isSelf = u.id === currentUser?.id;
                 const isConfirming = confirmDeleteId === u.id;
@@ -419,6 +513,11 @@ export const ServantsManagerView: React.FC = () => {
                         )}
                         <span>{u.fullName}</span>
                       </p>
+                      {u.birthDate && (
+                        <p className="text-[11px] font-mono text-slate-500 dark:text-slate-400 mt-0.5">
+                          تاريخ الميلاد: {u.birthDate}
+                        </p>
+                      )}
                     </td>
 
                     <td className="py-3.5 px-4 font-mono tabular-nums text-xs text-slate-600 dark:text-slate-300">
@@ -663,9 +762,26 @@ export const ServantsManagerView: React.FC = () => {
                     type="text"
                     value={password}
                     onChange={(e) => setPassword(e.target.value)}
+                    placeholder="أدخل كلمة المرور"
                     className="w-full px-3.5 py-2 text-sm font-mono bg-[#FCF9F2]/60 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-xl"
                   />
                 </div>
+              </div>
+
+              <div>
+                <label
+                  htmlFor="srv-birthdate"
+                  className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1"
+                >
+                  تاريخ الميلاد
+                </label>
+                <input
+                  id="srv-birthdate"
+                  type="date"
+                  value={birthDate}
+                  onChange={(e) => setBirthDate(e.target.value)}
+                  className="w-full px-3.5 py-2 text-sm font-mono bg-[#FCF9F2]/60 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-xl"
+                />
               </div>
 
               <div className="grid grid-cols-2 gap-3">

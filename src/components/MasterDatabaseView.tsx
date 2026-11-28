@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useDeferredValue, useMemo, useRef, useState } from 'react';
 import {
   Download,
   FileSpreadsheet,
@@ -19,6 +19,7 @@ import {
   matchesArabicSearch,
   matchesMemberSearch,
   parseSheetMatrixToMembers,
+  sortMembersAlphabetically,
 } from '../utils/augustineLogic';
 
 export const MasterDatabaseView: React.FC = () => {
@@ -35,6 +36,7 @@ export const MasterDatabaseView: React.FC = () => {
 
   const [subTab, setSubTab] = useState<'members' | 'logs'>('members');
   const [search, setSearch] = useState('');
+  const deferredSearch = useDeferredValue(search);
   const [genderFilter, setGenderFilter] = useState<'all' | Gender>('all');
   const [importMode, setImportMode] = useState<'merge' | 'replace'>('replace');
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -57,11 +59,12 @@ export const MasterDatabaseView: React.FC = () => {
   const memberMap = useMemo(() => new Map(members.map((m) => [m.id, m])), [members]);
 
   const filteredMembers = useMemo(() => {
-    return members.filter((m) => {
+    const filtered = members.filter((m) => {
       if (genderFilter !== 'all' && m.gender !== genderFilter) return false;
-      return matchesMemberSearch(m, search);
+      return matchesMemberSearch(m, deferredSearch);
     });
-  }, [members, genderFilter, search]);
+    return sortMembersAlphabetically(filtered);
+  }, [members, genderFilter, deferredSearch]);
 
   const filteredLogs = useMemo(() => {
     return attendanceRecords.filter((r) => {
@@ -69,12 +72,12 @@ export const MasterDatabaseView: React.FC = () => {
       if (!m) return false;
       if (genderFilter !== 'all' && m.gender !== genderFilter) return false;
       return (
-        matchesArabicSearch(m.fullName, search) ||
-        matchesArabicSearch(r.recordedByName, search) ||
-        r.dateUTC.includes(search.trim())
+        matchesArabicSearch(m.fullName, deferredSearch) ||
+        matchesArabicSearch(r.recordedByName, deferredSearch) ||
+        r.dateUTC.includes(deferredSearch.trim())
       );
     });
-  }, [attendanceRecords, memberMap, genderFilter, search]);
+  }, [attendanceRecords, memberMap, genderFilter, deferredSearch]);
 
   const openAddModal = () => {
     setEditingMember(null);

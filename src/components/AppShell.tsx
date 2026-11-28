@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   BarChart3,
   CalendarDays,
@@ -19,10 +19,44 @@ import {
 import { useApp } from '../context/AppContext';
 import { FAMILY_BRAND_NAME, FAMILY_LOGO_PATH, FAMILY_SHORT_NAME } from '../data/seedData';
 import type { TabId } from '../types/app';
+import { getCurrentEgyptTime, getPendingServantRegistrations } from '../utils/augustineLogic';
 
 interface AppShellProps {
   children: React.ReactNode;
 }
+
+const LiveEgyptClock: React.FC<{ todayUTC: string }> = React.memo(({ todayUTC }) => {
+  const [timeStr, setTimeStr] = useState<string>(() => getCurrentEgyptTime());
+
+  useEffect(() => {
+    const id = window.setInterval(() => {
+      setTimeStr(getCurrentEgyptTime());
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, []);
+
+  return (
+    <div className="flex items-center gap-2 sm:gap-3 shrink-0 text-xs text-slate-600 dark:text-slate-400 whitespace-nowrap">
+      <span className="hidden md:inline">التاريخ والوقت (مصر):</span>
+      <span
+        data-testid="live-egypt-date"
+        className="font-mono tabular-nums font-bold text-[#0E2A47] dark:text-amber-300"
+      >
+        {todayUTC}
+      </span>
+      <span className="text-amber-400" aria-hidden="true">
+        ·
+      </span>
+      <span
+        data-testid="live-egypt-time"
+        className="font-mono tabular-nums font-bold text-emerald-700 dark:text-emerald-400"
+      >
+        {timeStr}
+      </span>
+    </div>
+  );
+});
+LiveEgyptClock.displayName = 'LiveEgyptClock';
 
 const TAB_META: Record<
   TabId,
@@ -42,6 +76,7 @@ const TAB_META: Record<
 export const AppShell: React.FC<AppShellProps> = ({ children }) => {
   const {
     currentUser,
+    users,
     allowedTabs,
     activeTab,
     setActiveTab,
@@ -49,19 +84,28 @@ export const AppShell: React.FC<AppShellProps> = ({ children }) => {
     theme,
     toggleTheme,
     todayUTC,
-    currentEgyptTime,
     toasts,
     dismissToast,
     confidentialNotes,
   } = useApp();
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
+  const pendingRegistrationsCount = useMemo(
+    () => (currentUser?.role === 'admin' ? getPendingServantRegistrations(users).length : 0),
+    [currentUser?.role, users]
+  );
+
+  const unreviewedNotesCount = useMemo(
+    () =>
+      currentUser?.role === 'admin'
+        ? confidentialNotes.filter((n) => !n.reviewedByAdmin).length
+        : 0,
+    [currentUser?.role, confidentialNotes]
+  );
+
   if (!currentUser) return null;
 
-  const unreviewedNotesCount =
-    currentUser.role === 'admin'
-      ? confidentialNotes.filter((n) => !n.reviewedByAdmin).length
-      : 0;
+  const analyticsBadgeCount = unreviewedNotesCount + pendingRegistrationsCount;
 
   const handleNavClick = (tab: TabId) => {
     setActiveTab(tab);
@@ -113,7 +157,7 @@ export const AppShell: React.FC<AppShellProps> = ({ children }) => {
                 <Icon className="w-4 h-4 shrink-0" aria-hidden="true" />
                 <span className="truncate">{meta.label}</span>
               </span>
-              {tabId === 'admin_analytics' && unreviewedNotesCount > 0 && (
+              {tabId === 'admin_analytics' && analyticsBadgeCount > 0 && (
                 <span
                   className={`text-xs font-mono tabular-nums font-bold px-1.5 py-0.5 rounded-md ${
                     isActive
@@ -121,7 +165,19 @@ export const AppShell: React.FC<AppShellProps> = ({ children }) => {
                       : 'bg-amber-400/20 text-[#F5D37D]'
                   }`}
                 >
-                  {unreviewedNotesCount}
+                  {analyticsBadgeCount}
+                </span>
+              )}
+              {tabId === 'servants_manager' && pendingRegistrationsCount > 0 && (
+                <span
+                  data-testid="pending-servants-nav-badge"
+                  className={`text-xs font-mono tabular-nums font-bold px-1.5 py-0.5 rounded-md ${
+                    isActive
+                      ? 'bg-[#0E2A47] text-[#F5D37D]'
+                      : 'bg-rose-500 text-white'
+                  }`}
+                >
+                  {pendingRegistrationsCount}
                 </span>
               )}
             </button>
@@ -237,29 +293,12 @@ export const AppShell: React.FC<AppShellProps> = ({ children }) => {
                 /
               </span>
               <h1 className="font-bold text-[#0E2A47] dark:text-slate-100 truncate">
-                {TAB_META[activeTab]?.label}
+                {allowedTabs.length === 0 ? 'بانتظار تفعيل الصلاحيات' : TAB_META[activeTab]?.label}
               </h1>
             </div>
           </div>
 
-          <div className="flex items-center gap-2 sm:gap-3 shrink-0 text-xs text-slate-600 dark:text-slate-400 whitespace-nowrap">
-            <span className="hidden md:inline">التاريخ والوقت (مصر):</span>
-            <span
-              data-testid="live-egypt-date"
-              className="font-mono tabular-nums font-bold text-[#0E2A47] dark:text-amber-300"
-            >
-              {todayUTC}
-            </span>
-            <span className="text-amber-400" aria-hidden="true">
-              ·
-            </span>
-            <span
-              data-testid="live-egypt-time"
-              className="font-mono tabular-nums font-bold text-emerald-700 dark:text-emerald-400"
-            >
-              {currentEgyptTime}
-            </span>
-          </div>
+          <LiveEgyptClock todayUTC={todayUTC} />
         </header>
 
         {/* Printable Report Header (hidden on screen, visible on print) */}
@@ -276,7 +315,7 @@ export const AppShell: React.FC<AppShellProps> = ({ children }) => {
                 <h2 className="text-xl font-bold text-[#0E2A47]">{FAMILY_BRAND_NAME}</h2>
                 <p className="text-xs text-slate-600 mt-1">
                   تقرير رسمي · تاريخ الطباعة (توقيت مصر):{' '}
-                  <span className="font-mono">{todayUTC} · {currentEgyptTime}</span>
+                  <span className="font-mono">{todayUTC}</span>
                 </p>
               </div>
             </div>

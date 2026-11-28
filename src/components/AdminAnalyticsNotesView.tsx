@@ -1,6 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import {
   BarChart3,
+  BellRing,
   Cake,
   CheckCircle2,
   Clock,
@@ -11,6 +12,7 @@ import {
   Search,
   UserCheck,
   Users,
+  UserX,
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import { FAMILY_BRAND_NAME, FAMILY_LOGO_PATH } from '../data/seedData';
@@ -20,8 +22,10 @@ import {
   buildWhatsAppUrl,
   filterMembersByExactAbsenceBucket,
   formatTimeFromUTC,
+  getApprovedUsers,
   getExactAbsenceDayRange,
   getLatestAttendanceDate,
+  getPendingServantRegistrations,
   getUpcomingBirthdays,
   matchesArabicSearch,
 } from '../utils/augustineLogic';
@@ -38,6 +42,8 @@ export const AdminAnalyticsNotesView: React.FC = () => {
     visitHistory,
     confidentialNotes,
     toggleNoteReviewed,
+    approveServantRegistration,
+    rejectServantRegistration,
     pushToast,
     todayUTC,
   } = useApp();
@@ -54,6 +60,11 @@ export const AdminAnalyticsNotesView: React.FC = () => {
   const [absenceDurationUnit, setAbsenceDurationUnit] = useState<AbsenceDurationUnit>('week');
 
   const memberMap = useMemo(() => new Map(members.map((m) => [m.id, m])), [members]);
+  const pendingRegistrations = useMemo(
+    () => getPendingServantRegistrations(users),
+    [users]
+  );
+  const approvedUsers = useMemo(() => getApprovedUsers(users), [users]);
 
   const totalMales = members.filter((m) => m.gender === 'male').length;
   const totalFemales = members.filter((m) => m.gender === 'female').length;
@@ -170,6 +181,71 @@ export const AdminAnalyticsNotesView: React.FC = () => {
           </div>
         </div>
       </section>
+
+      {/* Pending Servant Registration Notification (disappears immediately once approved or rejected) */}
+      {pendingRegistrations.length > 0 && (
+        <section
+          aria-label="إشعار تسجيل خادم جديد"
+          data-testid="analytics-pending-panel"
+          className="bg-amber-50/90 dark:bg-amber-950/30 border-2 border-amber-400/90 dark:border-amber-700 rounded-2xl p-5 shadow-sm space-y-3.5"
+        >
+          <div className="flex items-center gap-2.5">
+            <div className="p-2 rounded-xl bg-amber-500 text-white shadow-xs">
+              <BellRing className="w-5 h-5" aria-hidden="true" />
+            </div>
+            <div>
+              <h3 className="text-base font-bold text-[#0E2A47] dark:text-amber-200">
+                إشعار تسجيل خادم جديد ({pendingRegistrations.length})
+              </h3>
+              <p className="text-xs text-slate-600 dark:text-slate-300 mt-0.5">
+                بمجرد قبول أو رفض الطلب ستختفي هذه الرسالة تلقائياً من لوحة الإحصائيات والملاحظات.
+              </p>
+            </div>
+          </div>
+
+          <div className="space-y-2.5">
+            {pendingRegistrations.map((req) => (
+              <div
+                key={req.id}
+                className="bg-white dark:bg-slate-900 border border-amber-200 dark:border-slate-700 rounded-xl p-4 flex flex-wrap items-center justify-between gap-3 shadow-2xs"
+              >
+                <div className="min-w-0 space-y-0.5">
+                  <p className="text-sm font-bold text-[#0E2A47] dark:text-slate-100">
+                    {req.fullName}
+                  </p>
+                  <p className="text-xs text-slate-500 dark:text-slate-400">
+                    هاتف: <span className="font-mono tabular-nums">{req.phone || '—'}</span> · النوع:{' '}
+                    <span className="font-semibold">
+                      {req.gender === 'male' ? 'ذكر (شباب)' : 'أنثى (شابات)'}
+                    </span>
+                  </p>
+                </div>
+
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => approveServantRegistration(req.id)}
+                    aria-label={`قبول تسجيل ${req.fullName}`}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-bold bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl shadow-xs transition-colors cursor-pointer whitespace-nowrap"
+                  >
+                    <CheckCircle2 className="w-4 h-4" aria-hidden="true" />
+                    <span>قبول التسجيل</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => rejectServantRegistration(req.id)}
+                    aria-label={`رفض تسجيل ${req.fullName}`}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-bold bg-red-600 hover:bg-red-700 text-white rounded-xl shadow-xs transition-colors cursor-pointer whitespace-nowrap"
+                  >
+                    <UserX className="w-4 h-4" aria-hidden="true" />
+                    <span>رفض التسجيل</span>
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
 
       {/* Vibrant 4-Card KPI Strip */}
       <section
@@ -531,7 +607,7 @@ export const AdminAnalyticsNotesView: React.FC = () => {
             className="px-3 py-2 text-xs font-semibold bg-[#FCF9F2]/70 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-xl"
           >
             <option value="all">جميع الخدام</option>
-            {users.map((u) => (
+            {approvedUsers.map((u) => (
               <option key={u.id} value={u.id}>
                 {u.fullName}
               </option>

@@ -23,26 +23,65 @@ export function safeParseJson<T>(raw: string | null, fallback: T): T {
 
 export const EGYPT_TIMEZONE = 'Africa/Cairo';
 
+const EGYPT_DATE_FORMATTER = (() => {
+  try {
+    return new Intl.DateTimeFormat('en-CA', {
+      timeZone: EGYPT_TIMEZONE,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    });
+  } catch {
+    return null;
+  }
+})();
+
+const EGYPT_TIME_FORMATTER = (() => {
+  try {
+    return new Intl.DateTimeFormat('ar-EG', {
+      timeZone: EGYPT_TIMEZONE,
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hour12: true,
+      numberingSystem: 'latn',
+    });
+  } catch {
+    return null;
+  }
+})();
+
+const EGYPT_SHORT_TIME_FORMATTER = (() => {
+  try {
+    return new Intl.DateTimeFormat('ar-EG', {
+      timeZone: EGYPT_TIMEZONE,
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: true,
+      numberingSystem: 'latn',
+    });
+  } catch {
+    return null;
+  }
+})();
+
 /**
  * Returns the exact current date (YYYY-MM-DD) in Egypt timezone (Africa/Cairo),
  * accounting accurately for UTC+2 / DST transitions.
  */
 export function getCurrentEgyptDate(now: Date = new Date()): string {
-  try {
-    const parts = new Intl.DateTimeFormat('en-CA', {
-      timeZone: EGYPT_TIMEZONE,
-      year: 'numeric',
-      month: '2-digit',
-      day: '2-digit',
-    }).formatToParts(now);
-    const y = parts.find((p) => p.type === 'year')?.value;
-    const m = parts.find((p) => p.type === 'month')?.value;
-    const d = parts.find((p) => p.type === 'day')?.value;
-    if (y && m && d) {
-      return `${y}-${m}-${d}`;
+  if (EGYPT_DATE_FORMATTER) {
+    try {
+      const parts = EGYPT_DATE_FORMATTER.formatToParts(now);
+      const y = parts.find((p) => p.type === 'year')?.value;
+      const m = parts.find((p) => p.type === 'month')?.value;
+      const d = parts.find((p) => p.type === 'day')?.value;
+      if (y && m && d) {
+        return `${y}-${m}-${d}`;
+      }
+    } catch {
+      // Fallback below
     }
-  } catch {
-    // Fallback to UTC+2 offset if Intl timezone data is unavailable
   }
   const cairoMs = now.getTime() + 2 * 60 * 60 * 1000;
   return new Date(cairoMs).toISOString().split('T')[0];
@@ -59,32 +98,23 @@ export function getCurrentUTCDate(now: Date = new Date()): string {
  * Returns the live second-accurate wall-clock time in Egypt (Africa/Cairo), e.g. "12:08:42 ص".
  */
 export function getCurrentEgyptTime(now: Date = new Date()): string {
-  try {
-    return new Intl.DateTimeFormat('ar-EG', {
-      timeZone: EGYPT_TIMEZONE,
-      hour: '2-digit',
-      minute: '2-digit',
-      second: '2-digit',
-      hour12: true,
-      numberingSystem: 'latn',
-    }).format(now);
-  } catch {
-    const cairoMs = now.getTime() + 2 * 60 * 60 * 1000;
-    return new Date(cairoMs).toISOString().slice(11, 19);
+  if (EGYPT_TIME_FORMATTER) {
+    try {
+      return EGYPT_TIME_FORMATTER.format(now);
+    } catch {
+      // Fallback below
+    }
   }
+  const cairoMs = now.getTime() + 2 * 60 * 60 * 1000;
+  return new Date(cairoMs).toISOString().slice(11, 19);
 }
 
 export function formatTimeFromUTC(iso: string): string {
+  if (!EGYPT_SHORT_TIME_FORMATTER) return '';
   try {
     const d = new Date(iso);
     if (Number.isNaN(d.getTime())) return '';
-    return new Intl.DateTimeFormat('ar-EG', {
-      timeZone: EGYPT_TIMEZONE,
-      hour: '2-digit',
-      minute: '2-digit',
-      hour12: true,
-      numberingSystem: 'latn',
-    }).format(d);
+    return EGYPT_SHORT_TIME_FORMATTER.format(d);
   } catch {
     return '';
   }
@@ -1780,6 +1810,65 @@ export function extractCloudPayload(responseJson: unknown): Record<string, unkno
   }
   return envelope;
 }
+
+const ARABIC_COLLATOR = new Intl.Collator('ar', { sensitivity: 'base' });
+
+/**
+ * Sorts members strictly in Arabic alphabetical order by fullName.
+ * Ensures newly added members never stick at the top of Master Database or Attendance lists.
+ */
+export function sortMembersAlphabetically<T extends Pick<Member, 'fullName'>>(list: T[]): T[] {
+  return [...list].sort((a, b) =>
+    ARABIC_COLLATOR.compare(
+      normalizeArabic(a.fullName).trim(),
+      normalizeArabic(b.fullName).trim()
+    )
+  );
+}
+
+/**
+ * Normalizes passwords for reliable login matching across mobile Arabic/English keyboards:
+ * trims surrounding whitespace and converts Arabic-Indic digits (٠-٩) to ASCII digits (0-9).
+ */
+export function normalizePasswordForCompare(password: string): string {
+  return toAsciiDigits(String(password ?? '')).trim();
+}
+
+/**
+ * Returns self-registered servants still awaiting Admin approval.
+ */
+export function getPendingServantRegistrations(users: UserAccount[]): UserAccount[] {
+  return users.filter((u) => u.approvalStatus === 'pending');
+}
+
+/**
+ * Returns approved accounts (all admins + approved servants; excludes pending registrations).
+ */
+export function getApprovedUsers(users: UserAccount[]): UserAccount[] {
+  return users.filter((u) => u.approvalStatus !== 'pending');
+}
+
+/**
+ * Filters approved registered users (from Servants Manager) for the Special Visitation combobox.
+ * Matches normalized Arabic substrings and returns all eligible servants when query is empty.
+ */
+export function filterServantsForCombobox(
+  users: UserAccount[],
+  query: string
+): UserAccount[] {
+  const approved = getApprovedUsers(users);
+  const filtered = query.trim()
+    ? approved.filter((u) => matchesArabicSearch(u.fullName, query))
+    : approved;
+  return [...filtered].sort((a, b) => {
+    // Prioritize servants with visitation permission, then alphabetical Arabic order
+    const scoreA = a.role === 'servant' && a.canDoVisitation ? 0 : a.role === 'servant' ? 1 : 2;
+    const scoreB = b.role === 'servant' && b.canDoVisitation ? 0 : b.role === 'servant' ? 1 : 2;
+    if (scoreA !== scoreB) return scoreA - scoreB;
+    return ARABIC_COLLATOR.compare(normalizeArabic(a.fullName), normalizeArabic(b.fullName));
+  });
+}
+
 
 
 

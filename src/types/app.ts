@@ -25,6 +25,9 @@ export interface UserAccount {
   canTakeAttendance: boolean; // صلاحية الحضور
   canDoVisitation: boolean; // صلاحية الافتقاد
   phone?: string;
+  birthDate?: string; // تاريخ الميلاد YYYY-MM-DD
+  approvalStatus?: 'approved' | 'pending'; // حالة موافقة المسؤولين على التسجيل الذاتي
+  registeredAtUTC?: string;
 }
 
 export interface Member {

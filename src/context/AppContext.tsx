@@ -1,4 +1,4 @@
-import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import {
   INITIAL_ASSIGNMENTS,
   INITIAL_ATTENDANCE,
@@ -31,13 +31,17 @@ import {
   getCurrentEgyptTime,
   normalizeArabic,
   normalizeImportedGender,
+  normalizePasswordForCompare,
   type ParsedAttendanceHit,
   resetVisitationCycle,
   resolveInitialCloudSyncConfig,
   safeParseJson,
   selectMembersForSpecialAssignment,
+  sortMembersAlphabetically,
   toggleMemberAttendance,
 } from '../utils/augustineLogic';
+
+const REALTIME_CHANNEL_NAME = 'st_aug_realtime_sync_v1';
 
 const STORAGE_KEYS = {
   users: 'st_aug_users_v4',
@@ -55,7 +59,6 @@ const STORAGE_KEYS = {
 
 interface AppContextValue {
   todayUTC: string;
-  currentEgyptTime: string;
   theme: ThemeMode;
   toggleTheme: () => void;
   users: UserAccount[];
@@ -63,7 +66,10 @@ interface AppContextValue {
   activeTab: TabId;
   setActiveTab: (tab: TabId) => void;
   allowedTabs: TabId[];
-  login: (fullName: string, password: string) => { ok: true } | { ok: false; error: string };
+  login: (
+    fullName: string,
+    password: string
+  ) => Promise<{ ok: true } | { ok: false; error: string }>;
   registerServant: (params: {
     fullName: string;
     phone: string;
@@ -75,6 +81,8 @@ interface AppContextValue {
   addUser: (user: Omit<UserAccount, 'id'>) => { ok: true } | { ok: false; error: string };
   updateUser: (user: UserAccount) => void;
   deleteUser: (id: string) => void;
+  approveServantRegistration: (id: string) => void;
+  rejectServantRegistration: (id: string) => void;
   // Members
   members: Member[];
   addMember: (member: Omit<Member, 'id' | 'isVisited'>) => void;
@@ -149,7 +157,6 @@ const AppContext = createContext<AppContextValue | null>(null);
 
 export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [todayUTC, setTodayUTC] = useState<string>(() => getCurrentEgyptDate());
-  const [currentEgyptTime, setCurrentEgyptTime] = useState<string>(() => getCurrentEgyptTime());
   const [theme, setTheme] = useState<ThemeMode>(() =>
     localStorage.getItem(STORAGE_KEYS.theme) === 'dark' ? 'dark' : 'light'
   );
@@ -158,7 +165,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const stored = safeParseJson<UserAccount[]>(localStorage.getItem(STORAGE_KEYS.users), INITIAL_USERS);
     return stored.map((u) =>
       u.id === 'adm-1' && u.fullName === 'مسؤول الأسرة الرئيسي' && u.password === '1234'
-        ? { ...u, fullName: 'admin', password: 'admin01234567890' }
+        ? { ...u, fullName: 'admin', password: 'admin01234567890', approvalStatus: 'approved' as const }
         : u
     );
   });
@@ -175,7 +182,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const [members, setMembers] = useState<Member[]>(() => {
     const stored = safeParseJson<Member[]>(localStorage.getItem(STORAGE_KEYS.members), INITIAL_MEMBERS);
-    return stored.length > 0 ? stored : INITIAL_MEMBERS;
+    return sortMembersAlphabetically(stored.length > 0 ? stored : INITIAL_MEMBERS);
   });
 
   const [attendanceRecords, setAttendanceRecords] = useState<AttendanceRecord[]>(() =>
@@ -222,17 +229,28 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     return resolveInitialCloudSyncConfig(stored, DEFAULT_CLOUD_WEB_APP_URL);
   });
 
-  // Cloud synchronization lifecycle refs (prevents stale mount overwrites & handles trailing edits)
+  // Cloud & Realtime synchronization lifecycle refs (monotonic revision prevents stale overwrites)
   const cloudHydratedRef = useRef<boolean>(false);
   const skipNextAutoSyncRef = useRef<boolean>(false);
   const isPushingCloudRef = useRef<boolean>(false);
   const pendingCloudPushRef = useRef<boolean>(false);
   const hasMountedStoreEffectRef = useRef<boolean>(false);
+  const localRevRef = useRef<number>(0);
+  const tabInstanceIdRef = useRef<string>(`tab-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`);
+  const broadcastChannelRef = useRef<BroadcastChannel | null>(null);
 
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
 
-  const currentUser = users.find((u) => u.id === currentUserId) ?? null;
-  const allowedTabs = currentUser ? getAllowedTabsForUser(currentUser) : [];
+  const currentUser = useMemo(() => {
+    const found = users.find((u) => u.id === currentUserId) ?? null;
+    if (found?.approvalStatus === 'pending') return null;
+    return found;
+  }, [users, currentUserId]);
+
+  const allowedTabs = useMemo(
+    () => (currentUser ? getAllowedTabsForUser(currentUser) : []),
+    [currentUser]
+  );
 
   const [activeTabState, setActiveTabState] = useState<TabId>('admin_analytics');
   const activeTab: TabId =
@@ -240,16 +258,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       ? activeTabState
       : allowedTabs[0] ?? 'admin_analytics';
 
-  // Live real-time 1-second Egypt (Africa/Cairo) date & clock ticker
+  // Lightweight Egypt date watcher (only updates React state once a day at Cairo midnight!)
   useEffect(() => {
-    const tick = () => {
-      const now = new Date();
-      const freshDate = getCurrentEgyptDate(now);
+    const checkDate = () => {
+      const freshDate = getCurrentEgyptDate();
       setTodayUTC((prev) => (prev === freshDate ? prev : freshDate));
-      setCurrentEgyptTime(getCurrentEgyptTime(now));
     };
-    tick();
-    const timer = window.setInterval(tick, 1000);
+    const timer = window.setInterval(checkDate, 10000);
     return () => window.clearInterval(timer);
   }, []);
 
@@ -262,17 +277,25 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
   }, [currentUser, activeTabState]);
 
-  // Live cross-tab sync so permission revocations/grants take effect immediately across tabs
+  // Live cross-tab localStorage sync fallback (for browsers without BroadcastChannel)
   useEffect(() => {
     const onStorage = (e: StorageEvent) => {
-      if (e.key === STORAGE_KEYS.users && e.newValue) {
+      if (!e.newValue) return;
+      skipNextAutoSyncRef.current = true;
+      if (e.key === STORAGE_KEYS.users) {
         setUsers(safeParseJson<UserAccount[]>(e.newValue, INITIAL_USERS));
-      } else if (e.key === STORAGE_KEYS.visitationMode && e.newValue) {
+      } else if (e.key === STORAGE_KEYS.members) {
+        setMembers(sortMembersAlphabetically(safeParseJson<Member[]>(e.newValue, INITIAL_MEMBERS)));
+      } else if (e.key === STORAGE_KEYS.visitationMode) {
         setVisitationModeState(e.newValue === 'special' ? 'special' : 'general');
-      } else if (e.key === STORAGE_KEYS.attendance && e.newValue) {
+      } else if (e.key === STORAGE_KEYS.attendance) {
         setAttendanceRecords(safeParseJson<AttendanceRecord[]>(e.newValue, INITIAL_ATTENDANCE));
-      } else if (e.key === STORAGE_KEYS.specialAssignments && e.newValue) {
+      } else if (e.key === STORAGE_KEYS.specialAssignments) {
         setSpecialAssignments(safeParseJson<SpecialVisitationAssignment[]>(e.newValue, []));
+      } else if (e.key === STORAGE_KEYS.visitHistory) {
+        setVisitHistory(safeParseJson<VisitLog[]>(e.newValue, []));
+      } else if (e.key === STORAGE_KEYS.notes) {
+        setConfidentialNotes(safeParseJson<ConfidentialNote[]>(e.newValue, INITIAL_CONFIDENTIAL_NOTES));
       }
     };
     window.addEventListener('storage', onStorage);
@@ -362,25 +385,93 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const toggleTheme = () => setTheme((prev) => (prev === 'light' ? 'dark' : 'light'));
 
-  const login = (fullName: string, password: string) => {
+  const login = async (
+    fullName: string,
+    password: string
+  ): Promise<{ ok: true } | { ok: false; error: string }> => {
     const cleanName = normalizeArabic(fullName);
-    if (!cleanName || !password.trim()) {
-      return { ok: false as const, error: 'يرجى إدخال الاسم الثلاثي وكلمة المرور' };
+    const cleanPassword = normalizePasswordForCompare(password);
+    if (!cleanName || !cleanPassword) {
+      return { ok: false, error: 'يرجى إدخال الاسم الثلاثي وكلمة المرور' };
     }
-    const found = users.find(
-      (u) => normalizeArabic(u.fullName) === cleanName && u.password === password
-    );
+
+    const matchUserInList = (list: UserAccount[]) =>
+      list.find(
+        (u) =>
+          normalizeArabic(u.fullName) === cleanName &&
+          normalizePasswordForCompare(u.password) === cleanPassword
+      );
+
+    let candidateList = users;
+    let found = matchUserInList(candidateList);
+
+    // If not found locally OR still pending, pull fresh users directly from Google Sheets
+    // so accounts just added or approved on another device work immediately —
+    // while NEVER overwriting newer local mutations with a stale cloud snapshot!
+    if (!found || found.approvalStatus === 'pending') {
+      const url = cloudSync.webAppUrl.trim();
+      if (url && url.startsWith('https://') && url.includes('/exec')) {
+        try {
+          const revBeforeFetch = localRevRef.current;
+          const controller = new AbortController();
+          const timeoutId = window.setTimeout(() => controller.abort(), 5000);
+          const res = await fetch(url, {
+            method: 'GET',
+            cache: 'no-store',
+            signal: controller.signal,
+          });
+          window.clearTimeout(timeoutId);
+          if (res.ok) {
+            const json = await res.json();
+            const data = extractCloudPayload(json);
+            if (data && Array.isArray(data.users) && data.users.length > 0) {
+              const cloudRev = typeof data.rev === 'number' ? data.rev : 0;
+              const cloudIsNewer =
+                localRevRef.current === revBeforeFetch &&
+                (localRevRef.current === 0 || cloudRev > localRevRef.current);
+              if (cloudIsNewer) {
+                const cloudUsers = data.users as UserAccount[];
+                const hasAdmin = cloudUsers.some((u) => u.role === 'admin');
+                candidateList = hasAdmin ? cloudUsers : [INITIAL_USERS[0], ...cloudUsers];
+                applyCloudSnapshot(data);
+                cloudHydratedRef.current = true;
+                found = matchUserInList(candidateList);
+              }
+            }
+          }
+        } catch {
+          // Offline / timeout — continue with local list
+        }
+      }
+    }
+
     if (!found) {
+      const nameExists = candidateList.some((u) => normalizeArabic(u.fullName) === cleanName);
+      if (nameExists) {
+        return {
+          ok: false,
+          error: 'كلمة المرور غير صحيحة. يرجى التأكد من كلمة المرور والمحاولة مرة أخرى.',
+        };
+      }
       return {
-        ok: false as const,
-        error: 'بيانات الدخول غير صحيحة. تأكد من الاسم الثلاثي وكلمة المرور.',
+        ok: false,
+        error: 'هذا الحساب غير مسجل في الموقع. تأكد من الاسم الثلاثي أو قم بتسجيل عضوية جديدة.',
       };
     }
+
+    if (found.approvalStatus === 'pending') {
+      return {
+        ok: false,
+        error:
+          'طلب تسجيلك ما زال قيد مراجعة مسؤولي الأسرة. يرجى الانتظار حتى قبول التسجيل في لوحة الخدام المسجلين.',
+      };
+    }
+
     setCurrentUserId(found.id);
     const tabs = getAllowedTabsForUser(found);
     if (tabs.length > 0) setActiveTabState(tabs[0]);
     pushToast(`أهلاً بك يا ${found.fullName} في منصة أسرة القديس أغسطينوس`, 'success');
-    return { ok: true as const };
+    return { ok: true };
   };
 
   const registerServant = (params: {
@@ -389,9 +480,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     gender: Gender;
     password: string;
   }) => {
-    const cleanName = params.fullName.trim();
+    const cleanName = params.fullName.replace(/\s+/g, ' ').trim();
     const cleanPhone = params.phone.trim();
-    const cleanPassword = params.password.trim();
+    const cleanPassword = normalizePasswordForCompare(params.password);
 
     if (cleanName.length < 3) {
       return { ok: false as const, error: 'يرجى إدخال الاسم الثلاثي بشكل صحيح' };
@@ -406,10 +497,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     if (users.some((u) => normalizeArabic(u.fullName) === normalized)) {
       return {
         ok: false as const,
-        error: 'هذا الاسم مسجل بالفعل. يمكنك تسجيل الدخول مباشرة.',
+        error: 'هذا الاسم مسجل أو له طلب قيد المراجعة بالفعل.',
       };
     }
 
+    // Self-registered servants start as 'pending' with ZERO permissions until Admin approves & assigns them
     const newServant: UserAccount = {
       id: `srv-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
       fullName: cleanName,
@@ -417,10 +509,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       gender: params.gender,
       password: cleanPassword,
       role: 'servant',
-      canTakeAttendance: true,
-      canDoVisitation: true,
+      canTakeAttendance: false,
+      canDoVisitation: false,
+      approvalStatus: 'pending',
+      registeredAtUTC: new Date().toISOString(),
     };
 
+    cloudHydratedRef.current = true;
     setUsers((prev) => [...prev, newServant]);
     return { ok: true as const };
   };
@@ -431,22 +526,68 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const addUser = (userData: Omit<UserAccount, 'id'>) => {
-    const normalized = normalizeArabic(userData.fullName);
+    const cleanName = userData.fullName.replace(/\s+/g, ' ').trim();
+    const cleanPassword = normalizePasswordForCompare(userData.password);
+    const normalized = normalizeArabic(cleanName);
     if (users.some((u) => normalizeArabic(u.fullName) === normalized)) {
       return { ok: false as const, error: 'يوجد حساب مسجل بنفس الاسم بالفعل' };
     }
     const newUser: UserAccount = {
       ...userData,
+      fullName: cleanName,
+      phone: userData.phone?.trim() ?? '',
+      birthDate: userData.birthDate?.trim() ?? '',
+      password: cleanPassword,
+      approvalStatus: 'approved',
+      registeredAtUTC: new Date().toISOString(),
       id: `usr-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
     };
+    cloudHydratedRef.current = true;
     setUsers((prev) => [...prev, newUser]);
-    pushToast(`تم إضافة حساب ${newUser.fullName} بنجاح`, 'success');
+    pushToast(`تم إضافة وتفعيل حساب ${newUser.fullName} بنجاح`, 'success');
     return { ok: true as const };
   };
 
   const updateUser = (updated: UserAccount) => {
-    setUsers((prev) => prev.map((u) => (u.id === updated.id ? updated : u)));
-    pushToast(`تم تحديث بيانات وصلاحيات ${updated.fullName}`, 'success');
+    const cleanUpdated: UserAccount = {
+      ...updated,
+      fullName: updated.fullName.replace(/\s+/g, ' ').trim(),
+      phone: updated.phone?.trim() ?? '',
+      birthDate: updated.birthDate?.trim() ?? '',
+      password: normalizePasswordForCompare(updated.password),
+    };
+    setUsers((prev) => prev.map((u) => (u.id === cleanUpdated.id ? cleanUpdated : u)));
+    pushToast(`تم تحديث بيانات وصلاحيات ${cleanUpdated.fullName}`, 'success');
+  };
+
+  const approveServantRegistration = (id: string) => {
+    const target = users.find((u) => u.id === id);
+    if (!target) return;
+    setUsers((prev) =>
+      prev.map((u) =>
+        u.id === id
+          ? {
+              ...u,
+              approvalStatus: 'approved',
+              canTakeAttendance: false,
+              canDoVisitation: false,
+            }
+          : u
+      )
+    );
+    pushToast(
+      `تم قبول تسجيل ${target.fullName} وإضافته إلى الخدام المسجلين (يمكنك الآن منحه الصلاحيات)`,
+      'success'
+    );
+  };
+
+  const rejectServantRegistration = (id: string) => {
+    const target = users.find((u) => u.id === id);
+    setUsers((prev) => prev.filter((u) => u.id !== id));
+    pushToast(
+      `تم رفض تسجيل ${target?.fullName ?? 'الخادم'} وحذف الطلب نهائياً`,
+      'info'
+    );
   };
 
   const deleteUser = (id: string) => {
@@ -466,15 +607,18 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const addMember = (memberData: Omit<Member, 'id' | 'isVisited'>) => {
     const newMember: Member = {
       ...memberData,
+      fullName: memberData.fullName.replace(/\s+/g, ' ').trim(),
       id: `mem-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
       isVisited: false,
     };
-    setMembers((prev) => [newMember, ...prev]);
-    pushToast(`تمت إضافة المخدوم ${newMember.fullName} إلى قاعدة البيانات`, 'success');
+    setMembers((prev) => sortMembersAlphabetically([...prev, newMember]));
+    pushToast(`تمت إضافة المخدوم ${newMember.fullName} بالترتيب الأبجدي في قاعدة البيانات`, 'success');
   };
 
   const updateMember = (updated: Member) => {
-    setMembers((prev) => prev.map((m) => (m.id === updated.id ? updated : m)));
+    setMembers((prev) =>
+      sortMembersAlphabetically(prev.map((m) => (m.id === updated.id ? updated : m)))
+    );
     pushToast(`تم تحديث بيانات ${updated.fullName}`, 'success');
   };
 
@@ -501,10 +645,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     if (rows.length === 0) return 0;
     const now = Date.now();
     if (mode === 'replace') {
-      const fresh: Member[] = rows.map((r, i) => ({
-        ...r,
-        id: `mem-imp-${now}-${i}`,
-      }));
+      const fresh: Member[] = sortMembersAlphabetically(
+        rows.map((r, i) => ({
+          ...r,
+          id: `mem-imp-${now}-${i}`,
+        }))
+      );
       setMembers(fresh);
       setAttendanceRecords([]);
       setVisitationAssignments([]);
@@ -522,7 +668,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       }
     });
     if (additions.length > 0) {
-      setMembers((prev) => [...additions, ...prev]);
+      setMembers((prev) => sortMembersAlphabetically([...prev, ...additions]));
       pushToast(`تم استيراد ${additions.length} مخدوم جديد بنجاح`, 'success');
     } else {
       pushToast('جميع الأسماء في الملف مسجلة بالفعل في قاعدة البيانات', 'info');
@@ -609,7 +755,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       recordedByName: currentUser.fullName,
     };
 
-    setMembers((prev) => [newMember, ...prev]);
+    setMembers((prev) => sortMembersAlphabetically([...prev, newMember]));
     setAttendanceRecords((prev) => [newRec, ...prev]);
     pushToast(`تمت إضافة وتسجيل حضور ${cleanName} في كشف اليوم بنجاح ✅`, 'success');
     return { status: 'added_and_checked_in', memberName: cleanName };
@@ -683,7 +829,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     });
 
     if (newMembers.length > 0) {
-      setMembers((prev) => [...newMembers, ...prev]);
+      setMembers((prev) => sortMembersAlphabetically([...prev, ...newMembers]));
     }
     if (newRecords.length > 0) {
       setAttendanceRecords((prev) => [...newRecords, ...prev]);
@@ -1111,36 +1257,79 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const applyCloudSnapshot = useCallback((data: Record<string, unknown>) => {
-    skipNextAutoSyncRef.current = true;
+    const incomingRev = typeof data.rev === 'number' ? data.rev : 0;
+    if (incomingRev > localRevRef.current) {
+      localRevRef.current = incomingRev;
+    }
+
+    const current = latestPayloadRef.current;
+    let changed = false;
+
     if (Array.isArray(data.users) && data.users.length > 0) {
       const cloudUsers = data.users as UserAccount[];
       const hasAdmin = cloudUsers.some((u) => u.role === 'admin');
-      setUsers(hasAdmin ? cloudUsers : [INITIAL_USERS[0], ...cloudUsers]);
+      const nextUsers = hasAdmin ? cloudUsers : [INITIAL_USERS[0], ...cloudUsers];
+      if (JSON.stringify(nextUsers) !== JSON.stringify(current.users)) {
+        changed = true;
+        setUsers(nextUsers);
+      }
     }
     if (Array.isArray(data.members) && data.members.length > 0) {
-      setMembers(data.members as Member[]);
+      const nextMembers = sortMembersAlphabetically(data.members as Member[]);
+      if (JSON.stringify(nextMembers) !== JSON.stringify(current.members)) {
+        changed = true;
+        setMembers(nextMembers);
+      }
     }
     if (Array.isArray(data.attendanceRecords)) {
-      setAttendanceRecords(data.attendanceRecords as AttendanceRecord[]);
+      if (JSON.stringify(data.attendanceRecords) !== JSON.stringify(current.attendanceRecords)) {
+        changed = true;
+        setAttendanceRecords(data.attendanceRecords as AttendanceRecord[]);
+      }
     }
     if (Array.isArray(data.visitationAssignments)) {
-      setVisitationAssignments(data.visitationAssignments as VisitationAssignment[]);
+      if (
+        JSON.stringify(data.visitationAssignments) !==
+        JSON.stringify(current.visitationAssignments)
+      ) {
+        changed = true;
+        setVisitationAssignments(data.visitationAssignments as VisitationAssignment[]);
+      }
     }
     if (Array.isArray(data.specialAssignments)) {
-      setSpecialAssignments(data.specialAssignments as SpecialVisitationAssignment[]);
+      if (
+        JSON.stringify(data.specialAssignments) !== JSON.stringify(current.specialAssignments)
+      ) {
+        changed = true;
+        setSpecialAssignments(data.specialAssignments as SpecialVisitationAssignment[]);
+      }
     }
     if (Array.isArray(data.visitHistory)) {
-      setVisitHistory(data.visitHistory as VisitLog[]);
+      if (JSON.stringify(data.visitHistory) !== JSON.stringify(current.visitHistory)) {
+        changed = true;
+        setVisitHistory(data.visitHistory as VisitLog[]);
+      }
     }
-    if (data.visitationMode === 'general' || data.visitationMode === 'special') {
+    if (
+      (data.visitationMode === 'general' || data.visitationMode === 'special') &&
+      data.visitationMode !== current.visitationMode
+    ) {
+      changed = true;
       setVisitationModeState(data.visitationMode);
     }
     if (Array.isArray(data.confidentialNotes)) {
-      setConfidentialNotes(data.confidentialNotes as ConfidentialNote[]);
+      if (JSON.stringify(data.confidentialNotes) !== JSON.stringify(current.confidentialNotes)) {
+        changed = true;
+        setConfidentialNotes(data.confidentialNotes as ConfidentialNote[]);
+      }
+    }
+
+    if (changed) {
+      skipNextAutoSyncRef.current = true;
     }
   }, []);
 
-  // Keep a live ref to latest state snapshot so async pushes always send the freshest data
+  // Keep a live ref to latest state snapshot synchronously so async pushes always send the freshest data
   const latestPayloadRef = useRef({
     users,
     members,
@@ -1151,18 +1340,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     visitationMode,
     confidentialNotes,
   });
-  useEffect(() => {
-    latestPayloadRef.current = {
-      users,
-      members,
-      attendanceRecords,
-      visitationAssignments,
-      specialAssignments,
-      visitHistory,
-      visitationMode,
-      confidentialNotes,
-    };
-  }, [
+  latestPayloadRef.current = {
     users,
     members,
     attendanceRecords,
@@ -1171,7 +1349,26 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     visitHistory,
     visitationMode,
     confidentialNotes,
-  ]);
+  };
+
+  // Sub-10ms cross-tab Realtime BroadcastChannel
+  useEffect(() => {
+    if (typeof BroadcastChannel === 'undefined') return;
+    const channel = new BroadcastChannel(REALTIME_CHANNEL_NAME);
+    broadcastChannelRef.current = channel;
+    channel.onmessage = (event: MessageEvent) => {
+      const msg = event.data;
+      if (!msg || msg.sender === tabInstanceIdRef.current || msg.type !== 'SYNC_STATE') return;
+      if (typeof msg.rev === 'number' && msg.rev <= localRevRef.current) return;
+      if (msg.payload && typeof msg.payload === 'object') {
+        applyCloudSnapshot({ ...msg.payload, rev: msg.rev });
+      }
+    };
+    return () => {
+      channel.close();
+      broadcastChannelRef.current = null;
+    };
+  }, [applyCloudSnapshot]);
 
   const syncNowToCloud = useCallback(
     async (silent = false): Promise<boolean> => {
@@ -1187,8 +1384,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       isPushingCloudRef.current = true;
       try {
         const now = new Date();
+        const rev = Math.max(Date.now(), localRevRef.current + 1);
+        localRevRef.current = rev;
         const snap = latestPayloadRef.current;
         const payload = {
+          rev,
           syncedAtUTC: now.toISOString(),
           syncedAtEgypt: `${getCurrentEgyptDate(now)} ${getCurrentEgyptTime(now)}`,
           users: snap.users,
@@ -1215,7 +1415,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           }
         } catch (parseErr) {
           if (parseErr instanceof Error && parseErr.message !== 'Unexpected end of JSON input') {
-            // Re-throw explicit Apps Script error payloads
             if (parseErr.message.includes('Apps Script') || parseErr.message.includes('Error')) {
               throw parseErr;
             }
@@ -1241,7 +1440,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           pendingCloudPushRef.current = false;
           window.setTimeout(() => {
             void syncNowToCloud(true);
-          }, 400);
+          }, 150);
         }
       }
     },
@@ -1255,14 +1454,19 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         if (!silent) pushToast('يرجى إدخال رابط Google Apps Script أولاً', 'warning');
         return false;
       }
+      const revBeforeFetch = localRevRef.current;
       try {
         const res = await fetch(url, { method: 'GET', cache: 'no-store' });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const json = await res.json();
         const data = extractCloudPayload(json);
 
+        // Discard stale poll response if a newer local mutation happened while GET was in-flight
+        if (silent && localRevRef.current > revBeforeFetch) {
+          return true;
+        }
+
         if (data === null) {
-          // Sheet is connected & brand-new (empty): seed it once with the initial database
           cloudHydratedRef.current = true;
           const seeded = await syncNowToCloud(true);
           if (!silent) {
@@ -1276,15 +1480,20 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           return seeded;
         }
 
+        const cloudRev = typeof data.rev === 'number' ? data.rev : 0;
+        if (silent && cloudHydratedRef.current && cloudRev > 0 && cloudRev <= localRevRef.current) {
+          return true;
+        }
+
         applyCloudSnapshot(data);
         cloudHydratedRef.current = true;
 
-        const now = new Date();
-        setCloudSync((prev) => ({
-          ...prev,
-          lastSyncedAtUTC: `${getCurrentEgyptDate(now)} · ${getCurrentEgyptTime(now)}`,
-        }));
         if (!silent) {
+          const now = new Date();
+          setCloudSync((prev) => ({
+            ...prev,
+            lastSyncedAtUTC: `${getCurrentEgyptDate(now)} · ${getCurrentEgyptTime(now)}`,
+          }));
           pushToast('تم تحميل واستعادة قاعدة البيانات من Google Sheets بنجاح ✅', 'success');
         }
         return true;
@@ -1305,27 +1514,50 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     cloudHydratedRef.current = false;
     const timer = window.setTimeout(() => {
       void loadFromCloud(true);
-    }, 150);
+    }, 100);
     return () => window.clearTimeout(timer);
   }, [cloudSync.webAppUrl, loadFromCloud]);
 
-  // Refresh quietly from Google Sheets when returning to the browser tab
+  // Live Realtime Multi-Device Polling + Tab Focus Refresh (zero re-renders when rev unchanged)
   useEffect(() => {
-    const onVisibilityChange = () => {
+    const url = cloudSync.webAppUrl.trim();
+    if (!url || !url.startsWith('https://') || !url.includes('/exec')) return;
+
+    let inFlight = false;
+    const pollNow = async () => {
       if (
-        document.visibilityState === 'visible' &&
-        cloudSync.webAppUrl.trim() &&
-        !isPushingCloudRef.current &&
-        !pendingCloudPushRef.current
+        inFlight ||
+        document.visibilityState !== 'visible' ||
+        isPushingCloudRef.current ||
+        pendingCloudPushRef.current
       ) {
-        void loadFromCloud(true);
+        return;
+      }
+      inFlight = true;
+      try {
+        await loadFromCloud(true);
+      } finally {
+        inFlight = false;
+      }
+    };
+
+    const intervalId = window.setInterval(() => {
+      void pollNow();
+    }, 2500);
+
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        void pollNow();
       }
     };
     document.addEventListener('visibilitychange', onVisibilityChange);
-    return () => document.removeEventListener('visibilitychange', onVisibilityChange);
+    return () => {
+      window.clearInterval(intervalId);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+    };
   }, [cloudSync.webAppUrl, loadFromCloud]);
 
-  // Debounced Auto-Sync to Google Sheets after local edits (strictly gated after cloud hydration)
+  // Fast Coalesced Auto-Sync (150ms) + Instant BroadcastChannel (<10ms) on every local mutation
   useEffect(() => {
     if (!hasMountedStoreEffectRef.current) {
       hasMountedStoreEffectRef.current = true;
@@ -1335,10 +1567,25 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       skipNextAutoSyncRef.current = false;
       return;
     }
+    const nextRev = Math.max(Date.now(), localRevRef.current + 1);
+    localRevRef.current = nextRev;
+
+    // Broadcast instantly to all open tabs on the same device (<10ms)
+    try {
+      broadcastChannelRef.current?.postMessage({
+        type: 'SYNC_STATE',
+        sender: tabInstanceIdRef.current,
+        rev: nextRev,
+        payload: latestPayloadRef.current,
+      });
+    } catch {
+      // Ignore closed channel
+    }
+
     if (!cloudSync.autoSync || !cloudSync.webAppUrl.trim() || !cloudHydratedRef.current) return;
     const timer = window.setTimeout(() => {
       void syncNowToCloud(true);
-    }, 1400);
+    }, 150);
     return () => window.clearTimeout(timer);
   }, [
     cloudSync.autoSync,
@@ -1358,7 +1605,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     <AppContext.Provider
       value={{
         todayUTC,
-        currentEgyptTime,
         theme,
         toggleTheme,
         users,
@@ -1372,6 +1618,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         addUser,
         updateUser,
         deleteUser,
+        approveServantRegistration,
+        rejectServantRegistration,
         members,
         addMember,
         updateMember,

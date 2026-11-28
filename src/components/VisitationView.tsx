@@ -1,7 +1,8 @@
-import React, { useMemo, useState } from 'react';
+import React, { useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Calendar,
   CheckCircle2,
+  ChevronDown,
   Clock,
   MessageSquareText,
   Phone,
@@ -15,10 +16,12 @@ import {
   X,
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
-import type { Gender } from '../types/app';
+import type { Gender, UserAccount } from '../types/app';
 import {
   buildWhatsAppUrl,
+  filterServantsForCombobox,
   formatTimeFromUTC,
+  getApprovedUsers,
   getMemberAttendanceSummary,
   getVisibleMembersForUser,
   matchesMemberSearch,
@@ -47,11 +50,16 @@ export const VisitationView: React.FC = () => {
 
   // General mode filters
   const [search, setSearch] = useState('');
+  const deferredSearch = useDeferredValue(search);
   const [statusFilter, setStatusFilter] = useState<'all' | 'unvisited' | 'visited'>('all');
   const [adminGenderFilter, setAdminGenderFilter] = useState<'all' | Gender>('all');
 
   // Special assignment creation state (Admin only)
   const [servantNameInput, setServantNameInput] = useState('');
+  const [selectedServantId, setSelectedServantId] = useState<string | undefined>(undefined);
+  const [servantDropdownOpen, setServantDropdownOpen] = useState(false);
+  const [showAllServantsInDropdown, setShowAllServantsInDropdown] = useState(false);
+  const servantComboboxRef = useRef<HTMLDivElement | null>(null);
   const [specialGender, setSpecialGender] = useState<Gender>('male');
   const [countInput, setCountInput] = useState('5');
   const [durationInput, setDurationInput] = useState('7');
@@ -59,6 +67,7 @@ export const VisitationView: React.FC = () => {
   const [useManualPick, setUseManualPick] = useState(false);
   const [manualSelectedIds, setManualSelectedIds] = useState<string[]>([]);
   const [manualSearch, setManualSearch] = useState('');
+  const deferredManualSearch = useDeferredValue(manualSearch);
 
   // Reset cycle modal
   const [confirmResetCycle, setConfirmResetCycle] = useState(false);
@@ -68,6 +77,39 @@ export const VisitationView: React.FC = () => {
   const [noteDrafts, setNoteDrafts] = useState<Record<string, string>>({});
   const [sentConfirmations, setSentConfirmations] = useState<Record<string, boolean>>({});
 
+  // Close servant combobox dropdown on outside click or Escape
+  useEffect(() => {
+    if (!servantDropdownOpen) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (
+        servantComboboxRef.current &&
+        !servantComboboxRef.current.contains(e.target as Node)
+      ) {
+        setServantDropdownOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setServantDropdownOpen(false);
+    };
+    document.addEventListener('mousedown', onPointerDown);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', onPointerDown);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [servantDropdownOpen]);
+
+  const approvedRegisteredServants = useMemo(() => getApprovedUsers(users), [users]);
+
+  const comboboxServantOptions = useMemo(
+    () =>
+      filterServantsForCombobox(
+        users,
+        showAllServantsInDropdown ? '' : servantNameInput
+      ),
+    [users, servantNameInput, showAllServantsInDropdown]
+  );
+
   if (!currentUser) return null;
   const isAdmin = currentUser.role === 'admin';
 
@@ -76,20 +118,15 @@ export const VisitationView: React.FC = () => {
     [members, currentUser, adminGenderFilter]
   );
 
-  const visitationServants = useMemo(
-    () => users.filter((u) => u.role === 'servant' && u.canDoVisitation),
-    [users]
-  );
-
   // Always keep unvisited members at the top and drop visited members automatically to the bottom
   const generalFilteredMembers = useMemo(() => {
     const filtered = visibleMembers.filter((m) => {
       if (statusFilter === 'unvisited' && m.isVisited) return false;
       if (statusFilter === 'visited' && !m.isVisited) return false;
-      return matchesMemberSearch(m, search);
+      return matchesMemberSearch(m, deferredSearch);
     });
     return sortMembersUnvisitedFirst(filtered);
-  }, [visibleMembers, statusFilter, search]);
+  }, [visibleMembers, statusFilter, deferredSearch]);
 
   const unvisitedCount = useMemo(
     () => visibleMembers.filter((m) => !m.isVisited).length,
@@ -114,18 +151,42 @@ export const VisitationView: React.FC = () => {
       (m) =>
         m.gender === specialGender &&
         !m.isVisited &&
-        matchesMemberSearch(m, manualSearch)
+        matchesMemberSearch(m, deferredManualSearch)
     );
-  }, [members, specialGender, manualSearch]);
+  }, [members, specialGender, deferredManualSearch]);
 
   const handleServantNameChange = (val: string) => {
     setServantNameInput(val);
-    const matched = visitationServants.find(
+    setShowAllServantsInDropdown(false);
+    setServantDropdownOpen(true);
+    const matched = approvedRegisteredServants.find(
       (s) => normalizeArabic(s.fullName) === normalizeArabic(val)
     );
     if (matched) {
+      setSelectedServantId(matched.id);
       setSpecialGender(matched.gender);
       setManualSelectedIds([]);
+    } else {
+      setSelectedServantId(undefined);
+    }
+  };
+
+  const handleSelectServantOption = (srv: UserAccount) => {
+    setServantNameInput(srv.fullName);
+    setSelectedServantId(srv.id);
+    setSpecialGender(srv.gender);
+    setManualSelectedIds([]);
+    setServantDropdownOpen(false);
+    setShowAllServantsInDropdown(false);
+  };
+
+  const handleToggleServantDropdownArrow = () => {
+    if (servantDropdownOpen) {
+      setServantDropdownOpen(false);
+      setShowAllServantsInDropdown(false);
+    } else {
+      setShowAllServantsInDropdown(true);
+      setServantDropdownOpen(true);
     }
   };
 
@@ -142,9 +203,11 @@ export const VisitationView: React.FC = () => {
         ? Math.max(1, Number(customDurationDays) || 7)
         : Math.max(1, Number(durationInput) || 7);
 
-    const matchedServant = visitationServants.find(
-      (s) => normalizeArabic(s.fullName) === normalizeArabic(cleanName)
-    );
+    const matchedServant =
+      approvedRegisteredServants.find((s) => s.id === selectedServantId) ||
+      approvedRegisteredServants.find(
+        (s) => normalizeArabic(s.fullName) === normalizeArabic(cleanName)
+      );
 
     const effectiveCount = useManualPick
       ? manualSelectedIds.length
@@ -166,6 +229,9 @@ export const VisitationView: React.FC = () => {
 
     if (createdCount > 0) {
       setServantNameInput('');
+      setSelectedServantId(undefined);
+      setServantDropdownOpen(false);
+      setShowAllServantsInDropdown(false);
       setCountInput('5');
       setManualSelectedIds([]);
       setUseManualPick(false);
@@ -564,28 +630,97 @@ export const VisitationView: React.FC = () => {
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-                <div>
+                <div ref={servantComboboxRef} className="relative">
                   <label
                     htmlFor="special-servant-name"
                     className="block text-xs font-bold text-indigo-950 dark:text-slate-300 mb-1"
                   >
                     اسم الخادم المكلف
                   </label>
-                  <input
-                    id="special-servant-name"
-                    type="text"
-                    list="visitation-servants-list"
-                    placeholder="اسم الخادم المكلف..."
-                    value={servantNameInput}
-                    onChange={(e) => handleServantNameChange(e.target.value)}
-                    required
-                    className="w-full px-3 py-2 rounded-xl border border-indigo-200 dark:border-slate-700 text-sm bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 shadow-2xs"
-                  />
-                  <datalist id="visitation-servants-list">
-                    {visitationServants.map((srv) => (
-                      <option key={srv.id} value={srv.fullName} />
-                    ))}
-                  </datalist>
+                  <div className="relative">
+                    <input
+                      id="special-servant-name"
+                      type="text"
+                      role="combobox"
+                      aria-expanded={servantDropdownOpen}
+                      aria-controls="special-servant-listbox"
+                      aria-autocomplete="list"
+                      autoComplete="off"
+                      placeholder="اكتب اسم الخادم أو اضغط السهم..."
+                      value={servantNameInput}
+                      onFocus={() => {
+                        setShowAllServantsInDropdown(false);
+                        setServantDropdownOpen(true);
+                      }}
+                      onChange={(e) => handleServantNameChange(e.target.value)}
+                      required
+                      className="w-full ps-3 pe-10 py-2 rounded-xl border border-indigo-200 dark:border-slate-700 text-sm bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 shadow-2xs focus:outline-none focus:ring-2 focus:ring-indigo-600"
+                    />
+                    <button
+                      type="button"
+                      onClick={handleToggleServantDropdownArrow}
+                      aria-label="عرض قائمة الخدام المسجلين"
+                      aria-expanded={servantDropdownOpen}
+                      className="absolute top-1/2 -translate-y-1/2 end-1.5 p-1.5 rounded-lg text-indigo-700 dark:text-indigo-300 hover:bg-indigo-50 dark:hover:bg-slate-800 transition-colors cursor-pointer"
+                    >
+                      <ChevronDown
+                        className={`w-4 h-4 transition-transform ${
+                          servantDropdownOpen ? 'rotate-180' : ''
+                        }`}
+                        aria-hidden="true"
+                      />
+                    </button>
+                  </div>
+
+                  {servantDropdownOpen && (
+                    <div
+                      id="special-servant-listbox"
+                      role="listbox"
+                      aria-label="قائمة الخدام المسجلين"
+                      className="absolute z-40 mt-1.5 w-full max-h-60 overflow-y-auto rounded-xl bg-white dark:bg-slate-900 border border-indigo-200 dark:border-slate-700 shadow-xl py-1"
+                    >
+                      {comboboxServantOptions.length === 0 ? (
+                        <p className="px-3 py-2.5 text-xs text-slate-500 dark:text-slate-400 text-center">
+                          لا يوجد خادم مطابق في قائمة الخدام المسجلين
+                        </p>
+                      ) : (
+                        comboboxServantOptions.map((srv) => {
+                          const isSelected = selectedServantId === srv.id;
+                          return (
+                            <button
+                              key={srv.id}
+                              type="button"
+                              role="option"
+                              aria-selected={isSelected}
+                              onClick={() => handleSelectServantOption(srv)}
+                              className={`w-full text-start px-3 py-2 text-xs flex items-center justify-between gap-2 transition-colors cursor-pointer ${
+                                isSelected
+                                  ? 'bg-indigo-100 dark:bg-indigo-950/70 text-indigo-950 dark:text-indigo-100 font-bold'
+                                  : 'text-slate-800 dark:text-slate-200 hover:bg-indigo-50 dark:hover:bg-slate-800'
+                              }`}
+                            >
+                              <span className="truncate font-semibold">{srv.fullName}</span>
+                              <span
+                                className={`shrink-0 px-1.5 py-0.5 rounded text-[10px] font-bold ${
+                                  srv.role === 'admin'
+                                    ? 'bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300'
+                                    : srv.gender === 'male'
+                                    ? 'bg-indigo-100 text-indigo-800 dark:bg-indigo-950/60 dark:text-indigo-300'
+                                    : 'bg-rose-100 text-rose-800 dark:bg-rose-950/60 dark:text-rose-300'
+                                }`}
+                              >
+                                {srv.role === 'admin'
+                                  ? 'مسؤول'
+                                  : srv.gender === 'male'
+                                  ? 'خادم'
+                                  : 'خادمة'}
+                              </span>
+                            </button>
+                          );
+                        })
+                      )}
+                    </div>
+                  )}
                 </div>
 
                 <div>
