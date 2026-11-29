@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useDeferredValue, useMemo, useRef, useState } from 'react';
 import {
   Calendar,
   Download,
@@ -13,8 +13,8 @@ import {
   UserX,
   X,
 } from 'lucide-react';
-import * as XLSX from 'xlsx';
 import { useApp } from '../context/AppContext';
+import { useProgressiveSlice } from '../hooks/useProgressiveSlice';
 import type { AttendanceRecord, Gender, Member } from '../types/app';
 import {
   ARABIC_MONTH_LABELS,
@@ -39,6 +39,7 @@ function formatShortArabicDay(dateUTC: string): string {
 
 export const AttendanceArchiveView: React.FC = () => {
   const {
+    currentUser,
     members,
     attendanceRecords,
     deleteAttendanceRecord,
@@ -46,18 +47,33 @@ export const AttendanceArchiveView: React.FC = () => {
     pushToast,
   } = useApp();
 
+  const isAdmin = currentUser?.role === 'admin';
+
   const [viewMode, setViewMode] = useState<'attended' | 'never_attended'>('attended');
   const [selectedYear, setSelectedYear] = useState<string>('all');
   const [selectedMonthKey, setSelectedMonthKey] = useState<string>('all');
   const [selectedDate, setSelectedDate] = useState<string>('all');
   const [search, setSearch] = useState('');
+  const deferredSearch = useDeferredValue(search);
   const [genderFilter, setGenderFilter] = useState<'all' | Gender>('all');
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
+  const scopedMembers = useMemo(
+    () => (isAdmin || !currentUser ? members : members.filter((m) => m.gender === currentUser.gender)),
+    [members, isAdmin, currentUser]
+  );
+
+  const scopedMemberIds = useMemo(() => new Set(scopedMembers.map((m) => m.id)), [scopedMembers]);
+
+  const scopedAttendanceRecords = useMemo(
+    () => (isAdmin ? attendanceRecords : attendanceRecords.filter((r) => scopedMemberIds.has(r.memberId))),
+    [attendanceRecords, isAdmin, scopedMemberIds]
+  );
+
   // Full Years -> Months -> Days hierarchy
   const yearGroups = useMemo(
-    () => groupAttendanceDatesHierarchy(attendanceRecords),
-    [attendanceRecords]
+    () => groupAttendanceDatesHierarchy(scopedAttendanceRecords),
+    [scopedAttendanceRecords]
   );
 
   // Available months based on selected year
@@ -97,7 +113,7 @@ export const AttendanceArchiveView: React.FC = () => {
   // Map memberId -> all AttendanceRecords (sorted newest first)
   const recordsByMemberId = useMemo(() => {
     const map = new Map<string, AttendanceRecord[]>();
-    for (const rec of attendanceRecords) {
+    for (const rec of scopedAttendanceRecords) {
       if (!/^\d{4}-\d{2}-\d{2}$/.test(rec.dateUTC)) continue;
       const list = map.get(rec.memberId);
       if (list) {
@@ -110,30 +126,30 @@ export const AttendanceArchiveView: React.FC = () => {
       list.sort((a, b) => b.dateUTC.localeCompare(a.dateUTC));
     }
     return map;
-  }, [attendanceRecords]);
+  }, [scopedAttendanceRecords]);
 
-  // Members who have NEVER attended (0 records in attendanceRecords)
+  // Members who have NEVER attended (0 records in scopedAttendanceRecords)
   const neverAttendedMembers = useMemo(() => {
-    return members
+    return scopedMembers
       .filter((m) => {
         if (recordsByMemberId.has(m.id)) return false;
-        if (genderFilter !== 'all' && m.gender !== genderFilter) return false;
-        return matchesMemberSearch(m, search);
+        if (isAdmin && genderFilter !== 'all' && m.gender !== genderFilter) return false;
+        return matchesMemberSearch(m, deferredSearch);
       })
       .sort((a, b) => a.fullName.localeCompare(b.fullName, 'ar'));
-  }, [members, recordsByMemberId, genderFilter, search]);
+  }, [scopedMembers, recordsByMemberId, isAdmin, genderFilter, deferredSearch]);
 
   const totalNeverAttendedCount = useMemo(
-    () => members.filter((m) => !recordsByMemberId.has(m.id)).length,
-    [members, recordsByMemberId]
+    () => scopedMembers.filter((m) => !recordsByMemberId.has(m.id)).length,
+    [scopedMembers, recordsByMemberId]
   );
 
   // Attending rows (grouped per member with their exact recorded dates in the selected period — NO checkmarks!)
   const attendedRows = useMemo(() => {
     const list: { member: Member; records: AttendanceRecord[] }[] = [];
-    for (const member of members) {
-      if (genderFilter !== 'all' && member.gender !== genderFilter) continue;
-      if (!matchesMemberSearch(member, search)) continue;
+    for (const member of scopedMembers) {
+      if (isAdmin && genderFilter !== 'all' && member.gender !== genderFilter) continue;
+      if (!matchesMemberSearch(member, deferredSearch)) continue;
       const memberRecs = recordsByMemberId.get(member.id);
       if (!memberRecs || memberRecs.length === 0) continue;
 
@@ -152,7 +168,19 @@ export const AttendanceArchiveView: React.FC = () => {
       if (latestB !== latestA) return latestB.localeCompare(latestA);
       return a.member.fullName.localeCompare(b.member.fullName, 'ar');
     });
-  }, [members, genderFilter, search, recordsByMemberId, activeDateSet]);
+  }, [scopedMembers, isAdmin, genderFilter, deferredSearch, recordsByMemberId, activeDateSet]);
+
+  const neverSlice = useProgressiveSlice(neverAttendedMembers, {
+    initialCount: 50,
+    step: 50,
+    resetKey: `${viewMode}|${genderFilter}|${deferredSearch}`,
+  });
+
+  const attendedSlice = useProgressiveSlice(attendedRows, {
+    initialCount: 40,
+    step: 40,
+    resetKey: `${viewMode}|${selectedYear}|${selectedMonthKey}|${selectedDate}|${genderFilter}|${deferredSearch}`,
+  });
 
   const handleSelectYear = (year: string) => {
     setSelectedYear(year);
@@ -175,6 +203,12 @@ export const AttendanceArchiveView: React.FC = () => {
     let processedSheets = 0;
 
     try {
+      let cachedXlsx: typeof import('xlsx') | null = null;
+      const getXlsx = async () => {
+        if (!cachedXlsx) cachedXlsx = await import('xlsx');
+        return cachedXlsx;
+      };
+
       for (const file of files) {
         const buffer = await file.arrayBuffer();
         const lowerName = file.name.toLowerCase();
@@ -198,6 +232,7 @@ export const AttendanceArchiveView: React.FC = () => {
             continue;
           }
           // Fallback to XLSX HTML reader if table used non-standard markup
+          const XLSX = await getXlsx();
           const wb = XLSX.read(text, { type: 'string', raw: true });
           for (const sheetName of wb.SheetNames) {
             const sheet = wb.Sheets[sheetName];
@@ -211,6 +246,7 @@ export const AttendanceArchiveView: React.FC = () => {
           continue;
         }
 
+        const XLSX = await getXlsx();
         const workbook = lowerName.endsWith('.csv')
           ? XLSX.read(decodeSpreadsheetText(buffer), { type: 'string', raw: true })
           : XLSX.read(buffer, { type: 'array' });
@@ -260,60 +296,66 @@ export const AttendanceArchiveView: React.FC = () => {
     }
   };
 
-  const handleExportExcel = () => {
-    if (viewMode === 'never_attended') {
-      if (neverAttendedMembers.length === 0) {
-        pushToast('لا يوجد مخدومون في قائمة لم يحضروا أبداً للتصدير', 'info');
+  const handleExportExcel = async () => {
+    try {
+      if (viewMode === 'never_attended') {
+        if (neverAttendedMembers.length === 0) {
+          pushToast('لا يوجد مخدومون في قائمة لم يحضروا أبداً للتصدير', 'info');
+          return;
+        }
+        const XLSX = await import('xlsx');
+        const rows = neverAttendedMembers.map((m, idx) => ({
+          '#': idx + 1,
+          الاسم: m.fullName,
+          القطاع: m.gender === 'male' ? 'شباب' : 'شابات',
+          المرحلة: m.stage || '—',
+          'رقم التليفون': m.phone || '—',
+          الحالة: 'لم يحضر بعد',
+        }));
+        const wb = XLSX.utils.book_new();
+        const ws = XLSX.utils.json_to_sheet(rows);
+        XLSX.utils.book_append_sheet(wb, ws, 'لم يحضروا أبداً');
+        XLSX.writeFile(wb, `st-augustine-never-attended.xlsx`);
+        pushToast('تم تصدير قائمة من لم يحضروا أبداً بصيغة Excel بنجاح', 'success');
         return;
       }
-      const rows = neverAttendedMembers.map((m, idx) => ({
-        '#': idx + 1,
-        الاسم: m.fullName,
-        القطاع: m.gender === 'male' ? 'شباب' : 'شابات',
-        المرحلة: m.stage || '—',
-        'رقم التليفون': m.phone || '—',
-        الحالة: 'لم يحضر بعد',
-      }));
+
+      if (attendedRows.length === 0) {
+        pushToast('لا توجد سجلات حضور مسجلة للتصدير حالياً', 'warning');
+        return;
+      }
+
+      const XLSX = await import('xlsx');
+      const rows = attendedRows.flatMap(({ member, records }) =>
+        records.map((rec) => ({
+          الاسم: member.fullName,
+          'تاريخ الحضور': rec.dateUTC,
+          'رقم التليفون': member.phone || '—',
+          القطاع: member.gender === 'male' ? 'شباب' : 'شابات',
+          المرحلة: member.stage || '—',
+        }))
+      );
+
       const wb = XLSX.utils.book_new();
       const ws = XLSX.utils.json_to_sheet(rows);
-      XLSX.utils.book_append_sheet(wb, ws, 'لم يحضروا أبداً');
-      XLSX.writeFile(wb, `st-augustine-never-attended.xlsx`);
-      pushToast('تم تصدير قائمة من لم يحضروا أبداً بصيغة Excel بنجاح', 'success');
-      return;
+      XLSX.utils.book_append_sheet(wb, ws, 'بيانات سجل الحضور');
+      XLSX.writeFile(
+        wb,
+        `st-augustine-attendance-archive-${new Date().toISOString().split('T')[0]}.xlsx`
+      );
+      pushToast('تم تصدير بيانات سجل الحضور بصيغة Excel بنجاح', 'success');
+    } catch {
+      pushToast('تعذر تصدير ملف Excel حالياً', 'error');
     }
-
-    if (attendedRows.length === 0) {
-      pushToast('لا توجد سجلات حضور مسجلة للتصدير حالياً', 'warning');
-      return;
-    }
-
-    const rows = attendedRows.flatMap(({ member, records }) =>
-      records.map((rec) => ({
-        الاسم: member.fullName,
-        'تاريخ الحضور': rec.dateUTC,
-        'رقم التليفون': member.phone || '—',
-        القطاع: member.gender === 'male' ? 'شباب' : 'شابات',
-        المرحلة: member.stage || '—',
-      }))
-    );
-
-    const wb = XLSX.utils.book_new();
-    const ws = XLSX.utils.json_to_sheet(rows);
-    XLSX.utils.book_append_sheet(wb, ws, 'بيانات سجل الحضور');
-    XLSX.writeFile(
-      wb,
-      `st-augustine-attendance-archive-${new Date().toISOString().split('T')[0]}.xlsx`
-    );
-    pushToast('تم تصدير بيانات سجل الحضور بصيغة Excel بنجاح', 'success');
   };
 
   const dayCountMap = useMemo(() => {
     const map = new Map<string, number>();
-    for (const r of attendanceRecords) {
+    for (const r of scopedAttendanceRecords) {
       map.set(r.dateUTC, (map.get(r.dateUTC) ?? 0) + 1);
     }
     return map;
-  }, [attendanceRecords]);
+  }, [scopedAttendanceRecords]);
 
   return (
     <div className="space-y-6">
@@ -333,22 +375,26 @@ export const AttendanceArchiveView: React.FC = () => {
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          <input
-            ref={fileInputRef}
-            type="file"
-            accept=".html,.htm,.mht,.mhtml,.xlsx,.xls,.csv"
-            multiple
-            onChange={handleImportAttendanceFiles}
-            className="hidden"
-          />
-          <button
-            type="button"
-            onClick={() => fileInputRef.current?.click()}
-            className="inline-flex items-center gap-1.5 px-4 py-2.5 text-xs font-bold bg-[#C99B3B] hover:bg-[#D9AE4E] text-[#0E2A47] rounded-xl shadow-xs cursor-pointer whitespace-nowrap"
-          >
-            <Upload className="w-4 h-4" aria-hidden="true" />
-            <span>استيراد سجل الحضور (HTML / Excel / CSV)</span>
-          </button>
+          {isAdmin && (
+            <>
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept=".html,.htm,.mht,.mhtml,.xlsx,.xls,.csv"
+                multiple
+                onChange={handleImportAttendanceFiles}
+                className="hidden"
+              />
+              <button
+                type="button"
+                onClick={() => fileInputRef.current?.click()}
+                className="inline-flex items-center gap-1.5 px-4 py-2.5 text-xs font-bold bg-[#C99B3B] hover:bg-[#D9AE4E] text-[#0E2A47] rounded-xl shadow-xs cursor-pointer whitespace-nowrap"
+              >
+                <Upload className="w-4 h-4" aria-hidden="true" />
+                <span>استيراد سجل الحضور (HTML / Excel / CSV)</span>
+              </button>
+            </>
+          )}
           <button
             type="button"
             onClick={handleExportExcel}
@@ -376,7 +422,7 @@ export const AttendanceArchiveView: React.FC = () => {
               إجمالي تسجيلات الحضور
             </p>
             <p className="text-2xl font-extrabold text-emerald-700 dark:text-emerald-400 font-mono tabular-nums mt-1">
-              {attendanceRecords.length}
+              {scopedAttendanceRecords.length}
             </p>
           </div>
           <div className="w-11 h-11 rounded-xl bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-400 flex items-center justify-center">
@@ -606,28 +652,30 @@ export const AttendanceArchiveView: React.FC = () => {
             </button>
           </div>
 
-          <div className="flex items-center gap-1 p-1 bg-slate-100 dark:bg-slate-800 rounded-xl">
-            {(
-              [
-                ['all', 'الكل'],
-                ['male', 'شباب'],
-                ['female', 'شابات'],
-              ] as const
-            ).map(([val, label]) => (
-              <button
-                key={val}
-                type="button"
-                onClick={() => setGenderFilter(val)}
-                className={`px-2.5 py-1 text-xs font-bold rounded-lg cursor-pointer ${
-                  genderFilter === val
-                    ? 'bg-white dark:bg-slate-900 text-[#0E2A47] dark:text-white shadow-xs'
-                    : 'text-slate-500'
-                }`}
-              >
-                {label}
-              </button>
-            ))}
-          </div>
+          {isAdmin && (
+            <div className="flex items-center gap-1 p-1 bg-slate-100 dark:bg-slate-800 rounded-xl">
+              {(
+                [
+                  ['all', 'الكل'],
+                  ['male', 'شباب'],
+                  ['female', 'شابات'],
+                ] as const
+              ).map(([val, label]) => (
+                <button
+                  key={val}
+                  type="button"
+                  onClick={() => setGenderFilter(val)}
+                  className={`px-2.5 py-1 text-xs font-bold rounded-lg cursor-pointer ${
+                    genderFilter === val
+                      ? 'bg-white dark:bg-slate-900 text-[#0E2A47] dark:text-white shadow-xs'
+                      : 'text-slate-500'
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          )}
         </div>
       </div>
 
@@ -677,7 +725,7 @@ export const AttendanceArchiveView: React.FC = () => {
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                  {neverAttendedMembers.map((member, idx) => {
+                  {neverSlice.visibleItems.map((member, idx) => {
                     const hasValidPhone = Boolean(member.phone && member.phone !== '—');
                     return (
                       <tr
@@ -752,9 +800,43 @@ export const AttendanceArchiveView: React.FC = () => {
                   })}
                 </tbody>
               </table>
+              {neverSlice.hasMore && (
+                <div
+                  ref={neverSlice.sentinelRef}
+                  className="px-4 py-3.5 border-t border-slate-100 dark:border-slate-800 bg-rose-50/40 dark:bg-slate-950/60 flex flex-wrap items-center justify-between gap-2 text-xs"
+                >
+                  <span className="text-slate-600 dark:text-slate-400">
+                    عرض{' '}
+                    <strong className="font-mono text-[#0E2A47] dark:text-amber-300">
+                      {neverSlice.visibleCount}
+                    </strong>{' '}
+                    من{' '}
+                    <strong className="font-mono text-[#0E2A47] dark:text-amber-300">
+                      {neverSlice.totalCount}
+                    </strong>{' '}
+                    مخدوم
+                  </span>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={neverSlice.showMore}
+                      className="px-3.5 py-1.5 font-bold rounded-lg bg-[#0E2A47] hover:bg-[#1E3A8A] text-white transition-colors cursor-pointer"
+                    >
+                      عرض المزيد
+                    </button>
+                    <button
+                      type="button"
+                      onClick={neverSlice.showAll}
+                      className="px-3 py-1.5 font-bold rounded-lg bg-white dark:bg-slate-800 text-[#0E2A47] dark:text-slate-200 border border-rose-200/80 dark:border-slate-700 hover:bg-rose-50 dark:hover:bg-slate-700 transition-colors cursor-pointer"
+                    >
+                      عرض الكل
+                    </button>
+                  </div>
+                </div>
+              )}
             </div>
           )
-        ) : attendanceRecords.length === 0 ? (
+        ) : scopedAttendanceRecords.length === 0 ? (
           <div className="p-10 text-center space-y-4">
             <div className="mx-auto w-14 h-14 rounded-2xl bg-amber-50 dark:bg-slate-800 text-[#C99B3B] flex items-center justify-center">
               <FileSpreadsheet className="w-7 h-7" aria-hidden="true" />
@@ -764,21 +846,21 @@ export const AttendanceArchiveView: React.FC = () => {
                 لا توجد سجلات حضور مسجلة حتى الآن
               </h3>
               <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
-                قم برفع ملف سجل الحضور بصيغة <span className="font-mono">.html / .htm</span> (أوراق
-                الشهور مثل <span className="font-mono">sheet002.htm</span> و{' '}
-                <span className="font-mono">sheet003.htm</span>) أو ملف Excel الأصلي (
-                <span className="font-mono">.xlsx</span>) لاستيراد الأسماء الحاضرة تلقائياً بتواريخها
-                وأرقام التواصل.
+                {isAdmin
+                  ? 'قم برفع ملف سجل الحضور بصيغة .html / .htm أو ملف Excel الأصلي (.xlsx) لاستيراد الأسماء الحاضرة تلقائياً بتواريخها وأرقام التواصل.'
+                  : 'لم يتم تسجيل أي حضور في قطاعك حتى الآن.'}
               </p>
             </div>
-            <button
-              type="button"
-              onClick={() => fileInputRef.current?.click()}
-              className="inline-flex items-center gap-2 px-5 py-2.5 text-xs font-bold bg-[#C99B3B] hover:bg-[#D9AE4E] text-[#0E2A47] rounded-xl shadow-xs cursor-pointer"
-            >
-              <Upload className="w-4 h-4" aria-hidden="true" />
-              <span>استيراد سجل الحضور (HTML / Excel / CSV)</span>
-            </button>
+            {isAdmin && (
+              <button
+                type="button"
+                onClick={() => fileInputRef.current?.click()}
+                className="inline-flex items-center gap-2 px-5 py-2.5 text-xs font-bold bg-[#C99B3B] hover:bg-[#D9AE4E] text-[#0E2A47] rounded-xl shadow-xs cursor-pointer"
+              >
+                <Upload className="w-4 h-4" aria-hidden="true" />
+                <span>استيراد سجل الحضور (HTML / Excel / CSV)</span>
+              </button>
+            )}
           </div>
         ) : attendedRows.length === 0 ? (
           <div className="p-10 text-center space-y-2">
@@ -812,7 +894,7 @@ export const AttendanceArchiveView: React.FC = () => {
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                {attendedRows.map(({ member, records }, idx) => {
+                {attendedSlice.visibleItems.map(({ member, records }, idx) => {
                   const hasValidPhone = Boolean(member.phone && member.phone !== '—');
                   return (
                     <tr
@@ -862,15 +944,17 @@ export const AttendanceArchiveView: React.FC = () => {
                               <span className="text-[10px] font-medium text-slate-500 dark:text-slate-400">
                                 ({formatShortArabicDay(rec.dateUTC)})
                               </span>
-                              <button
-                                type="button"
-                                onClick={() => deleteAttendanceRecord(rec.id)}
-                                aria-label={`حذف حضور ${member.fullName} بتاريخ ${rec.dateUTC}`}
-                                title="حذف هذا التاريخ"
-                                className="text-slate-400 hover:text-red-600 transition-colors cursor-pointer"
-                              >
-                                <Trash2 className="w-3 h-3" aria-hidden="true" />
-                              </button>
+                              {isAdmin && (
+                                <button
+                                  type="button"
+                                  onClick={() => deleteAttendanceRecord(rec.id)}
+                                  aria-label={`حذف حضور ${member.fullName} بتاريخ ${rec.dateUTC}`}
+                                  title="حذف هذا التاريخ"
+                                  className="text-slate-400 hover:text-red-600 transition-colors cursor-pointer"
+                                >
+                                  <Trash2 className="w-3 h-3" aria-hidden="true" />
+                                </button>
+                              )}
                             </span>
                           ))}
                         </div>
@@ -916,6 +1000,40 @@ export const AttendanceArchiveView: React.FC = () => {
                 })}
               </tbody>
             </table>
+            {attendedSlice.hasMore && (
+              <div
+                ref={attendedSlice.sentinelRef}
+                className="px-4 py-3.5 border-t border-slate-100 dark:border-slate-800 bg-amber-50/40 dark:bg-slate-950/60 flex flex-wrap items-center justify-between gap-2 text-xs"
+              >
+                <span className="text-slate-600 dark:text-slate-400">
+                  عرض{' '}
+                  <strong className="font-mono text-[#0E2A47] dark:text-amber-300">
+                    {attendedSlice.visibleCount}
+                  </strong>{' '}
+                  من{' '}
+                  <strong className="font-mono text-[#0E2A47] dark:text-amber-300">
+                    {attendedSlice.totalCount}
+                  </strong>{' '}
+                  مخدوم
+                </span>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={attendedSlice.showMore}
+                    className="px-3.5 py-1.5 font-bold rounded-lg bg-[#0E2A47] hover:bg-[#1E3A8A] text-white transition-colors cursor-pointer"
+                  >
+                    عرض المزيد
+                  </button>
+                  <button
+                    type="button"
+                    onClick={attendedSlice.showAll}
+                    className="px-3 py-1.5 font-bold rounded-lg bg-white dark:bg-slate-800 text-[#0E2A47] dark:text-slate-200 border border-amber-200/80 dark:border-slate-700 hover:bg-amber-50 dark:hover:bg-slate-700 transition-colors cursor-pointer"
+                  >
+                    عرض الكل
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
         )}
       </div>

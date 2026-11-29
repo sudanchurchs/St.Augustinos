@@ -16,13 +16,14 @@ import {
   X,
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
+import { useProgressiveSlice } from '../hooks/useProgressiveSlice';
 import type { Gender, UserAccount } from '../types/app';
 import {
+  buildAttendanceSummaryMap,
   buildWhatsAppUrl,
   filterServantsForCombobox,
   formatTimeFromUTC,
   getApprovedUsers,
-  getMemberAttendanceSummary,
   getVisibleMembersForUser,
   matchesMemberSearch,
   normalizeArabic,
@@ -110,11 +111,16 @@ export const VisitationView: React.FC = () => {
     [users, servantNameInput, showAllServantsInDropdown]
   );
 
-  if (!currentUser) return null;
-  const isAdmin = currentUser.role === 'admin';
+  const isAdmin = currentUser?.role === 'admin';
+
+  // Single O(R) pass for last-attendance lookup across all cards
+  const attendanceSummaryMap = useMemo(
+    () => buildAttendanceSummaryMap(attendanceRecords),
+    [attendanceRecords]
+  );
 
   const visibleMembers = useMemo(
-    () => getVisibleMembersForUser(members, currentUser, adminGenderFilter),
+    () => (currentUser ? getVisibleMembersForUser(members, currentUser, adminGenderFilter) : []),
     [members, currentUser, adminGenderFilter]
   );
 
@@ -128,6 +134,12 @@ export const VisitationView: React.FC = () => {
     return sortMembersUnvisitedFirst(filtered);
   }, [visibleMembers, statusFilter, deferredSearch]);
 
+  const generalSlice = useProgressiveSlice(generalFilteredMembers, {
+    initialCount: 40,
+    step: 40,
+    resetKey: `${statusFilter}|${adminGenderFilter}|${deferredSearch}`,
+  });
+
   const unvisitedCount = useMemo(
     () => visibleMembers.filter((m) => !m.isVisited).length,
     [visibleMembers]
@@ -136,6 +148,7 @@ export const VisitationView: React.FC = () => {
 
   // Special assignments visible to current user (Admins see all; Servants ONLY see their own)
   const visibleSpecialAssignments = useMemo(() => {
+    if (!currentUser) return [];
     if (isAdmin) return specialAssignments;
     const normCurrent = normalizeArabic(currentUser.fullName);
     return specialAssignments.filter(
@@ -154,6 +167,8 @@ export const VisitationView: React.FC = () => {
         matchesMemberSearch(m, deferredManualSearch)
     );
   }, [members, specialGender, deferredManualSearch]);
+
+  if (!currentUser) return null;
 
   const handleServantNameChange = (val: string) => {
     setServantNameInput(val);
@@ -312,7 +327,7 @@ export const VisitationView: React.FC = () => {
             <button
               type="button"
               onClick={() => setVisitationMode('general')}
-              className={`py-3 px-4 rounded-xl font-bold text-sm transition-all flex items-center justify-center gap-2 cursor-pointer ${
+              className={`py-3 px-4 rounded-xl font-bold text-sm transition-colors flex items-center justify-center gap-2 cursor-pointer ${
                 visitationMode === 'general'
                   ? 'bg-teal-700 text-white shadow-md'
                   : 'bg-[#FCF9F2] dark:bg-slate-800 text-slate-700 dark:text-slate-300 border border-amber-200/60 dark:border-slate-700 hover:bg-teal-50 dark:hover:bg-slate-700'
@@ -325,7 +340,7 @@ export const VisitationView: React.FC = () => {
             <button
               type="button"
               onClick={() => setVisitationMode('special')}
-              className={`py-3 px-4 rounded-xl font-bold text-sm transition-all flex items-center justify-center gap-2 cursor-pointer ${
+              className={`py-3 px-4 rounded-xl font-bold text-sm transition-colors flex items-center justify-center gap-2 cursor-pointer ${
                 visitationMode === 'special'
                   ? 'bg-indigo-700 text-white shadow-md'
                   : 'bg-[#FCF9F2] dark:bg-slate-800 text-slate-700 dark:text-slate-300 border border-amber-200/60 dark:border-slate-700 hover:bg-indigo-50 dark:hover:bg-slate-700'
@@ -424,52 +439,53 @@ export const VisitationView: React.FC = () => {
               لا يوجد مخدومون مطابقون لخيارات البحث والفلترة الحالية.
             </div>
           ) : (
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-              {generalFilteredMembers.map((member) => {
-                const summary = getMemberAttendanceSummary(member.id, attendanceRecords);
-                const hasValidPhone = Boolean(member.phone && member.phone !== '—');
-                const noteOpen = openNoteMemberId === member.id;
-                const draft = noteDrafts[member.id] || '';
-                const wasSent = sentConfirmations[member.id];
-                const pastoralMsg = `سلام ونعمة يا ${member.fullName.split(' ')[0]}، وحشتنا جداً في أسرة القديس أغسطينوس! بنطمن عليك ونتمنى نشوفك في الاجتماع القادم.`;
+            <div className="space-y-4">
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                {generalSlice.visibleItems.map((member) => {
+                  const lastDateUTC = attendanceSummaryMap.get(member.id)?.lastDateUTC ?? null;
+                  const hasValidPhone = Boolean(member.phone && member.phone !== '—');
+                  const noteOpen = openNoteMemberId === member.id;
+                  const draft = noteDrafts[member.id] || '';
+                  const wasSent = sentConfirmations[member.id];
+                  const pastoralMsg = `سلام ونعمة يا ${member.fullName.split(' ')[0]}، وحشتنا جداً في أسرة القديس أغسطينوس! بنطمن عليك ونتمنى نشوفك في الاجتماع القادم.`;
 
-                return (
-                  <article
-                    key={member.id}
-                    data-member-visited={member.isVisited ? 'true' : 'false'}
-                    className={`bg-white dark:bg-slate-900 p-4 sm:p-5 rounded-2xl shadow-sm border transition-all flex flex-col justify-between gap-3 ${
-                      member.isVisited
-                        ? 'border-emerald-400/90 dark:border-emerald-700 bg-emerald-50/25 dark:bg-emerald-950/15 opacity-90'
-                        : 'border-amber-200/70 dark:border-slate-800'
-                    }`}
-                  >
-                    <div className="flex items-start justify-between gap-3">
-                      <div className="min-w-0">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <h3 className="font-bold text-base text-[#0E2A47] dark:text-slate-100">
-                            {member.fullName}
-                          </h3>
-                          <span
-                            className={`px-2 py-0.5 rounded text-[10px] font-bold ${
-                              member.gender === 'male'
-                                ? 'bg-indigo-100 text-indigo-800 dark:bg-indigo-950/60 dark:text-indigo-300'
-                                : 'bg-rose-100 text-rose-800 dark:bg-rose-950/60 dark:text-rose-300'
-                            }`}
-                          >
-                            {member.gender === 'male' ? 'شباب' : 'شابات'}
-                          </span>
-                        </div>
-                        <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-                          هاتف:{' '}
-                          <span className="font-mono tabular-nums font-semibold text-slate-700 dark:text-slate-300">
-                            {member.phone}
-                          </span>
-                          {' · '}
-                          آخر حضور:{' '}
-                          <span className="font-mono tabular-nums">
-                            {summary.lastDateUTC || 'لم يسجل بعد'}
-                          </span>
-                        </p>
+                  return (
+                    <article
+                      key={member.id}
+                      data-member-visited={member.isVisited ? 'true' : 'false'}
+                      className={`bg-white dark:bg-slate-900 p-4 sm:p-5 rounded-2xl shadow-sm border transition-colors flex flex-col justify-between gap-3 ${
+                        member.isVisited
+                          ? 'border-emerald-400/90 dark:border-emerald-700 bg-emerald-50/25 dark:bg-emerald-950/15 opacity-90'
+                          : 'border-amber-200/70 dark:border-slate-800'
+                      }`}
+                    >
+                      <div className="flex items-start justify-between gap-3">
+                        <div className="min-w-0">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <h3 className="font-bold text-base text-[#0E2A47] dark:text-slate-100">
+                              {member.fullName}
+                            </h3>
+                            <span
+                              className={`px-2 py-0.5 rounded text-[10px] font-bold ${
+                                member.gender === 'male'
+                                  ? 'bg-indigo-100 text-indigo-800 dark:bg-indigo-950/60 dark:text-indigo-300'
+                                  : 'bg-rose-100 text-rose-800 dark:bg-rose-950/60 dark:text-rose-300'
+                              }`}
+                            >
+                              {member.gender === 'male' ? 'شباب' : 'شابات'}
+                            </span>
+                          </div>
+                          <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+                            هاتف:{' '}
+                            <span className="font-mono tabular-nums font-semibold text-slate-700 dark:text-slate-300">
+                              {member.phone}
+                            </span>
+                            {' · '}
+                            آخر حضور:{' '}
+                            <span className="font-mono tabular-nums">
+                              {lastDateUTC || 'لم يسجل بعد'}
+                            </span>
+                          </p>
                         {(member.stage || member.birthDate) && (
                           <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
                             {member.stage && <span>{member.stage}</span>}
@@ -596,6 +612,41 @@ export const VisitationView: React.FC = () => {
                   </article>
                 );
               })}
+              </div>
+              {generalSlice.hasMore && (
+                <div
+                  ref={generalSlice.sentinelRef}
+                  className="bg-white dark:bg-slate-900 border border-amber-200/70 dark:border-slate-800 rounded-2xl px-4 py-3.5 flex flex-wrap items-center justify-between gap-2 text-xs shadow-xs"
+                >
+                  <span className="text-slate-600 dark:text-slate-400">
+                    عرض{' '}
+                    <strong className="font-mono text-[#0E2A47] dark:text-amber-300">
+                      {generalSlice.visibleCount}
+                    </strong>{' '}
+                    من{' '}
+                    <strong className="font-mono text-[#0E2A47] dark:text-amber-300">
+                      {generalSlice.totalCount}
+                    </strong>{' '}
+                    مخدوم
+                  </span>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={generalSlice.showMore}
+                      className="px-3.5 py-1.5 font-bold rounded-lg bg-[#0E2A47] hover:bg-[#1E3A8A] text-white transition-colors cursor-pointer"
+                    >
+                      عرض المزيد
+                    </button>
+                    <button
+                      type="button"
+                      onClick={generalSlice.showAll}
+                      className="px-3 py-1.5 font-bold rounded-lg bg-amber-50 dark:bg-slate-800 text-[#0E2A47] dark:text-slate-200 border border-amber-200/80 dark:border-slate-700 hover:bg-amber-100 dark:hover:bg-slate-700 transition-colors cursor-pointer"
+                    >
+                      عرض الكل
+                    </button>
+                  </div>
+                </div>
+              )}
             </div>
           )}
         </div>
@@ -820,7 +871,7 @@ export const VisitationView: React.FC = () => {
                       return (
                         <label
                           key={m.id}
-                          className={`flex items-center gap-2 px-3 py-2 rounded-xl border text-xs font-semibold cursor-pointer transition-all ${
+                          className={`flex items-center gap-2 px-3 py-2 rounded-xl border text-xs font-semibold cursor-pointer transition-colors ${
                             checked
                               ? 'bg-indigo-50 dark:bg-indigo-950/60 border-indigo-600 text-indigo-950 dark:text-indigo-200'
                               : 'bg-[#FCF9F2]/50 dark:bg-slate-900 border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-300'
@@ -1090,7 +1141,7 @@ export const VisitationView: React.FC = () => {
       {/* Confirm Reset Cycle Modal */}
       {confirmResetCycle && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/60 backdrop-blur-xs"
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/65"
           role="dialog"
           aria-modal="true"
           aria-label="تأكيد بدء دورة افتقاد جديدة"

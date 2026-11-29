@@ -2,13 +2,19 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   autoDistributeVisitation,
+  buildAttendanceSummaryMap,
   buildCacheBustedCloudUrl,
   buildOrderedAttendanceForDate,
+  buildPingCloudUrl,
   canonicalizePhoneForDuplicate,
+  computeAbsenceBucketCounts,
+  computeAdaptivePollDelayMs,
   computeTodayAttendanceStats,
   convertAbsenceDurationToDays,
+  countActiveServantPermissions,
   DEFAULT_CLOUD_WEB_APP_URL,
   extractCloudPayload,
+  extractCloudPingLastUpdated,
   filterMembersByAbsenceDuration,
   filterMembersByExactAbsenceBucket,
   filterServantsForCombobox,
@@ -17,7 +23,11 @@ import {
   formatTimeWithSecondsFromUTC,
   getAllowedTabsForUser,
   getApprovedUsers,
+  getAttendanceCollectionSignature,
+  getBirthdaysBreakdownUTC,
   getCloudSnapshotSignature,
+  getMembersCollectionSignature,
+  getUsersCollectionSignature,
   getCurrentEgyptDate,
   getCurrentEgyptTime,
   getCurrentUTCDate,
@@ -25,6 +35,7 @@ import {
   getExactAbsenceDayRange,
   getLatestAttendanceDate,
   getPendingServantRegistrations,
+  getTrueUTCDate,
   getUpcomingBirthdays,
   getVisibleMembersForUser,
   groupAttendanceDatesHierarchy,
@@ -41,9 +52,11 @@ import {
   resolveInitialCloudSyncConfig,
   selectMembersForSpecialAssignment,
   shouldApplyRemoteCloudSnapshot,
+  shouldFetchFullCloudSnapshot,
   sortMembersAlphabetically,
   sortMembersUnvisitedFirst,
   toggleMemberAttendance,
+  toggleUserAdminRoleWithPermissions,
   validateCountryPhone,
   validateTripartiteName,
 } from './augustineLogic';
@@ -90,14 +103,15 @@ test('Strict gender isolation prevents servants from ever seeing opposite gender
   assert.equal(adminAll.length, 4);
 });
 
-test('Strict permission-based tab visibility links attendance + today_attendance together and hides unauthorized tabs', () => {
+test('Strict granular permission-based tab visibility decouples every dashboard independently and hides unauthorized tabs', () => {
   const attendanceOnlyTabs = getAllowedTabsForUser(users[2]);
-  assert.deepEqual(attendanceOnlyTabs, ['attendance', 'today_attendance']);
+  assert.deepEqual(attendanceOnlyTabs, ['attendance']);
 
   const visitationOnlyTabs = getAllowedTabsForUser(users[3]);
-  assert.deepEqual(visitationOnlyTabs, ['visitation', 'absence_tracking']);
+  assert.deepEqual(visitationOnlyTabs, ['visitation']);
   assert.equal(visitationOnlyTabs.includes('attendance'), false);
   assert.equal(visitationOnlyTabs.includes('today_attendance'), false);
+  assert.equal(visitationOnlyTabs.includes('absence_tracking'), false);
 
   const noPermissionServant: UserAccount = {
     ...users[2],
@@ -106,8 +120,27 @@ test('Strict permission-based tab visibility links attendance + today_attendance
   };
   assert.deepEqual(getAllowedTabsForUser(noPermissionServant), []);
 
+  const customGrantServant: UserAccount = {
+    ...noPermissionServant,
+    canViewTodayAttendance: true,
+    canViewAbsenceTracking: true,
+    canViewBirthdays: true,
+    canViewAttendanceByDate: true,
+    canViewAttendanceArchive: true,
+    canViewMasterDatabase: true,
+  };
+  assert.deepEqual(getAllowedTabsForUser(customGrantServant), [
+    'today_attendance',
+    'absence_tracking',
+    'birthdays',
+    'attendance_by_date',
+    'attendance_archive',
+    'master_database',
+  ]);
+
   const adminTabs = getAllowedTabsForUser(users[0]);
   assert.ok(adminTabs.includes('admin_analytics'));
+  assert.ok(adminTabs.includes('birthdays'));
   assert.ok(adminTabs.includes('absence_tracking'));
   assert.ok(adminTabs.includes('servants_manager'));
   assert.ok(adminTabs.includes('master_database'));
@@ -818,6 +851,343 @@ test('Tripartite name validation, Egypt (+20, 10 digits) & Sudan (+249, 9 digits
   // Excluding self during edit allows saving without false duplicate
   assert.equal(findDuplicateMember(db, 'أحمد إبراهيم سامي', '+201012345678', 'd1'), null);
 });
+
+test('canAddMembers and canEditMembers permissions update allowed tabs and realtime cloud snapshot signature immediately', () => {
+  const baseServant: UserAccount = {
+    id: 'srv-perm-test',
+    fullName: 'مينا عاطف نجيب',
+    password: '1234',
+    role: 'servant',
+    gender: 'male',
+    canTakeAttendance: false,
+    canDoVisitation: false,
+    canAddMembers: false,
+    canEditMembers: false,
+    approvalStatus: 'approved',
+  };
+
+  assert.deepEqual(getAllowedTabsForUser(baseServant), []);
+  assert.deepEqual(getAllowedTabsForUser({ ...baseServant, canAddMembers: true }), ['attendance']);
+  assert.deepEqual(getAllowedTabsForUser({ ...baseServant, canEditMembers: true }), ['attendance']);
+  assert.deepEqual(
+    getAllowedTabsForUser({
+      ...baseServant,
+      canTakeAttendance: true,
+      canViewTodayAttendance: true,
+      canEditMembers: true,
+    }),
+    ['attendance', 'today_attendance']
+  );
+
+  const snapBase = {
+    visitationMode: 'general',
+    users: [baseServant],
+    members: [],
+    attendanceRecords: [],
+    visitationAssignments: [],
+    specialAssignments: [],
+    visitHistory: [],
+    confidentialNotes: [],
+  };
+
+  const sig0 = getCloudSnapshotSignature(snapBase);
+  const sigAddOn = getCloudSnapshotSignature({
+    ...snapBase,
+    users: [{ ...baseServant, canAddMembers: true }],
+  });
+  const sigEditOn = getCloudSnapshotSignature({
+    ...snapBase,
+    users: [{ ...baseServant, canEditMembers: true }],
+  });
+  const sigBothOn = getCloudSnapshotSignature({
+    ...snapBase,
+    users: [{ ...baseServant, canAddMembers: true, canEditMembers: true }],
+  });
+
+  assert.notEqual(sigAddOn, sig0);
+  assert.notEqual(sigEditOn, sig0);
+  assert.notEqual(sigBothOn, sigAddOn);
+  assert.notEqual(sigBothOn, sigEditOn);
+
+  // Every single one of the 6 newly grantable dashboard permissions must mutate the realtime cloud signature
+  const granularFlags = [
+    'canViewTodayAttendance',
+    'canViewAbsenceTracking',
+    'canViewBirthdays',
+    'canViewAttendanceByDate',
+    'canViewAttendanceArchive',
+    'canViewMasterDatabase',
+  ] as const;
+
+  const seenSigs = new Set<string>([sig0]);
+  for (const flag of granularFlags) {
+    const sigFlag = getCloudSnapshotSignature({
+      ...snapBase,
+      users: [{ ...baseServant, [flag]: true }],
+    });
+    assert.equal(seenSigs.has(sigFlag), false, `Expected unique signature for ${flag}`);
+    seenSigs.add(sigFlag);
+  }
+});
+
+test('getBirthdaysBreakdownUTC accurately computes today, upcoming week (+1..+7), previous week (-1..-7), within 30 days (0..+30), and year-boundary wraparound', () => {
+  const bdayMembers: Member[] = [
+    { id: 'b-today', fullName: 'مينا اليوم', phone: '0100001', birthDate: '2000-11-29', gender: 'male', isVisited: false },
+    { id: 'b-plus1', fullName: 'مارك غدا', phone: '0100002', birthDate: '2001-11-30', gender: 'male', isVisited: false },
+    { id: 'b-plus7', fullName: 'مريم بعد اسبوع', phone: '0100003', birthDate: '1999-12-06', gender: 'female', isVisited: false },
+    { id: 'b-plus8', fullName: 'يوسف بعد 8 ايام', phone: '0100004', birthDate: '2002-12-07', gender: 'male', isVisited: false },
+    { id: 'b-plus30', fullName: 'دميانة بعد 30 يوم', phone: '0100005', birthDate: '2000-12-29', gender: 'female', isVisited: false },
+    { id: 'b-plus31', fullName: 'جرجس بعد 31 يوم', phone: '0100006', birthDate: '2000-12-30', gender: 'male', isVisited: false },
+    { id: 'b-minus1', fullName: 'باسم امس', phone: '0100007', birthDate: '2000-11-28', gender: 'male', isVisited: false },
+    { id: 'b-minus7', fullName: 'سارة قبل اسبوع', phone: '0100008', birthDate: '2001-11-22', gender: 'female', isVisited: false },
+    { id: 'b-minus8', fullName: 'فادي قبل 8 ايام', phone: '0100009', birthDate: '2001-11-21', gender: 'male', isVisited: false },
+    { id: 'b-none', fullName: 'بدون تاريخ ميلاد', phone: '0100010', birthDate: '', gender: 'male', isVisited: false },
+  ];
+
+  const breakdown = getBirthdaysBreakdownUTC(bdayMembers, '2026-11-29');
+  assert.deepEqual(breakdown.today.map((e) => e.member.id), ['b-today']);
+  assert.deepEqual(breakdown.upcomingWeek.map((e) => [e.member.id, e.dayOffset]), [
+    ['b-plus1', 1],
+    ['b-plus7', 7],
+  ]);
+  assert.deepEqual(breakdown.previousWeek.map((e) => [e.member.id, e.dayOffset]), [
+    ['b-minus1', -1],
+    ['b-minus7', -7],
+  ]);
+  assert.deepEqual(breakdown.within30Days.map((e) => [e.member.id, e.dayOffset]), [
+    ['b-today', 0],
+    ['b-plus1', 1],
+    ['b-plus7', 7],
+    ['b-plus8', 8],
+    ['b-plus30', 30],
+  ]);
+
+  // Year boundary: Dec 30 -> Jan 2 is +3 (upcomingWeek & within30Days), Dec 27 is -3 (previousWeek)
+  const boundaryMembers: Member[] = [
+    { id: 'jan2', fullName: 'مينا يناير', phone: '0101', birthDate: '2001-01-02', gender: 'male', isVisited: false },
+    { id: 'dec27', fullName: 'مريم ديسمبر', phone: '0102', birthDate: '2001-12-27', gender: 'female', isVisited: false },
+  ];
+  const dec30 = getBirthdaysBreakdownUTC(boundaryMembers, '2026-12-30');
+  assert.deepEqual(dec30.upcomingWeek.map((e) => [e.member.id, e.dayOffset]), [['jan2', 3]]);
+  assert.deepEqual(dec30.previousWeek.map((e) => [e.member.id, e.dayOffset]), [['dec27', -3]]);
+
+  // Year boundary reverse: Jan 2 -> Dec 27 is -6 (previousWeek), Jan 2 is 0 (today)
+  const jan2 = getBirthdaysBreakdownUTC(boundaryMembers, '2026-01-02');
+  assert.deepEqual(jan2.today.map((e) => e.member.id), ['jan2']);
+  assert.deepEqual(jan2.previousWeek.map((e) => [e.member.id, e.dayOffset]), [['dec27', -6]]);
+
+  // True UTC stays on 2026-11-29 at 22:15Z even though Cairo is already 2026-11-30
+  assert.equal(getTrueUTCDate(new Date('2026-11-29T22:15:00Z')), '2026-11-29');
+  assert.equal(getCurrentEgyptDate(new Date('2026-11-29T22:15:00Z')), '2026-11-30');
+});
+
+test('Fast lastUpdated ping helpers avoid wasted downloads when unchanged and trigger immediate full sync on change', () => {
+  assert.equal(
+    buildPingCloudUrl('https://script.google.com/macros/s/abc/exec', 5, 1700000000123),
+    'https://script.google.com/macros/s/abc/exec?action=ping&_ts=1700000000123&_n=5'
+  );
+  assert.equal(
+    buildPingCloudUrl('https://script.google.com/macros/s/abc/exec?v=1', 6, 1700000000456),
+    'https://script.google.com/macros/s/abc/exec?v=1&action=ping&_ts=1700000000456&_n=6'
+  );
+
+  // Lightweight ping response
+  const ping = extractCloudPingLastUpdated({ ok: true, lastUpdated: '1732919000111' });
+  assert.deepEqual(ping, { kind: 'ping', lastUpdated: '1732919000111' });
+
+  // Backward-compatible full response from older Apps Script
+  const fallback = extractCloudPingLastUpdated({ ok: true, data: { rev: 1732919000222, users: [] } });
+  assert.equal(fallback.kind, 'full_fallback');
+  if (fallback.kind === 'full_fallback') {
+    assert.equal(fallback.lastUpdated, '1732919000222');
+  }
+
+  // Unchanged timestamp -> NO full download
+  assert.equal(
+    shouldFetchFullCloudSnapshot({
+      hasUnpushedLocalEdits: false,
+      remoteLastUpdated: '1732919000111',
+      lastSeenLastUpdated: '1732919000111',
+    }),
+    false
+  );
+
+  // Changed timestamp (even smaller due to another device clock skew) -> IMMEDIATE full sync
+  assert.equal(
+    shouldFetchFullCloudSnapshot({
+      hasUnpushedLocalEdits: false,
+      remoteLastUpdated: '1732918000000',
+      lastSeenLastUpdated: '1732919000111',
+    }),
+    true
+  );
+
+  // Unpushed local edits -> never clobber
+  assert.equal(
+    shouldFetchFullCloudSnapshot({
+      hasUnpushedLocalEdits: true,
+      remoteLastUpdated: '1732919999999',
+      lastSeenLastUpdated: '1732919000111',
+    }),
+    false
+  );
+});
+
+test('toggleUserAdminRoleWithPermissions enables ALL 10 permissions when promoted to admin and revokes ALL 10 when demoted', () => {
+  const zeroServant: UserAccount = {
+    id: 'srv-role-1',
+    fullName: 'كيرلس فوزي نادر',
+    password: '1234',
+    role: 'servant',
+    gender: 'male',
+    canTakeAttendance: false,
+    canViewTodayAttendance: false,
+    canDoVisitation: false,
+    canViewAbsenceTracking: false,
+    canViewBirthdays: false,
+    canViewAttendanceByDate: false,
+    canViewAttendanceArchive: false,
+    canViewMasterDatabase: false,
+    canAddMembers: false,
+    canEditMembers: false,
+    approvalStatus: 'approved',
+  };
+
+  assert.equal(countActiveServantPermissions(zeroServant), 0);
+
+  // Promote to admin -> ALL 10 permissions true
+  const promoted = toggleUserAdminRoleWithPermissions(zeroServant);
+  assert.equal(promoted.role, 'admin');
+  assert.equal(countActiveServantPermissions(promoted), 10);
+  assert.equal(promoted.canTakeAttendance, true);
+  assert.equal(promoted.canViewTodayAttendance, true);
+  assert.equal(promoted.canDoVisitation, true);
+  assert.equal(promoted.canViewAbsenceTracking, true);
+  assert.equal(promoted.canViewBirthdays, true);
+  assert.equal(promoted.canViewAttendanceByDate, true);
+  assert.equal(promoted.canViewAttendanceArchive, true);
+  assert.equal(promoted.canViewMasterDatabase, true);
+  assert.equal(promoted.canAddMembers, true);
+  assert.equal(promoted.canEditMembers, true);
+
+  // Revoke admin -> demoted to servant with ALL 10 permissions false & 0 tabs
+  const demoted = toggleUserAdminRoleWithPermissions(promoted);
+  assert.equal(demoted.role, 'servant');
+  assert.equal(countActiveServantPermissions(demoted), 0);
+  assert.deepEqual(getAllowedTabsForUser(demoted), []);
+  assert.equal(demoted.canTakeAttendance, false);
+  assert.equal(demoted.canViewTodayAttendance, false);
+  assert.equal(demoted.canDoVisitation, false);
+  assert.equal(demoted.canViewAbsenceTracking, false);
+  assert.equal(demoted.canViewBirthdays, false);
+  assert.equal(demoted.canViewAttendanceByDate, false);
+  assert.equal(demoted.canViewAttendanceArchive, false);
+  assert.equal(demoted.canViewMasterDatabase, false);
+  assert.equal(demoted.canAddMembers, false);
+  assert.equal(demoted.canEditMembers, false);
+});
+
+test('O(M+R) buildAttendanceSummaryMap and computeAbsenceBucketCounts match exact bucket filters', () => {
+  const sampleRecs: AttendanceRecord[] = [
+    { id: 'r1', memberId: '1', dateUTC: '2026-10-06', timestampUTC: '2026-10-06T17:00:00Z', recordedById: 'a1', recordedByName: 'admin' },
+    { id: 'r2', memberId: '1', dateUTC: '2026-10-13', timestampUTC: '2026-10-13T17:00:00Z', recordedById: 'a1', recordedByName: 'admin' },
+    { id: 'r3', memberId: '2', dateUTC: '2026-10-20', timestampUTC: '2026-10-20T17:00:00Z', recordedById: 'a1', recordedByName: 'admin' },
+    { id: 'r4', memberId: '3', dateUTC: '2026-09-29', timestampUTC: '2026-09-29T17:00:00Z', recordedById: 'a1', recordedByName: 'admin' },
+  ];
+  const ref = '2026-10-27';
+  const summaryMap = buildAttendanceSummaryMap(sampleRecs);
+
+  assert.deepEqual(summaryMap.get('1'), { lastDateUTC: '2026-10-13', totalCount: 2 });
+  assert.deepEqual(summaryMap.get('2'), { lastDateUTC: '2026-10-20', totalCount: 1 });
+  assert.deepEqual(summaryMap.get('3'), { lastDateUTC: '2026-09-29', totalCount: 1 });
+  assert.equal(summaryMap.get('4'), undefined);
+
+  const counts = computeAbsenceBucketCounts(members, sampleRecs, ref, summaryMap);
+  assert.deepEqual(counts, {
+    '1w': 1,
+    '2w': 1,
+    '3w': 0,
+    '1m': 1,
+    '2m': 0,
+    never_attended: 1,
+  });
+
+  assert.equal(
+    filterMembersByExactAbsenceBucket(members, sampleRecs, { mode: '1w' }, ref, summaryMap).length,
+    counts['1w']
+  );
+  assert.equal(
+    filterMembersByExactAbsenceBucket(members, sampleRecs, { mode: '2w' }, ref, summaryMap).length,
+    counts['2w']
+  );
+  assert.equal(
+    filterMembersByExactAbsenceBucket(members, sampleRecs, { mode: '1m' }, ref, summaryMap).length,
+    counts['1m']
+  );
+  assert.equal(
+    filterMembersByExactAbsenceBucket(members, sampleRecs, { mode: 'never_attended' }, ref, summaryMap).length,
+    counts.never_attended
+  );
+});
+
+test('computeAdaptivePollDelayMs protects 1GB single-core devices from full-snapshot floods and adapts to latency', () => {
+  assert.equal(
+    computeAdaptivePollDelayMs({ isVisible: true, supportsLightweightPing: true, lastRttMs: 180, consecutiveFailures: 0 }),
+    750
+  );
+  assert.equal(
+    computeAdaptivePollDelayMs({ isVisible: true, supportsLightweightPing: true, lastRttMs: 850, consecutiveFailures: 0 }),
+    1000
+  );
+  assert.equal(
+    computeAdaptivePollDelayMs({ isVisible: true, supportsLightweightPing: true, lastRttMs: 1600, consecutiveFailures: 0 }),
+    1500
+  );
+  assert.equal(
+    computeAdaptivePollDelayMs({ isVisible: true, supportsLightweightPing: false, lastRttMs: 300, consecutiveFailures: 0 }),
+    4000
+  );
+  assert.equal(
+    computeAdaptivePollDelayMs({ isVisible: true, supportsLightweightPing: true, consecutiveFailures: 2 }),
+    3000
+  );
+  assert.equal(
+    computeAdaptivePollDelayMs({ isVisible: false, supportsLightweightPing: true, lastRttMs: 100 }),
+    10000
+  );
+});
+
+test('Zero-stringify collection signatures detect individual field changes deterministically', () => {
+  const sigM1 = getMembersCollectionSignature(members as unknown as Array<Record<string, unknown>>);
+  const sigM2 = getMembersCollectionSignature(
+    members.map((m) => (m.id === '1' ? { ...m, phone: '01999999999' } : m)) as unknown as Array<
+      Record<string, unknown>
+    >
+  );
+  assert.notEqual(sigM1, sigM2);
+
+  const sigU1 = getUsersCollectionSignature(users as unknown as Array<Record<string, unknown>>);
+  const sigU2 = getUsersCollectionSignature(
+    users.map((u) => (u.id === 'm1' ? { ...u, canEditMembers: true } : u)) as unknown as Array<
+      Record<string, unknown>
+    >
+  );
+  assert.notEqual(sigU1, sigU2);
+
+  const att1: AttendanceRecord[] = [
+    { id: 'x1', memberId: '1', dateUTC: '2026-10-20', timestampUTC: '2026-10-20T10:00:00Z', recordedById: 'a1', recordedByName: 'admin' },
+  ];
+  const att2: AttendanceRecord[] = [
+    ...att1,
+    { id: 'x2', memberId: '2', dateUTC: '2026-10-20', timestampUTC: '2026-10-20T10:01:00Z', recordedById: 'a1', recordedByName: 'admin' },
+  ];
+  assert.notEqual(
+    getAttendanceCollectionSignature(att1 as unknown as Array<Record<string, unknown>>),
+    getAttendanceCollectionSignature(att2 as unknown as Array<Record<string, unknown>>)
+  );
+});
+
+
 
 
 

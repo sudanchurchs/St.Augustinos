@@ -2,6 +2,8 @@ import React, { useMemo, useState } from 'react';
 import {
   BellRing,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Cloud,
   CloudDownload,
   Copy,
@@ -9,34 +11,41 @@ import {
   Plus,
   RefreshCw,
   ShieldCheck,
+  SlidersHorizontal,
   Trash2,
   UserCheck,
   UserX,
   X,
 } from 'lucide-react';
-import { useApp } from '../context/AppContext';
+import { useApp, useCloudSync } from '../context/AppContext';
 import type { Gender, Role, UserAccount } from '../types/app';
-import { getApprovedUsers, getPendingServantRegistrations } from '../utils/augustineLogic';
+import {
+  countActiveServantPermissions,
+  getApprovedUsers,
+  getPendingServantRegistrations,
+  toggleUserAdminRoleWithPermissions,
+} from '../utils/augustineLogic';
 
 export const APPS_SCRIPT_SNIPPET = `/**
  * قاعدة بيانات أسرة القديس أغسطينوس للشباب الجامعي والخريجين
- * Google Sheets + Apps Script (مزامنة لحظية فائقة السرعة أقل من ثانية عبر CacheService + _AppStateJSON)
+ * Google Sheets + Apps Script (مزامنة لحظية فائقة السرعة عبر lastUpdated Ping + CacheService + _AppStateJSON)
  */
 var STATE_SHEET = '_AppStateJSON';
 var CHUNK_SIZE = 40000;
 var CACHE_CHUNK_SIZE = 85000;
 var CACHE_TTL_SEC = 21600; // 6 ساعات
-var CACHE_PREFIX = 'st_aug_rt_v2_';
+var CACHE_PREFIX = 'st_aug_rt_v3_';
 
 function getOrCreateSheet_(ss, name) {
   return ss.getSheetByName(name) || ss.insertSheet(name);
 }
 
-function saveFastCache_(rawJson) {
+function saveFastCache_(rawJson, lastUpdated) {
   try {
     var cache = CacheService.getScriptCache();
     var count = Math.ceil(rawJson.length / CACHE_CHUNK_SIZE);
     var map = {};
+    map[CACHE_PREFIX + 'lastUpdated'] = String(lastUpdated || Date.now());
     map[CACHE_PREFIX + 'count'] = String(count);
     for (var i = 0; i < count; i++) {
       map[CACHE_PREFIX + 'c_' + i] = rawJson.substring(
@@ -46,7 +55,23 @@ function saveFastCache_(rawJson) {
     }
     cache.putAll(map, CACHE_TTL_SEC);
   } catch (e) {
-    // في حال تجاوز حجم الكاش نستمر بالحفظ المباشر في الشيت
+    // في حال تجاوز حجم الكاش نحفظ lastUpdated على الأقل ونستمر بالحفظ المباشر في الشيت
+    try {
+      CacheService.getScriptCache().put(
+        CACHE_PREFIX + 'lastUpdated',
+        String(lastUpdated || Date.now()),
+        CACHE_TTL_SEC
+      );
+    } catch (e2) {}
+  }
+}
+
+function readFastLastUpdated_() {
+  try {
+    var ts = CacheService.getScriptCache().get(CACHE_PREFIX + 'lastUpdated');
+    return ts ? String(ts) : null;
+  } catch (e) {
+    return null;
   }
 }
 
@@ -84,25 +109,36 @@ function writeTable_(ss, sheetName, headers, rows) {
   sheet.setFrozenRows(1);
 }
 
-function saveChunkedState_(ss, data, rawJson) {
+function saveChunkedState_(ss, data, rawJson, lastUpdated) {
   var sheet = getOrCreateSheet_(ss, STATE_SHEET);
   sheet.clearContents();
   var raw = rawJson || JSON.stringify(data);
-  var rows = [['ChunkIndex', 'SyncedAtEgypt', 'PayloadChunk']];
+  var ts = String(lastUpdated || data.lastUpdated || Date.now());
+  var rows = [['ChunkIndex', 'LastUpdated', 'SyncedAtEgypt', 'PayloadChunk']];
   for (var i = 0; i < raw.length; i += CHUNK_SIZE) {
     rows.push([
       Math.floor(i / CHUNK_SIZE),
+      ts,
       data.syncedAtEgypt || data.syncedAtUTC || '',
       raw.substring(i, i + CHUNK_SIZE)
     ]);
   }
-  sheet.getRange(1, 1, rows.length, 3).setValues(rows);
+  sheet.getRange(1, 1, rows.length, 4).setValues(rows);
+}
+
+function readSheetLastUpdated_(ss) {
+  var sheet = ss.getSheetByName(STATE_SHEET);
+  if (!sheet || sheet.getLastRow() < 2) return null;
+  var val = sheet.getRange(2, 2).getValue();
+  return val ? String(val).trim() : null;
 }
 
 function readChunkedState_(ss) {
   var sheet = ss.getSheetByName(STATE_SHEET);
   if (!sheet || sheet.getLastRow() < 2) return null;
-  var values = sheet.getRange(2, 3, sheet.getLastRow() - 1, 1).getValues();
+  var lastCol = sheet.getLastColumn();
+  var payloadCol = lastCol >= 4 ? 4 : 3;
+  var values = sheet.getRange(2, payloadCol, sheet.getLastRow() - 1, 1).getValues();
   var raw = values.map(function (r) { return r[0] || ''; }).join('');
   return raw ? raw : null;
 }
@@ -115,8 +151,16 @@ function doPost(e) {
     ).setMimeType(ContentService.MimeType.JSON);
   }
 
-  // 1. تحديث الكاش اللحظي فوراً (<30ms) قبل أي انتظار لقفل الشيت حتى ترى الأجهزة الأخرى التعديل في نفس الثانية
-  saveFastCache_(rawBody);
+  var serverLastUpdated = String(Date.now());
+  try {
+    var quickParse = JSON.parse(rawBody);
+    if (quickParse && quickParse.lastUpdated) {
+      serverLastUpdated = String(quickParse.lastUpdated);
+    }
+  } catch (e0) {}
+
+  // 1. تحديث الكاش اللحظي + lastUpdated فوراً (<30ms) قبل انتظار قفل الشيت لتصل التغييرات لكل الأجهزة في أقل من ثانية
+  saveFastCache_(rawBody, serverLastUpdated);
 
   var lock = LockService.getScriptLock();
   lock.waitLock(20000);
@@ -124,8 +168,8 @@ function doPost(e) {
     var data = JSON.parse(rawBody);
     var ss = SpreadsheetApp.getActiveSpreadsheet();
 
-    // 2. حفظ النسخة الكاملة المقسّمة في _AppStateJSON أولاً قبل تنسيق الجداول المرئية
-    saveChunkedState_(ss, data, rawBody);
+    // 2. حفظ النسخة الكاملة المقسّمة + lastUpdated في _AppStateJSON أولاً
+    saveChunkedState_(ss, data, rawBody, serverLastUpdated);
 
     var members = data.members || [];
     var attendance = data.attendanceRecords || [];
@@ -189,16 +233,42 @@ function doPost(e) {
     writeTable_(
       ss,
       'الخدام والصلاحيات',
-      ['المعرف', 'الاسم', 'رقم التليفون', 'الدور', 'القطاع', 'صلاحية الحضور', 'صلاحية الافتقاد', 'حالة الموافقة'],
+      [
+        'المعرف',
+        'الاسم',
+        'رقم التليفون',
+        'الدور',
+        'القطاع',
+        'تسجيل الحضور',
+        'سجل حضور اليوم',
+        'الافتقاد والمتابعة',
+        'متابعة الغياب',
+        'أعياد الميلاد',
+        'سجل الحضور بالتاريخ',
+        'بيانات سجل الحضور',
+        'قاعدة البيانات',
+        'إضافة مخدوم جديد',
+        'تعديل بيانات المخدومين',
+        'حالة الموافقة'
+      ],
       users.map(function (u) {
+        var isAdm = u.role === 'admin';
         return [
           u.id || '',
           u.fullName || '',
           u.phone || '',
-          u.role === 'admin' ? 'مسؤول' : 'خادم',
+          isAdm ? 'مسؤول' : 'خادم',
           u.gender === 'female' ? 'شابات' : 'شباب',
-          u.canTakeAttendance ? 'مفعّلة' : 'ملغاة',
-          u.canDoVisitation ? 'مفعّلة' : 'ملغاة',
+          isAdm || u.canTakeAttendance ? 'مفعّلة' : 'ملغاة',
+          isAdm || u.canViewTodayAttendance ? 'مفعّلة' : 'ملغاة',
+          isAdm || u.canDoVisitation ? 'مفعّلة' : 'ملغاة',
+          isAdm || u.canViewAbsenceTracking ? 'مفعّلة' : 'ملغاة',
+          isAdm || u.canViewBirthdays ? 'مفعّلة' : 'ملغاة',
+          isAdm || u.canViewAttendanceByDate ? 'مفعّلة' : 'ملغاة',
+          isAdm || u.canViewAttendanceArchive ? 'مفعّلة' : 'ملغاة',
+          isAdm || u.canViewMasterDatabase ? 'مفعّلة' : 'ملغاة',
+          isAdm || u.canAddMembers ? 'مفعّلة' : 'ملغاة',
+          isAdm || u.canEditMembers ? 'مفعّلة' : 'ملغاة',
           u.approvalStatus === 'pending' ? 'بانتظار الموافقة' : 'معتمد'
         ];
       })
@@ -261,7 +331,11 @@ function doPost(e) {
     );
 
     return ContentService.createTextOutput(
-      JSON.stringify({ ok: true, syncedAt: data.syncedAtEgypt || data.syncedAtUTC || '' })
+      JSON.stringify({
+        ok: true,
+        lastUpdated: serverLastUpdated,
+        syncedAt: data.syncedAtEgypt || data.syncedAtUTC || ''
+      })
     ).setMimeType(ContentService.MimeType.JSON);
   } catch (err) {
     return ContentService.createTextOutput(
@@ -272,27 +346,51 @@ function doPost(e) {
   }
 }
 
-function doGet() {
+function doGet(e) {
   try {
-    // قراءة فورية من الكاش السريع (أقل من 300ms بدون فتح الشيت)
+    var action = e && e.parameter && e.parameter.action ? String(e.parameter.action) : '';
+
+    // فحص فائق السرعة لآخر توقيت تحديث lastUpdated (~40 بايت فقط) لمتابعة التغييرات كل 500ms-1s
+    if (action === 'ping') {
+      var cachedTs = readFastLastUpdated_();
+      if (cachedTs) {
+        return ContentService.createTextOutput(
+          JSON.stringify({ ok: true, lastUpdated: cachedTs })
+        ).setMimeType(ContentService.MimeType.JSON);
+      }
+      var ssPing = SpreadsheetApp.getActiveSpreadsheet();
+      var sheetTs = readSheetLastUpdated_(ssPing) || '';
+      if (sheetTs) {
+        try {
+          CacheService.getScriptCache().put(CACHE_PREFIX + 'lastUpdated', sheetTs, CACHE_TTL_SEC);
+        } catch (e3) {}
+      }
+      return ContentService.createTextOutput(
+        JSON.stringify({ ok: true, lastUpdated: sheetTs })
+      ).setMimeType(ContentService.MimeType.JSON);
+    }
+
+    // قراءة فورية للبيانات الكاملة من الكاش السريع (أقل من 300ms بدون فتح الشيت)
     var cachedRaw = readFastCache_();
+    var fastTs = readFastLastUpdated_() || '';
     if (cachedRaw) {
       return ContentService.createTextOutput(
-        '{"ok":true,"data":' + cachedRaw + '}'
+        '{"ok":true,"lastUpdated":' + JSON.stringify(fastTs) + ',"data":' + cachedRaw + '}'
       ).setMimeType(ContentService.MimeType.JSON);
     }
 
     var ss = SpreadsheetApp.getActiveSpreadsheet();
     var sheetRaw = readChunkedState_(ss);
+    var resolvedSheetTs = readSheetLastUpdated_(ss) || String(Date.now());
     if (sheetRaw) {
-      saveFastCache_(sheetRaw);
+      saveFastCache_(sheetRaw, resolvedSheetTs);
       return ContentService.createTextOutput(
-        '{"ok":true,"data":' + sheetRaw + '}'
+        '{"ok":true,"lastUpdated":' + JSON.stringify(resolvedSheetTs) + ',"data":' + sheetRaw + '}'
       ).setMimeType(ContentService.MimeType.JSON);
     }
 
     return ContentService.createTextOutput(
-      JSON.stringify({ ok: true, data: null })
+      JSON.stringify({ ok: true, lastUpdated: '', data: null })
     ).setMimeType(ContentService.MimeType.JSON);
   } catch (err) {
     return ContentService.createTextOutput(
@@ -310,12 +408,9 @@ export const ServantsManagerView: React.FC = () => {
     deleteUser,
     approveServantRegistration,
     rejectServantRegistration,
-    cloudSync,
-    updateCloudSync,
-    syncNowToCloud,
-    loadFromCloud,
     pushToast,
   } = useApp();
+  const { cloudSync, updateCloudSync, syncNowToCloud, loadFromCloud } = useCloudSync();
 
   const [modalOpen, setModalOpen] = useState(false);
   const [editingUser, setEditingUser] = useState<UserAccount | null>(null);
@@ -326,13 +421,22 @@ export const ServantsManagerView: React.FC = () => {
   const [role, setRole] = useState<Role>('servant');
   const [gender, setGender] = useState<Gender>('male');
   const [canTakeAttendance, setCanTakeAttendance] = useState(true);
+  const [canViewTodayAttendance, setCanViewTodayAttendance] = useState(true);
   const [canDoVisitation, setCanDoVisitation] = useState(true);
+  const [canViewAbsenceTracking, setCanViewAbsenceTracking] = useState(false);
+  const [canViewBirthdays, setCanViewBirthdays] = useState(false);
+  const [canViewAttendanceByDate, setCanViewAttendanceByDate] = useState(false);
+  const [canViewAttendanceArchive, setCanViewAttendanceArchive] = useState(false);
+  const [canViewMasterDatabase, setCanViewMasterDatabase] = useState(false);
+  const [canAddMembers, setCanAddMembers] = useState(false);
+  const [canEditMembers, setCanEditMembers] = useState(false);
   const [formError, setFormError] = useState('');
 
   const [cloudModalOpen, setCloudModalOpen] = useState(false);
   const [syncing, setSyncing] = useState(false);
   const [loadingCloud, setLoadingCloud] = useState(false);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [expandedServantId, setExpandedServantId] = useState<string | null>(null);
 
   const pendingRegistrations = useMemo(
     () => getPendingServantRegistrations(users),
@@ -350,7 +454,15 @@ export const ServantsManagerView: React.FC = () => {
     setRole('servant');
     setGender('male');
     setCanTakeAttendance(true);
+    setCanViewTodayAttendance(true);
     setCanDoVisitation(true);
+    setCanViewAbsenceTracking(false);
+    setCanViewBirthdays(false);
+    setCanViewAttendanceByDate(false);
+    setCanViewAttendanceArchive(false);
+    setCanViewMasterDatabase(false);
+    setCanAddMembers(false);
+    setCanEditMembers(false);
     setFormError('');
     setModalOpen(true);
   };
@@ -364,7 +476,15 @@ export const ServantsManagerView: React.FC = () => {
     setRole(u.role);
     setGender(u.gender);
     setCanTakeAttendance(u.canTakeAttendance);
+    setCanViewTodayAttendance(Boolean(u.canViewTodayAttendance));
     setCanDoVisitation(u.canDoVisitation);
+    setCanViewAbsenceTracking(Boolean(u.canViewAbsenceTracking));
+    setCanViewBirthdays(Boolean(u.canViewBirthdays));
+    setCanViewAttendanceByDate(Boolean(u.canViewAttendanceByDate));
+    setCanViewAttendanceArchive(Boolean(u.canViewAttendanceArchive));
+    setCanViewMasterDatabase(Boolean(u.canViewMasterDatabase));
+    setCanAddMembers(Boolean(u.canAddMembers));
+    setCanEditMembers(Boolean(u.canEditMembers));
     setFormError('');
     setModalOpen(true);
   };
@@ -376,6 +496,19 @@ export const ServantsManagerView: React.FC = () => {
       return;
     }
 
+    const permPayload = {
+      canTakeAttendance: role === 'admin' ? true : canTakeAttendance,
+      canViewTodayAttendance: role === 'admin' ? true : canViewTodayAttendance,
+      canDoVisitation: role === 'admin' ? true : canDoVisitation,
+      canViewAbsenceTracking: role === 'admin' ? true : canViewAbsenceTracking,
+      canViewBirthdays: role === 'admin' ? true : canViewBirthdays,
+      canViewAttendanceByDate: role === 'admin' ? true : canViewAttendanceByDate,
+      canViewAttendanceArchive: role === 'admin' ? true : canViewAttendanceArchive,
+      canViewMasterDatabase: role === 'admin' ? true : canViewMasterDatabase,
+      canAddMembers: role === 'admin' ? true : canAddMembers,
+      canEditMembers: role === 'admin' ? true : canEditMembers,
+    };
+
     if (editingUser) {
       updateUser({
         ...editingUser,
@@ -386,8 +519,7 @@ export const ServantsManagerView: React.FC = () => {
         role,
         gender,
         approvalStatus: 'approved',
-        canTakeAttendance: role === 'admin' ? true : canTakeAttendance,
-        canDoVisitation: role === 'admin' ? true : canDoVisitation,
+        ...permPayload,
       });
       setModalOpen(false);
     } else {
@@ -399,8 +531,7 @@ export const ServantsManagerView: React.FC = () => {
         role,
         gender,
         approvalStatus: 'approved',
-        canTakeAttendance: role === 'admin' ? true : canTakeAttendance,
-        canDoVisitation: role === 'admin' ? true : canDoVisitation,
+        ...permPayload,
       });
       if (!res.ok) {
         setFormError(res.error);
@@ -412,13 +543,11 @@ export const ServantsManagerView: React.FC = () => {
 
   const handleToggleAdminRole = (u: UserAccount) => {
     if (u.id === currentUser?.id) return;
-    const promoting = u.role !== 'admin';
-    updateUser({
-      ...u,
-      role: promoting ? 'admin' : 'servant',
-      canTakeAttendance: promoting ? true : u.canTakeAttendance,
-      canDoVisitation: promoting ? true : u.canDoVisitation,
-    });
+    const nextUser = toggleUserAdminRoleWithPermissions(u);
+    updateUser(nextUser);
+    if (nextUser.role === 'admin' && expandedServantId === u.id) {
+      setExpandedServantId(null);
+    }
   };
 
   const handleCloudSync = async () => {
@@ -445,8 +574,7 @@ export const ServantsManagerView: React.FC = () => {
         <div>
           <h2 className="text-xl sm:text-2xl font-bold">الخدام المسجلين وإدارة الصلاحيات</h2>
           <p className="text-xs sm:text-sm text-blue-100/90 mt-1">
-            عرض جميع الخدام المسجلين عبر «تسجيل عضوية» مع التحكم الفوري بصلاحيات الحضور والافتقاد
-            وترقية المسؤولين
+            التحكم الفوري بصلاحيات ظهور كل داشبورد لكل خادم (لحظياً بدون تحديث) وترقية المسؤولين
           </p>
         </div>
 
@@ -506,7 +634,11 @@ export const ServantsManagerView: React.FC = () => {
                     {req.fullName}
                   </p>
                   <p className="text-xs text-slate-500 dark:text-slate-400">
-                    هاتف: <span className="font-mono tabular-nums">{req.phone || '—'}</span> · النوع:{' '}
+                    هاتف:{' '}
+                    <span dir="ltr" className="inline-block font-mono tabular-nums">
+                      {req.phone || '—'}
+                    </span>{' '}
+                    · النوع:{' '}
                     <span className="font-semibold">
                       {req.gender === 'male' ? 'ذكر (شباب)' : 'أنثى (شابات)'}
                     </span>
@@ -545,244 +677,427 @@ export const ServantsManagerView: React.FC = () => {
         </section>
       )}
 
-      {/* Users & Permissions Table */}
-      <div className="bg-white dark:bg-slate-900 border border-amber-200/70 dark:border-slate-800 rounded-2xl shadow-sm overflow-hidden">
+      {/* Users & Granular Per-Dashboard Permissions Cards */}
+      <div className="space-y-4">
         {approvedUsers.filter((u) => u.role === 'servant').length === 0 && (
-          <div className="px-4 py-3 bg-amber-50/70 dark:bg-slate-950/70 border-b border-amber-200/60 dark:border-slate-800 text-xs text-slate-600 dark:text-slate-400">
+          <div className="px-4 py-3 bg-amber-50/80 dark:bg-slate-900 border border-amber-200/70 dark:border-slate-800 rounded-2xl text-xs text-slate-600 dark:text-slate-400">
             لا يوجد خدام مقبولون حالياً. يمكنك إضافة خادم أو مسؤول فوراً من زر «إضافة مسؤول / خادم»،
             أو قبول طلبات التسجيل الواردة من صفحة «تسجيل عضوية».
           </div>
         )}
 
-        <div className="overflow-x-auto">
-          <table className="w-full text-sm border-collapse">
-            <thead>
-              <tr className="bg-amber-50/70 dark:bg-slate-950/70 border-b border-amber-200/60 dark:border-slate-800 text-xs font-bold text-[#0E2A47] dark:text-amber-200">
-                <th className="py-3.5 px-4 text-start">الاسم الثلاثي</th>
-                <th className="py-3.5 px-4 text-start">رقم التليفون</th>
-                <th className="py-3.5 px-4 text-start">النوع والدور</th>
-                <th className="py-3.5 px-4 text-center">
-                  <span>صلاحية الحضور</span>
-                  <span className="block text-[10px] font-medium text-slate-500 dark:text-slate-400">
-                    (تسجيل الحضور + حضور اليوم)
-                  </span>
-                </th>
-                <th className="py-3.5 px-4 text-center">
-                  <span>صلاحية الافتقاد</span>
-                  <span className="block text-[10px] font-medium text-slate-500 dark:text-slate-400">
-                    (الافتقاد + متابعة الغياب)
-                  </span>
-                </th>
-                <th className="py-3.5 px-4 text-center">صلاحية مسؤول</th>
-                <th className="py-3.5 px-4 text-end">إدارة</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-              {approvedUsers.map((u) => {
-                const isAdminAccount = u.role === 'admin';
-                const isSelf = u.id === currentUser?.id;
-                const isConfirming = confirmDeleteId === u.id;
+        {approvedUsers.map((u) => {
+          const isAdminAccount = u.role === 'admin';
+          const isSelf = u.id === currentUser?.id;
+          const isConfirming = confirmDeleteId === u.id;
+          const isExpanded = !isAdminAccount && expandedServantId === u.id;
+          const activePermCount = countActiveServantPermissions(u);
 
-                return (
-                  <tr
-                    key={u.id}
-                    className="hover:bg-amber-50/30 dark:hover:bg-slate-800/40 transition-colors"
-                  >
-                    <td className="py-3.5 px-4">
-                      <p className="font-bold text-[#0E2A47] dark:text-slate-100 flex items-center gap-1.5">
-                        {isAdminAccount ? (
-                          <ShieldCheck className="w-4 h-4 text-[#C99B3B] shrink-0" aria-hidden="true" />
-                        ) : (
-                          <UserCheck className="w-4 h-4 text-indigo-600 shrink-0" aria-hidden="true" />
-                        )}
-                        <span>{u.fullName}</span>
-                      </p>
-                      {u.birthDate && (
-                        <p className="text-[11px] font-mono text-slate-500 dark:text-slate-400 mt-0.5">
-                          تاريخ الميلاد: {u.birthDate}
-                        </p>
-                      )}
-                    </td>
+          const dashboardPermissions: {
+            key: keyof UserAccount;
+            label: string;
+            ariaLabel: string;
+            enabled: boolean;
+            activeBg: string;
+            activeText: string;
+          }[] = [
+            {
+              key: 'canTakeAttendance',
+              label: 'تسجيل الحضور',
+              ariaLabel: `صلاحية تسجيل الحضور لـ ${u.fullName}`,
+              enabled: Boolean(u.canTakeAttendance),
+              activeBg: 'bg-emerald-600',
+              activeText: 'text-emerald-700 dark:text-emerald-400',
+            },
+            {
+              key: 'canViewTodayAttendance',
+              label: 'سجل حضور اليوم',
+              ariaLabel: `صلاحية سجل حضور اليوم لـ ${u.fullName}`,
+              enabled: Boolean(u.canViewTodayAttendance),
+              activeBg: 'bg-teal-600',
+              activeText: 'text-teal-700 dark:text-teal-400',
+            },
+            {
+              key: 'canDoVisitation',
+              label: 'الافتقاد والمتابعة',
+              ariaLabel: `صلاحية الافتقاد لـ ${u.fullName}`,
+              enabled: Boolean(u.canDoVisitation),
+              activeBg: 'bg-[#C99B3B]',
+              activeText: 'text-amber-700 dark:text-amber-400',
+            },
+            {
+              key: 'canViewAbsenceTracking',
+              label: 'متابعة الغياب',
+              ariaLabel: `صلاحية متابعة الغياب لـ ${u.fullName}`,
+              enabled: Boolean(u.canViewAbsenceTracking),
+              activeBg: 'bg-orange-600',
+              activeText: 'text-orange-700 dark:text-orange-400',
+            },
+            {
+              key: 'canViewBirthdays',
+              label: 'أعياد الميلاد',
+              ariaLabel: `صلاحية أعياد الميلاد لـ ${u.fullName}`,
+              enabled: Boolean(u.canViewBirthdays),
+              activeBg: 'bg-rose-600',
+              activeText: 'text-rose-700 dark:text-rose-400',
+            },
+            {
+              key: 'canViewAttendanceByDate',
+              label: 'سجل الحضور بالتاريخ',
+              ariaLabel: `صلاحية سجل الحضور بالتاريخ لـ ${u.fullName}`,
+              enabled: Boolean(u.canViewAttendanceByDate),
+              activeBg: 'bg-indigo-600',
+              activeText: 'text-indigo-700 dark:text-indigo-300',
+            },
+            {
+              key: 'canViewAttendanceArchive',
+              label: 'بيانات سجل الحضور',
+              ariaLabel: `صلاحية بيانات سجل الحضور لـ ${u.fullName}`,
+              enabled: Boolean(u.canViewAttendanceArchive),
+              activeBg: 'bg-violet-600',
+              activeText: 'text-violet-700 dark:text-violet-300',
+            },
+            {
+              key: 'canViewMasterDatabase',
+              label: 'قاعدة البيانات',
+              ariaLabel: `صلاحية قاعدة البيانات لـ ${u.fullName}`,
+              enabled: Boolean(u.canViewMasterDatabase),
+              activeBg: 'bg-[#0E2A47]',
+              activeText: 'text-[#0E2A47] dark:text-amber-300',
+            },
+          ];
 
-                    <td className="py-3.5 px-4 font-mono tabular-nums text-xs text-slate-600 dark:text-slate-300">
-                      {u.phone || '—'}
-                    </td>
+          const memberActionPermissions: {
+            key: keyof UserAccount;
+            label: string;
+            sub: string;
+            ariaLabel: string;
+            enabled: boolean;
+            activeBg: string;
+            activeText: string;
+          }[] = [
+            {
+              key: 'canAddMembers',
+              label: 'إضافة مخدوم جديد',
+              sub: 'زر الإضافة في تسجيل الحضور',
+              ariaLabel: `صلاحية إضافة مخدوم جديد لـ ${u.fullName}`,
+              enabled: Boolean(u.canAddMembers),
+              activeBg: 'bg-indigo-600',
+              activeText: 'text-indigo-700 dark:text-indigo-300',
+            },
+            {
+              key: 'canEditMembers',
+              label: 'تعديل بيانات المخدومين',
+              sub: 'في داشبورد تسجيل الحضور فقط (من نفس الجنس وحفظها لحظياً)',
+              ariaLabel: `صلاحية تعديل بيانات المخدومين لـ ${u.fullName}`,
+              enabled: Boolean(u.canEditMembers),
+              activeBg: 'bg-sky-600',
+              activeText: 'text-sky-700 dark:text-sky-300',
+            },
+          ];
 
-                    <td className="py-3.5 px-4 text-xs">
-                      <span className="font-bold text-slate-700 dark:text-slate-200">
-                        {isAdminAccount ? 'مسؤول' : u.gender === 'male' ? 'خادم' : 'خادمة'}
+          return (
+            <article
+              key={u.id}
+              data-testid={`servant-card-${u.id}`}
+              className={`bg-white dark:bg-slate-900 border rounded-2xl shadow-sm overflow-hidden transition-colors ${
+                isExpanded
+                  ? 'border-[#C99B3B] ring-1 ring-[#C99B3B]/30'
+                  : 'border-amber-200/70 dark:border-slate-800'
+              }`}
+            >
+              {/* Compact Account Bar (Click servant or Permissions button to expand/collapse) */}
+              <div className="px-4 sm:px-5 py-3.5 bg-amber-50/50 dark:bg-slate-950/60 flex flex-wrap items-center justify-between gap-3">
+                <div className="min-w-0 flex-1">
+                  {isAdminAccount ? (
+                    <div className="flex flex-wrap items-center gap-2">
+                      <ShieldCheck className="w-4 h-4 text-[#C99B3B] shrink-0" aria-hidden="true" />
+                      <h3 className="text-sm sm:text-base font-bold text-[#0E2A47] dark:text-slate-100">
+                        {u.fullName}
+                      </h3>
+                      <span className="px-2 py-0.5 rounded-md text-[11px] font-bold bg-[#0E2A47] text-[#F2D17B]">
+                        مسؤول · كل الصلاحيات مفعّلة
                       </span>
-                      <span className="mx-1.5 text-slate-300">·</span>
-                      <span className="text-slate-500 dark:text-slate-400">
-                        {u.gender === 'male' ? 'ذكر' : 'أنثى'}
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => setExpandedServantId((prev) => (prev === u.id ? null : u.id))}
+                      aria-expanded={isExpanded}
+                      aria-label={`عرض صلاحيات ${u.fullName}`}
+                      className="text-start group flex flex-wrap items-center gap-2 cursor-pointer"
+                    >
+                      <UserCheck className="w-4 h-4 text-indigo-600 shrink-0" aria-hidden="true" />
+                      <span className="text-sm sm:text-base font-bold text-[#0E2A47] dark:text-slate-100 group-hover:text-indigo-700 dark:group-hover:text-amber-300 transition-colors">
+                        {u.fullName}
                       </span>
-                    </td>
+                      <span
+                        className={`px-2 py-0.5 rounded-md text-[11px] font-bold ${
+                          u.gender === 'male'
+                            ? 'bg-indigo-100 text-indigo-800 dark:bg-indigo-950/60 dark:text-indigo-300'
+                            : 'bg-rose-100 text-rose-800 dark:bg-rose-950/60 dark:text-rose-300'
+                        }`}
+                      >
+                        {u.gender === 'male' ? 'خادم · شباب' : 'خادمة · شابات'}
+                      </span>
+                      <span
+                        data-testid={`servant-perm-count-${u.id}`}
+                        className={`px-2 py-0.5 rounded-md text-[11px] font-bold tabular-nums ${
+                          activePermCount > 0
+                            ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300'
+                            : 'bg-slate-200/80 text-slate-600 dark:bg-slate-800 dark:text-slate-400'
+                        }`}
+                      >
+                        {activePermCount} / 10 صلاحيات
+                      </span>
+                    </button>
+                  )}
 
-                    <td className="py-3.5 px-4 text-center">
-                      {isAdminAccount ? (
-                        <span className="text-xs font-bold text-emerald-700 dark:text-emerald-400">
-                          مفعّلة
-                        </span>
+                  <div className="flex flex-wrap items-center gap-3 mt-1 text-xs text-slate-600 dark:text-slate-400">
+                    <span>
+                      تليفون:{' '}
+                      <span dir="ltr" className="inline-block font-mono tabular-nums font-semibold">
+                        {u.phone || '—'}
+                      </span>
+                    </span>
+                    {u.birthDate && (
+                      <span>
+                        ميلاد: <span className="font-mono tabular-nums">{u.birthDate}</span>
+                      </span>
+                    )}
+                  </div>
+                </div>
+
+                {/* Controls: Expand Permissions + Admin Role Switch + Edit / Delete */}
+                <div className="flex flex-wrap items-center gap-2.5">
+                  {!isAdminAccount && (
+                    <button
+                      type="button"
+                      onClick={() => setExpandedServantId((prev) => (prev === u.id ? null : u.id))}
+                      aria-expanded={isExpanded}
+                      aria-label={`${isExpanded ? 'إخفاء' : 'فتح'} صلاحيات ${u.fullName}`}
+                      className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-bold rounded-xl border transition-colors cursor-pointer whitespace-nowrap ${
+                        isExpanded
+                          ? 'bg-[#0E2A47] text-white border-[#0E2A47]'
+                          : 'bg-white dark:bg-slate-900 text-[#0E2A47] dark:text-amber-200 border-amber-300/80 dark:border-slate-700 hover:bg-amber-50 dark:hover:bg-slate-800'
+                      }`}
+                    >
+                      <SlidersHorizontal className="w-3.5 h-3.5" aria-hidden="true" />
+                      <span>{isExpanded ? 'إخفاء الصلاحيات' : 'الصلاحيات'}</span>
+                      {isExpanded ? (
+                        <ChevronUp className="w-3.5 h-3.5" aria-hidden="true" />
                       ) : (
-                        <div className="inline-flex flex-col items-center gap-1">
+                        <ChevronDown className="w-3.5 h-3.5" aria-hidden="true" />
+                      )}
+                    </button>
+                  )}
+
+                  <div className="flex items-center gap-2 px-3 py-1.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700">
+                    <span className="text-xs font-bold text-slate-700 dark:text-slate-200">
+                      صلاحية مسؤول
+                    </span>
+                    {isSelf ? (
+                      <span className="text-xs font-bold text-[#0E2A47] dark:text-amber-300">
+                        مسؤول حالي
+                      </span>
+                    ) : (
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={isAdminAccount}
+                        aria-label={`صلاحية مسؤول لـ ${u.fullName}`}
+                        onClick={() => handleToggleAdminRole(u)}
+                        className={`relative inline-flex h-6 w-11 items-center rounded-full transition-colors cursor-pointer ${
+                          isAdminAccount ? 'bg-[#0E2A47]' : 'bg-slate-300 dark:bg-slate-700'
+                        }`}
+                      >
+                        <span
+                          className={`inline-block h-4 w-4 transform rounded-full bg-white transition-transform ${
+                            isAdminAccount ? '-translate-x-6' : '-translate-x-1'
+                          }`}
+                        />
+                      </button>
+                    )}
+                  </div>
+
+                  <div className="flex items-center gap-1">
+                    <button
+                      type="button"
+                      onClick={() => openEditModal(u)}
+                      aria-label={`تعديل ${u.fullName}`}
+                      className="p-2 text-slate-500 hover:text-[#0E2A47] dark:hover:text-white rounded-xl hover:bg-amber-100/70 dark:hover:bg-slate-800 cursor-pointer"
+                    >
+                      <Pencil className="w-4 h-4" aria-hidden="true" />
+                    </button>
+
+                    {!isSelf &&
+                      (isConfirming ? (
+                        <div className="flex items-center gap-1">
                           <button
                             type="button"
-                            role="switch"
-                            aria-checked={u.canTakeAttendance}
-                            aria-label={`صلاحية الحضور (تسجيل الحضور وحضور اليوم) لـ ${u.fullName}`}
-                            onClick={() =>
-                              updateUser({ ...u, canTakeAttendance: !u.canTakeAttendance })
-                            }
-                            className={`relative inline-flex h-6 w-11 items-center rounded-full transition-colors cursor-pointer ${
-                              u.canTakeAttendance
-                                ? 'bg-emerald-600'
-                                : 'bg-slate-300 dark:bg-slate-700'
-                            }`}
+                            onClick={() => {
+                              deleteUser(u.id);
+                              setConfirmDeleteId(null);
+                            }}
+                            className="px-2.5 py-1 text-xs font-bold bg-red-600 text-white rounded-lg cursor-pointer"
                           >
-                            <span
-                              className={`inline-block h-4 w-4 transform rounded-full bg-white transition-transform ${
-                                u.canTakeAttendance ? '-translate-x-6' : '-translate-x-1'
-                              }`}
-                            />
+                            حذف
                           </button>
-                          <span
-                            className={`text-[10px] font-bold ${
-                              u.canTakeAttendance
-                                ? 'text-emerald-700 dark:text-emerald-400'
-                                : 'text-slate-400 dark:text-slate-500'
-                            }`}
-                          >
-                            {u.canTakeAttendance ? 'مفعّلة' : 'ملغاة'}
-                          </span>
-                        </div>
-                      )}
-                    </td>
-
-                    <td className="py-3.5 px-4 text-center">
-                      {isAdminAccount ? (
-                        <span className="text-xs font-bold text-emerald-700 dark:text-emerald-400">
-                          مفعّلة
-                        </span>
-                      ) : (
-                        <div className="inline-flex flex-col items-center gap-1">
                           <button
                             type="button"
-                            role="switch"
-                            aria-checked={u.canDoVisitation}
-                            aria-label={`صلاحية الافتقاد لـ ${u.fullName}`}
-                            onClick={() =>
-                              updateUser({ ...u, canDoVisitation: !u.canDoVisitation })
-                            }
-                            className={`relative inline-flex h-6 w-11 items-center rounded-full transition-colors cursor-pointer ${
-                              u.canDoVisitation ? 'bg-[#C99B3B]' : 'bg-slate-300 dark:bg-slate-700'
-                            }`}
+                            onClick={() => setConfirmDeleteId(null)}
+                            aria-label="إلغاء"
+                            className="p-1 text-slate-500 cursor-pointer"
                           >
-                            <span
-                              className={`inline-block h-4 w-4 transform rounded-full bg-white transition-transform ${
-                                u.canDoVisitation ? '-translate-x-6' : '-translate-x-1'
-                              }`}
-                            />
+                            <X className="w-3.5 h-3.5" aria-hidden="true" />
                           </button>
-                          <span
-                            className={`text-[10px] font-bold ${
-                              u.canDoVisitation
-                                ? 'text-amber-700 dark:text-amber-400'
-                                : 'text-slate-400 dark:text-slate-500'
-                            }`}
-                          >
-                            {u.canDoVisitation ? 'مفعّلة' : 'ملغاة'}
-                          </span>
                         </div>
-                      )}
-                    </td>
-
-                    <td className="py-3.5 px-4 text-center">
-                      {isSelf ? (
-                        <span className="text-xs font-bold text-[#0E2A47] dark:text-amber-300">
-                          مسؤول حالي
-                        </span>
                       ) : (
                         <button
                           type="button"
-                          role="switch"
-                          aria-checked={isAdminAccount}
-                          aria-label={`صلاحية مسؤول لـ ${u.fullName}`}
-                          onClick={() => handleToggleAdminRole(u)}
-                          className={`relative inline-flex h-6 w-11 items-center rounded-full transition-colors cursor-pointer ${
-                            isAdminAccount ? 'bg-[#0E2A47]' : 'bg-slate-300 dark:bg-slate-700'
+                          onClick={() => setConfirmDeleteId(u.id)}
+                          aria-label={`حذف ${u.fullName}`}
+                          className="p-2 text-slate-400 hover:text-red-700 rounded-xl hover:bg-red-50 dark:hover:bg-red-950/40 cursor-pointer"
+                        >
+                          <Trash2 className="w-4 h-4" aria-hidden="true" />
+                        </button>
+                      ))}
+                  </div>
+                </div>
+              </div>
+
+              {/* Collapsible Permissions Panel (Only shown when this servant is selected) */}
+              {isExpanded && (
+                <div
+                  data-testid={`servant-permissions-panel-${u.id}`}
+                  className="p-5 border-t border-amber-200/60 dark:border-slate-800 space-y-4 bg-white dark:bg-slate-900"
+                >
+                  {/* Group 1: Dashboard Visibility Switches */}
+                  <div>
+                    <p className="text-xs font-bold text-[#0E2A47] dark:text-amber-200 mb-2.5">
+                      صلاحيات ظهور الداشبوردات (تُفعل وتُلغى لحظياً):
+                    </p>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
+                      {dashboardPermissions.map((perm) => (
+                        <div
+                          key={String(perm.key)}
+                          className={`flex items-center justify-between gap-2 px-3 py-2.5 rounded-xl border transition-colors ${
+                            perm.enabled
+                              ? 'bg-[#FCF9F2] dark:bg-slate-800/80 border-amber-300/80 dark:border-slate-700'
+                              : 'bg-slate-50/70 dark:bg-slate-950/50 border-slate-200/80 dark:border-slate-800'
                           }`}
                         >
-                          <span
-                            className={`inline-block h-4 w-4 transform rounded-full bg-white transition-transform ${
-                              isAdminAccount ? '-translate-x-6' : '-translate-x-1'
-                            }`}
-                          />
-                        </button>
-                      )}
-                    </td>
-
-                    <td className="py-3.5 px-4">
-                      <div className="flex items-center justify-end gap-1.5">
-                        <button
-                          type="button"
-                          onClick={() => openEditModal(u)}
-                          aria-label={`تعديل ${u.fullName}`}
-                          className="p-1.5 text-slate-500 hover:text-[#0E2A47] dark:hover:text-white rounded-lg hover:bg-amber-50 dark:hover:bg-slate-800 cursor-pointer"
-                        >
-                          <Pencil className="w-4 h-4" aria-hidden="true" />
-                        </button>
-
-                        {!isSelf &&
-                          (isConfirming ? (
-                            <div className="flex items-center gap-1">
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  deleteUser(u.id);
-                                  setConfirmDeleteId(null);
-                                }}
-                                className="px-2 py-1 text-xs font-bold bg-red-600 text-white rounded-lg cursor-pointer"
-                              >
-                                حذف
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => setConfirmDeleteId(null)}
-                                aria-label="إلغاء"
-                                className="p-1 text-slate-500"
-                              >
-                                <X className="w-3.5 h-3.5" aria-hidden="true" />
-                              </button>
-                            </div>
-                          ) : (
-                            <button
-                              type="button"
-                              onClick={() => setConfirmDeleteId(u.id)}
-                              aria-label={`حذف ${u.fullName}`}
-                              className="p-1.5 text-slate-400 hover:text-red-700 rounded-lg hover:bg-red-50 dark:hover:bg-red-950/40 cursor-pointer"
+                          <div className="min-w-0">
+                            <p className="text-xs font-bold text-[#0E2A47] dark:text-slate-100 truncate">
+                              {perm.label}
+                            </p>
+                            <p
+                              className={`text-[10px] font-bold mt-0.5 ${
+                                perm.enabled ? perm.activeText : 'text-slate-400 dark:text-slate-500'
+                              }`}
                             >
-                              <Trash2 className="w-4 h-4" aria-hidden="true" />
-                            </button>
-                          ))}
-                      </div>
-                    </td>
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
-        </div>
+                              {perm.enabled ? 'مفعّلة' : 'ملغاة'}
+                            </p>
+                          </div>
+                          <button
+                            type="button"
+                            role="switch"
+                            aria-checked={perm.enabled}
+                            aria-label={perm.ariaLabel}
+                            onClick={() =>
+                              updateUser({
+                                ...u,
+                                [perm.key]: !perm.enabled,
+                              })
+                            }
+                            className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors cursor-pointer ${
+                              perm.enabled ? perm.activeBg : 'bg-slate-300 dark:bg-slate-700'
+                            }`}
+                          >
+                            <span
+                              className={`inline-block h-4 w-4 transform rounded-full bg-white transition-transform ${
+                                perm.enabled ? '-translate-x-6' : '-translate-x-1'
+                              }`}
+                            />
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+
+                  {/* Group 2: Member Add / Edit Actions */}
+                  <div className="pt-3 border-t border-slate-100 dark:border-slate-800">
+                    <p className="text-xs font-bold text-[#0E2A47] dark:text-amber-200 mb-2.5">
+                      صلاحيات إدارة بيانات المخدومين (في تسجيل الحضور · نفس الجنس):
+                    </p>
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                      {memberActionPermissions.map((perm) => (
+                        <div
+                          key={String(perm.key)}
+                          className={`flex items-center justify-between gap-3 px-3.5 py-2.5 rounded-xl border transition-colors ${
+                            perm.enabled
+                              ? 'bg-indigo-50/40 dark:bg-slate-800/80 border-indigo-200 dark:border-slate-700'
+                              : 'bg-slate-50/70 dark:bg-slate-950/50 border-slate-200/80 dark:border-slate-800'
+                          }`}
+                        >
+                          <div className="min-w-0">
+                            <p className="text-xs font-bold text-[#0E2A47] dark:text-slate-100">
+                              {perm.label}{' '}
+                              <span
+                                className={`ms-1 text-[10px] font-bold ${
+                                  perm.enabled
+                                    ? perm.activeText
+                                    : 'text-slate-400 dark:text-slate-500'
+                                }`}
+                              >
+                                ({perm.enabled ? 'مفعّلة' : 'ملغاة'})
+                              </span>
+                            </p>
+                            <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                              {perm.sub}
+                            </p>
+                          </div>
+                          <button
+                            type="button"
+                            role="switch"
+                            aria-checked={perm.enabled}
+                            aria-label={perm.ariaLabel}
+                            onClick={() =>
+                              updateUser({
+                                ...u,
+                                [perm.key]: !perm.enabled,
+                              })
+                            }
+                            className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors cursor-pointer ${
+                              perm.enabled ? perm.activeBg : 'bg-slate-300 dark:bg-slate-700'
+                            }`}
+                          >
+                            <span
+                              className={`inline-block h-4 w-4 transform rounded-full bg-white transition-transform ${
+                                perm.enabled ? '-translate-x-6' : '-translate-x-1'
+                              }`}
+                            />
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+              )}
+            </article>
+          );
+        })}
       </div>
 
       {/* Add/Edit Servant/Admin Modal */}
       {modalOpen && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/60 backdrop-blur-xs"
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/65"
           role="dialog"
           aria-modal="true"
           aria-labelledby="user-modal-title"
         >
-          <div className="w-full max-w-md bg-white dark:bg-slate-900 border border-amber-200 dark:border-slate-700 rounded-2xl shadow-2xl p-6">
+          <div className="w-full max-w-lg bg-white dark:bg-slate-900 border border-amber-200 dark:border-slate-700 rounded-2xl shadow-2xl p-6 max-h-[90vh] overflow-y-auto">
             <div className="flex items-center justify-between mb-4">
               <h3
                 id="user-modal-title"
@@ -907,26 +1222,98 @@ export const ServantsManagerView: React.FC = () => {
               </div>
 
               {role === 'servant' && (
-                <div className="p-3.5 rounded-xl bg-amber-50/70 dark:bg-slate-950 border border-amber-200/70 dark:border-slate-800 space-y-2.5">
+                <div className="p-3.5 rounded-xl bg-amber-50/70 dark:bg-slate-950 border border-amber-200/70 dark:border-slate-800 space-y-3">
                   <p className="text-xs font-bold text-[#0E2A47] dark:text-amber-200">
-                    صلاحيات التبويبات المخصصة للخادم:
+                    صلاحيات ظهور الداشبوردات للخادم:
                   </p>
-                  <label className="flex items-center gap-2 text-xs font-semibold cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={canTakeAttendance}
-                      onChange={(e) => setCanTakeAttendance(e.target.checked)}
-                    />
-                    <span>صلاحية الحضور (يظهر له تسجيل الحضور + حضور اليوم فقط)</span>
-                  </label>
-                  <label className="flex items-center gap-2 text-xs font-semibold cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={canDoVisitation}
-                      onChange={(e) => setCanDoVisitation(e.target.checked)}
-                    />
-                    <span>صلاحية الافتقاد (الافتقاد والمتابعة + متابعة الغياب)</span>
-                  </label>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    <label className="flex items-center gap-2 text-xs font-semibold cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={canTakeAttendance}
+                        onChange={(e) => setCanTakeAttendance(e.target.checked)}
+                      />
+                      <span>تسجيل الحضور</span>
+                    </label>
+                    <label className="flex items-center gap-2 text-xs font-semibold cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={canViewTodayAttendance}
+                        onChange={(e) => setCanViewTodayAttendance(e.target.checked)}
+                      />
+                      <span>سجل حضور اليوم</span>
+                    </label>
+                    <label className="flex items-center gap-2 text-xs font-semibold cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={canDoVisitation}
+                        onChange={(e) => setCanDoVisitation(e.target.checked)}
+                      />
+                      <span>الافتقاد والمتابعة</span>
+                    </label>
+                    <label className="flex items-center gap-2 text-xs font-semibold cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={canViewAbsenceTracking}
+                        onChange={(e) => setCanViewAbsenceTracking(e.target.checked)}
+                      />
+                      <span>متابعة الغياب</span>
+                    </label>
+                    <label className="flex items-center gap-2 text-xs font-semibold cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={canViewBirthdays}
+                        onChange={(e) => setCanViewBirthdays(e.target.checked)}
+                      />
+                      <span>أعياد الميلاد</span>
+                    </label>
+                    <label className="flex items-center gap-2 text-xs font-semibold cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={canViewAttendanceByDate}
+                        onChange={(e) => setCanViewAttendanceByDate(e.target.checked)}
+                      />
+                      <span>سجل الحضور بالتاريخ</span>
+                    </label>
+                    <label className="flex items-center gap-2 text-xs font-semibold cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={canViewAttendanceArchive}
+                        onChange={(e) => setCanViewAttendanceArchive(e.target.checked)}
+                      />
+                      <span>بيانات سجل الحضور</span>
+                    </label>
+                    <label className="flex items-center gap-2 text-xs font-semibold cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={canViewMasterDatabase}
+                        onChange={(e) => setCanViewMasterDatabase(e.target.checked)}
+                      />
+                      <span>قاعدة البيانات</span>
+                    </label>
+                  </div>
+
+                  <div className="pt-2 border-t border-amber-200/70 dark:border-slate-800 space-y-2">
+                    <p className="text-xs font-bold text-[#0E2A47] dark:text-amber-200">
+                      صلاحيات إدارة المخدومين (نفس الجنس):
+                    </p>
+                    <label className="flex items-center gap-2 text-xs font-semibold cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={canAddMembers}
+                        onChange={(e) => setCanAddMembers(e.target.checked)}
+                      />
+                      <span>إضافة مخدوم جديد</span>
+                    </label>
+                    <label className="flex items-center gap-2 text-xs font-semibold cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={canEditMembers}
+                        onChange={(e) => setCanEditMembers(e.target.checked)}
+                      />
+                      <span>تعديل بيانات المخدومين (في داشبورد تسجيل الحضور فقط)</span>
+                    </label>
+                  </div>
                 </div>
               )}
 
@@ -959,7 +1346,7 @@ export const ServantsManagerView: React.FC = () => {
       {/* Google Sheets Cloud Sync Modal */}
       {cloudModalOpen && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/60 backdrop-blur-xs"
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/65"
           role="dialog"
           aria-modal="true"
           aria-labelledby="cloud-sync-title"

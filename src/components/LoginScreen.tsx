@@ -97,7 +97,7 @@ export const LoginScreen: React.FC = () => {
   return (
     <div className="min-h-screen bg-[#FCF9F2] dark:bg-slate-950 text-slate-900 dark:text-slate-100 flex flex-col">
       {/* Top Bar */}
-      <header className="px-5 sm:px-6 py-3 bg-white/90 dark:bg-slate-900/90 backdrop-blur border-b border-amber-200/70 dark:border-slate-800 flex items-center justify-between gap-4">
+      <header className="px-5 sm:px-6 py-3 bg-white dark:bg-slate-900 border-b border-amber-200/70 dark:border-slate-800 flex items-center justify-between gap-4">
         <div className="flex items-center gap-3 min-w-0">
           <img
             src={FAMILY_LOGO_PATH}
@@ -128,15 +128,6 @@ export const LoginScreen: React.FC = () => {
       <main className="flex-1 grid grid-cols-1 md:grid-cols-12">
         {/* Right Brand Panel — ONLY Family Logo & Title, Centered Cleanly */}
         <section className="md:col-span-5 relative overflow-hidden bg-gradient-to-br from-[#0E2A47] via-[#153963] to-[#1E3A8A] text-white p-8 sm:p-10 lg:p-12 flex flex-col items-center justify-center text-center">
-          <div
-            aria-hidden="true"
-            className="absolute -top-24 -start-24 w-72 h-72 rounded-full bg-[#C99B3B]/15 blur-3xl pointer-events-none"
-          />
-          <div
-            aria-hidden="true"
-            className="absolute -bottom-24 -end-24 w-80 h-80 rounded-full bg-emerald-500/15 blur-3xl pointer-events-none"
-          />
-
           <div className="relative z-10 flex flex-col items-center justify-center space-y-6 max-w-sm">
             <div className="p-2 rounded-full bg-gradient-to-tr from-[#C99B3B] via-[#F2D17B] to-[#C99B3B] shadow-2xl">
               <img

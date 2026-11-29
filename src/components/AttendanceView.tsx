@@ -1,36 +1,191 @@
-import React, { useDeferredValue, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useDeferredValue, useEffect, useMemo, useState } from 'react';
 import {
   Calendar,
   Check,
   CheckCircle2,
   Clock,
-  MessageCircle,
   Pencil,
-  Phone,
   Search,
   UserCheck,
   UserPlus,
   X,
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
+import { useProgressiveSlice } from '../hooks/useProgressiveSlice';
 import type { Gender, Member } from '../types/app';
 import {
+  buildAttendanceSummaryMap,
   buildOrderedAttendanceForDate,
-  buildWhatsAppUrl,
   computeTodayAttendanceStats,
   formatTimeWithSecondsFromUTC,
-  getMemberAttendanceSummary,
   getVisibleMembersForUser,
-  isMemberPresentOnDate,
   matchesMemberSearch,
-  sortMembersAlphabetically,
 } from '../utils/augustineLogic';
 import { InteractiveCalendarPopover } from './InteractiveCalendarPopover';
 import { MemberFormModal } from './MemberFormModal';
+import { PhoneCell } from './PhoneCell';
 
 interface AttendanceViewProps {
   mode: 'register' | 'today';
 }
+
+interface AttendanceRegisterRowProps {
+  member: Member;
+  isPresent: boolean;
+  lastDateUTC: string | null;
+  totalCount: number;
+  canTakeAttendanceNow: boolean;
+  canEditMemberData: boolean;
+  isEditingBirth: boolean;
+  draftBirthDate: string;
+  activeDate: string;
+  onToggleAttendance: (memberId: string, dateUTC: string) => void;
+  onStartEditBirthDate: (member: Member) => void;
+  onDraftBirthDateChange: (value: string) => void;
+  onSaveBirthDate: (member: Member) => void;
+  onCancelEditBirthDate: () => void;
+  onOpenEditMember: (member: Member) => void;
+}
+
+const AttendanceRegisterRow: React.FC<AttendanceRegisterRowProps> = React.memo(
+  ({
+    member: m,
+    isPresent,
+    lastDateUTC,
+    totalCount,
+    canTakeAttendanceNow,
+    canEditMemberData,
+    isEditingBirth,
+    draftBirthDate,
+    activeDate,
+    onToggleAttendance,
+    onStartEditBirthDate,
+    onDraftBirthDateChange,
+    onSaveBirthDate,
+    onCancelEditBirthDate,
+    onOpenEditMember,
+  }) => {
+    return (
+      <tr
+        className={`transition-colors ${
+          isPresent
+            ? 'bg-emerald-50/50 dark:bg-emerald-950/20'
+            : 'hover:bg-amber-50/30 dark:hover:bg-slate-800/40'
+        }`}
+      >
+        {canTakeAttendanceNow && (
+          <td className="py-3 px-4 text-center">
+            <button
+              type="button"
+              role="checkbox"
+              aria-checked={isPresent}
+              aria-label={`تسجيل حضور ${m.fullName}`}
+              onClick={() => onToggleAttendance(m.id, activeDate)}
+              className={`inline-flex items-center justify-center w-9 h-9 rounded-xl border-2 transition-colors cursor-pointer ${
+                isPresent
+                  ? 'bg-emerald-600 border-emerald-600 text-white shadow-xs'
+                  : 'bg-white dark:bg-slate-950 border-slate-300 dark:border-slate-600 text-transparent hover:border-emerald-500'
+              }`}
+            >
+              <Check className="w-5 h-5 stroke-[3]" aria-hidden="true" />
+            </button>
+          </td>
+        )}
+
+        <td className="py-3 px-4">
+          <p className="font-bold text-[#0E2A47] dark:text-slate-100">{m.fullName}</p>
+          <p className="text-xs text-slate-500 dark:text-slate-400">
+            {m.gender === 'male' ? 'شباب' : 'شابات'}
+            {m.stage ? ` · ${m.stage}` : ''}
+          </p>
+        </td>
+
+        <td className="py-3 px-4 w-[224px] whitespace-nowrap">
+          <PhoneCell phone={m.phone} memberName={m.fullName} />
+        </td>
+
+        <td className="py-3 px-4 whitespace-nowrap">
+          {isEditingBirth ? (
+            <div className="flex items-center gap-1.5">
+              <input
+                type="date"
+                value={draftBirthDate}
+                onChange={(e) => onDraftBirthDateChange(e.target.value)}
+                aria-label={`تعديل تاريخ ميلاد ${m.fullName}`}
+                className="px-2 py-1 text-xs font-mono bg-[#FCF9F2] dark:bg-slate-950 border border-amber-300 dark:border-slate-600 rounded-lg text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-[#1E3A8A]"
+              />
+              <button
+                type="button"
+                onClick={() => onSaveBirthDate(m)}
+                aria-label={`حفظ تاريخ ميلاد ${m.fullName}`}
+                className="px-2.5 py-1 text-[11px] font-bold bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg cursor-pointer"
+              >
+                حفظ
+              </button>
+              <button
+                type="button"
+                onClick={onCancelEditBirthDate}
+                aria-label="إلغاء تعديل تاريخ الميلاد"
+                className="p-1 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 rounded-lg cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" aria-hidden="true" />
+              </button>
+            </div>
+          ) : m.birthDate ? (
+            <div className="inline-flex items-center gap-1.5">
+              <span className="font-mono tabular-nums text-xs text-slate-700 dark:text-slate-300">
+                {m.birthDate}
+              </span>
+              <button
+                type="button"
+                onClick={() => onStartEditBirthDate(m)}
+                aria-label={`تعديل تاريخ ميلاد ${m.fullName}`}
+                className="p-1 rounded-md text-slate-400 hover:text-[#1E3A8A] dark:hover:text-[#F2D17B] hover:bg-amber-50 dark:hover:bg-slate-800 cursor-pointer"
+              >
+                <Pencil className="w-3.5 h-3.5" aria-hidden="true" />
+              </button>
+            </div>
+          ) : (
+            <button
+              type="button"
+              onClick={() => onStartEditBirthDate(m)}
+              aria-label={`إضافة تاريخ ميلاد ${m.fullName}`}
+              className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-bold text-amber-800 dark:text-amber-200 bg-amber-50 dark:bg-amber-950/40 border border-amber-300/80 dark:border-amber-800/70 rounded-lg hover:bg-amber-100 dark:hover:bg-amber-900/40 transition-colors cursor-pointer"
+            >
+              <Calendar className="w-3 h-3" aria-hidden="true" />
+              <span>إضافة تاريخ ميلاد</span>
+            </button>
+          )}
+        </td>
+
+        <td className="py-3 px-4 font-mono tabular-nums text-xs text-slate-600 dark:text-slate-400 hidden md:table-cell whitespace-nowrap">
+          {lastDateUTC || '—'}
+        </td>
+
+        <td className="py-3 px-4 text-center">
+          <span className="font-mono tabular-nums font-bold text-sm text-[#1E3A8A] dark:text-amber-300">
+            {totalCount}
+          </span>
+        </td>
+
+        {canEditMemberData && (
+          <td className="py-3 px-4 text-center whitespace-nowrap">
+            <button
+              type="button"
+              onClick={() => onOpenEditMember(m)}
+              aria-label={`تعديل بيانات ${m.fullName}`}
+              className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-bold text-[#0E2A47] dark:text-amber-200 bg-amber-50 dark:bg-slate-800 hover:bg-amber-100 dark:hover:bg-slate-700 border border-amber-200/80 dark:border-slate-700 rounded-lg transition-colors cursor-pointer"
+            >
+              <Pencil className="w-3.5 h-3.5 text-[#C99B3B]" aria-hidden="true" />
+              <span>تعديل</span>
+            </button>
+          </td>
+        )}
+      </tr>
+    );
+  }
+);
+AttendanceRegisterRow.displayName = 'AttendanceRegisterRow';
 
 export const AttendanceView: React.FC<AttendanceViewProps> = ({ mode }) => {
   const {
@@ -50,8 +205,9 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({ mode }) => {
   const [manualMemberName, setManualMemberName] = useState('');
   const [adminGenderFilter, setAdminGenderFilter] = useState<'all' | Gender>('all');
 
-  // Add New Member Modal state (inside تسجيل الحضور)
+  // Add / Edit Member Modal state (inside تسجيل الحضور, permission-gated)
   const [addModalOpen, setAddModalOpen] = useState(false);
+  const [editingMember, setEditingMember] = useState<Member | null>(null);
 
   // Inline Birth Date editing state inside تسجيل الحضور
   const [editingBirthMemberId, setEditingBirthMemberId] = useState<string | null>(null);
@@ -62,10 +218,23 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({ mode }) => {
     setSelectedDate(todayUTC);
   }, [mode, todayUTC]);
 
-  if (!currentUser) return null;
+  const isAdmin = currentUser?.role === 'admin';
+  const canTakeAttendanceNow = Boolean(isAdmin || currentUser?.canTakeAttendance);
+  const canAddNewMember = Boolean(isAdmin || currentUser?.canAddMembers);
+  const canEditMemberData = Boolean(isAdmin || currentUser?.canEditMembers);
+
+  // Realtime permission revocation safety: immediately close open Add/Edit modals if Admin revokes permission
+  useEffect(() => {
+    if (!canAddNewMember && addModalOpen && !editingMember) {
+      setAddModalOpen(false);
+    }
+    if (!canEditMemberData && editingMember) {
+      setEditingMember(null);
+      setAddModalOpen(false);
+    }
+  }, [canAddNewMember, canEditMemberData, addModalOpen, editingMember]);
 
   const activeDate = mode === 'today' ? todayUTC : selectedDate;
-  const isAdmin = currentUser.role === 'admin';
 
   const highlightedDates = useMemo(() => {
     const s = new Set<string>();
@@ -73,14 +242,20 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({ mode }) => {
     return s;
   }, [attendanceRecords]);
 
+  // Single O(R) pass instead of scanning attendanceRecords for every member row
+  const attendanceSummaryMap = useMemo(
+    () => buildAttendanceSummaryMap(attendanceRecords),
+    [attendanceRecords]
+  );
+
   const visibleMembers = useMemo(
-    () => getVisibleMembersForUser(members, currentUser, adminGenderFilter),
+    () => (currentUser ? getVisibleMembersForUser(members, currentUser, adminGenderFilter) : []),
     [members, currentUser, adminGenderFilter]
   );
 
   // Full gender-isolated scope for KPI breakdown (ignores adminGenderFilter so Youth + Young Women cards stay accurate)
   const kpiScopedMembers = useMemo(
-    () => getVisibleMembersForUser(members, currentUser, 'all'),
+    () => (currentUser ? getVisibleMembersForUser(members, currentUser, 'all') : []),
     [members, currentUser]
   );
 
@@ -89,9 +264,10 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({ mode }) => {
     [kpiScopedMembers, attendanceRecords, activeDate]
   );
 
+  // `members` is already maintained in alphabetical order by AppContext, so avoid O(N log N) re-sort
   const filteredMembers = useMemo(() => {
-    const filtered = visibleMembers.filter((m) => matchesMemberSearch(m, deferredSearch));
-    return sortMembersAlphabetically(filtered);
+    if (!deferredSearch.trim()) return visibleMembers;
+    return visibleMembers.filter((m) => matchesMemberSearch(m, deferredSearch));
   }, [visibleMembers, deferredSearch]);
 
   const todayRecordsByMember = useMemo(() => {
@@ -109,50 +285,85 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({ mode }) => {
 
   const orderedPresentEntries = useMemo(
     () =>
-      buildOrderedAttendanceForDate({
-        records: attendanceRecords,
-        members,
-        dateUTC: activeDate,
-        user: currentUser,
-        adminGenderFilter,
-        searchQuery: deferredSearch,
-      }),
+      currentUser
+        ? buildOrderedAttendanceForDate({
+            records: attendanceRecords,
+            members,
+            dateUTC: activeDate,
+            user: currentUser,
+            adminGenderFilter,
+            searchQuery: deferredSearch,
+          })
+        : [],
     [attendanceRecords, members, activeDate, currentUser, adminGenderFilter, deferredSearch]
   );
 
-  const totalPresentInScope = useMemo(
-    () => visibleMembers.filter((m) => todayRecordsByMember.has(m.id)).length,
-    [visibleMembers, todayRecordsByMember]
+  const totalPresentInScope = useMemo(() => {
+    let count = 0;
+    for (const m of visibleMembers) {
+      if (todayRecordsByMember.has(m.id)) count += 1;
+    }
+    return count;
+  }, [visibleMembers, todayRecordsByMember]);
+
+  const registerSlice = useProgressiveSlice(filteredMembers, {
+    initialCount: 50,
+    step: 50,
+    resetKey: `${mode}|${adminGenderFilter}|${deferredSearch}`,
+  });
+
+  const todaySlice = useProgressiveSlice(orderedPresentEntries, {
+    initialCount: 50,
+    step: 50,
+    resetKey: `${mode}|${activeDate}|${adminGenderFilter}|${deferredSearch}`,
+  });
+
+  const handleManualCheckInSubmit = useCallback(
+    (e: React.FormEvent) => {
+      e.preventDefault();
+      const res = quickManualCheckIn(manualMemberName, activeDate);
+      if (res.status !== 'invalid') {
+        setManualMemberName('');
+      }
+    },
+    [quickManualCheckIn, manualMemberName, activeDate]
   );
+
+  const handleStartEditBirthDate = useCallback((m: Member) => {
+    setEditingBirthMemberId(m.id);
+    setDraftBirthDate(m.birthDate || '');
+  }, []);
+
+  const handleCancelEditBirthDate = useCallback(() => {
+    setEditingBirthMemberId(null);
+    setDraftBirthDate('');
+  }, []);
+
+  const handleSaveBirthDate = useCallback(
+    (m: Member) => {
+      const res = updateMember({
+        ...m,
+        birthDate: draftBirthDate.trim(),
+      });
+      if (res.ok) {
+        setEditingBirthMemberId(null);
+        setDraftBirthDate('');
+      }
+    },
+    [updateMember, draftBirthDate]
+  );
+
+  const handleOpenEditMember = useCallback((m: Member) => {
+    setEditingMember(m);
+    setAddModalOpen(true);
+  }, []);
+
+  if (!currentUser) return null;
 
   const attendancePct =
     visibleMembers.length > 0
       ? Math.round((totalPresentInScope / visibleMembers.length) * 100)
       : 0;
-
-  const handleManualCheckInSubmit = (e: React.FormEvent) => {
-    e.preventDefault();
-    const res = quickManualCheckIn(manualMemberName, activeDate);
-    if (res.status !== 'invalid') {
-      setManualMemberName('');
-    }
-  };
-
-  const handleStartEditBirthDate = (m: Member) => {
-    setEditingBirthMemberId(m.id);
-    setDraftBirthDate(m.birthDate || '');
-  };
-
-  const handleSaveBirthDate = (m: Member) => {
-    const res = updateMember({
-      ...m,
-      birthDate: draftBirthDate.trim(),
-    });
-    if (res.ok) {
-      setEditingBirthMemberId(null);
-      setDraftBirthDate('');
-    }
-  };
 
   return (
     <div className="space-y-6">
@@ -196,7 +407,7 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({ mode }) => {
           <div className="flex items-center gap-3 flex-1 max-w-xs min-w-[180px]">
             <div className="flex-1 h-2.5 bg-white/15 rounded-full overflow-hidden">
               <div
-                className="h-full bg-gradient-to-l from-[#F2D17B] to-emerald-400 rounded-full transition-all duration-300"
+                className="h-full bg-gradient-to-l from-[#F2D17B] to-emerald-400 rounded-full transition-[width] duration-200"
                 style={{ width: `${attendancePct}%` }}
               />
             </div>
@@ -232,7 +443,7 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({ mode }) => {
                 </p>
                 <div className="w-full bg-slate-200 dark:bg-slate-800 rounded-full h-1.5 mt-2.5 overflow-hidden">
                   <div
-                    className="bg-gradient-to-l from-[#C99B3B] to-[#1E3A8A] h-1.5 rounded-full transition-all duration-300"
+                    className="bg-gradient-to-l from-[#C99B3B] to-[#1E3A8A] h-1.5 rounded-full transition-[width] duration-200"
                     style={{ width: `${liveStats.attendanceRate}%` }}
                   />
                 </div>
@@ -319,7 +530,7 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({ mode }) => {
               </div>
               <button
                 type="submit"
-                className="px-5 py-2.5 bg-gradient-to-l from-[#0E2A47] to-[#1E3A8A] hover:brightness-110 text-white rounded-xl font-bold text-xs shadow-sm transition-all cursor-pointer whitespace-nowrap"
+                className="px-5 py-2.5 bg-gradient-to-l from-[#0E2A47] to-[#1E3A8A] hover:brightness-110 text-white rounded-xl font-bold text-xs shadow-sm transition-colors cursor-pointer whitespace-nowrap"
               >
                 تأكيد الحضور
               </button>
@@ -346,11 +557,14 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({ mode }) => {
         </div>
 
         <div className="flex flex-wrap items-center gap-2.5">
-          {mode === 'register' && (
+          {mode === 'register' && canAddNewMember && (
             <button
               type="button"
-              onClick={() => setAddModalOpen(true)}
-              className="inline-flex items-center gap-1.5 px-4 py-2.5 text-xs font-bold bg-gradient-to-l from-[#0E2A47] to-[#1E3A8A] hover:brightness-110 text-white rounded-xl shadow-xs transition-all cursor-pointer whitespace-nowrap"
+              onClick={() => {
+                setEditingMember(null);
+                setAddModalOpen(true);
+              }}
+              className="inline-flex items-center gap-1.5 px-4 py-2.5 text-xs font-bold bg-gradient-to-l from-[#0E2A47] to-[#1E3A8A] hover:brightness-110 text-white rounded-xl shadow-xs transition-colors cursor-pointer whitespace-nowrap"
             >
               <UserPlus className="w-4 h-4 text-[#F2D17B]" aria-hidden="true" />
               <span>إضافة مخدوم جديد</span>
@@ -370,7 +584,7 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({ mode }) => {
                   key={val}
                   type="button"
                   onClick={() => setAdminGenderFilter(val)}
-                  className={`px-3.5 py-1.5 text-xs font-bold rounded-lg transition-all whitespace-nowrap cursor-pointer ${
+                  className={`px-3.5 py-1.5 text-xs font-bold rounded-lg transition-colors whitespace-nowrap cursor-pointer ${
                     adminGenderFilter === val
                       ? 'bg-[#0E2A47] text-white shadow-xs'
                       : 'text-slate-600 dark:text-slate-300 hover:text-[#0E2A47] dark:hover:text-white'
@@ -396,155 +610,82 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({ mode }) => {
               <table className="w-full text-sm border-collapse">
                 <thead>
                   <tr className="bg-amber-50/70 dark:bg-slate-950/70 border-b border-amber-200/60 dark:border-slate-800 text-xs font-bold text-[#0E2A47] dark:text-amber-200">
-                    <th className="py-3.5 px-4 text-center w-20">حضور</th>
+                    {canTakeAttendanceNow && (
+                      <th className="py-3.5 px-4 text-center w-20">حضور</th>
+                    )}
                     <th className="py-3.5 px-4 text-start">الاسم</th>
-                    <th className="py-3.5 px-4 text-start">رقم التليفون</th>
+                    <th className="py-3.5 px-4 text-start w-[224px] whitespace-nowrap">رقم التليفون</th>
                     <th className="py-3.5 px-4 text-start">تاريخ الميلاد</th>
                     <th className="py-3.5 px-4 text-start hidden md:table-cell">آخر تاريخ حضور</th>
                     <th className="py-3.5 px-4 text-center">إجمالي الحضور</th>
+                    {canEditMemberData && (
+                      <th className="py-3.5 px-4 text-center w-28 whitespace-nowrap">تعديل البيانات</th>
+                    )}
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                  {filteredMembers.map((m) => {
-                    const isPresent = isMemberPresentOnDate(attendanceRecords, m.id, activeDate);
-                    const summary = getMemberAttendanceSummary(m.id, attendanceRecords);
+                  {registerSlice.visibleItems.map((m) => {
+                    const isPresent = todayRecordsByMember.has(m.id);
+                    const summary = attendanceSummaryMap.get(m.id);
                     const isEditingBirth = editingBirthMemberId === m.id;
 
                     return (
-                      <tr
+                      <AttendanceRegisterRow
                         key={m.id}
-                        className={`transition-colors ${
-                          isPresent
-                            ? 'bg-emerald-50/50 dark:bg-emerald-950/20'
-                            : 'hover:bg-amber-50/30 dark:hover:bg-slate-800/40'
-                        }`}
-                      >
-                        <td className="py-3 px-4 text-center">
-                          <button
-                            type="button"
-                            role="checkbox"
-                            aria-checked={isPresent}
-                            aria-label={`تسجيل حضور ${m.fullName}`}
-                            onClick={() => toggleAttendance(m.id, activeDate)}
-                            className={`inline-flex items-center justify-center w-9 h-9 rounded-xl border-2 transition-all cursor-pointer ${
-                              isPresent
-                                ? 'bg-emerald-600 border-emerald-600 text-white shadow-sm scale-105'
-                                : 'bg-white dark:bg-slate-950 border-slate-300 dark:border-slate-600 text-transparent hover:border-emerald-500'
-                            }`}
-                          >
-                            <Check className="w-5 h-5 stroke-[3]" aria-hidden="true" />
-                          </button>
-                        </td>
-
-                        <td className="py-3 px-4">
-                          <p className="font-bold text-[#0E2A47] dark:text-slate-100">
-                            {m.fullName}
-                          </p>
-                          <p className="text-xs text-slate-500 dark:text-slate-400">
-                            {m.gender === 'male' ? 'شباب' : 'شابات'}
-                            {m.stage ? ` · ${m.stage}` : ''}
-                          </p>
-                        </td>
-
-                        <td className="py-3 px-4">
-                          <div className="flex items-center gap-2">
-                            <span className="font-mono tabular-nums text-xs text-slate-700 dark:text-slate-300">
-                              {m.phone}
-                            </span>
-                            {m.phone && m.phone !== '—' && (
-                              <div className="flex items-center gap-1">
-                                <a
-                                  href={`tel:${m.phone}`}
-                                  aria-label={`اتصال بـ ${m.fullName}`}
-                                  className="p-1.5 rounded-lg bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 hover:bg-indigo-100 transition-colors"
-                                >
-                                  <Phone className="w-3.5 h-3.5" aria-hidden="true" />
-                                </a>
-                                <a
-                                  href={buildWhatsAppUrl(m.phone)}
-                                  target="_blank"
-                                  rel="noopener noreferrer"
-                                  aria-label={`واتساب ${m.fullName}`}
-                                  className="p-1.5 rounded-lg bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-100 transition-colors"
-                                >
-                                  <MessageCircle className="w-3.5 h-3.5" aria-hidden="true" />
-                                </a>
-                              </div>
-                            )}
-                          </div>
-                        </td>
-
-                        <td className="py-3 px-4 whitespace-nowrap">
-                          {isEditingBirth ? (
-                            <div className="flex items-center gap-1.5">
-                              <input
-                                type="date"
-                                value={draftBirthDate}
-                                onChange={(e) => setDraftBirthDate(e.target.value)}
-                                aria-label={`تعديل تاريخ ميلاد ${m.fullName}`}
-                                className="px-2 py-1 text-xs font-mono bg-[#FCF9F2] dark:bg-slate-950 border border-amber-300 dark:border-slate-600 rounded-lg text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-[#1E3A8A]"
-                              />
-                              <button
-                                type="button"
-                                onClick={() => handleSaveBirthDate(m)}
-                                aria-label={`حفظ تاريخ ميلاد ${m.fullName}`}
-                                className="px-2.5 py-1 text-[11px] font-bold bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg cursor-pointer"
-                              >
-                                حفظ
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setEditingBirthMemberId(null);
-                                  setDraftBirthDate('');
-                                }}
-                                aria-label="إلغاء تعديل تاريخ الميلاد"
-                                className="p-1 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 rounded-lg cursor-pointer"
-                              >
-                                <X className="w-3.5 h-3.5" aria-hidden="true" />
-                              </button>
-                            </div>
-                          ) : m.birthDate ? (
-                            <div className="inline-flex items-center gap-1.5">
-                              <span className="font-mono tabular-nums text-xs text-slate-700 dark:text-slate-300">
-                                {m.birthDate}
-                              </span>
-                              <button
-                                type="button"
-                                onClick={() => handleStartEditBirthDate(m)}
-                                aria-label={`تعديل تاريخ ميلاد ${m.fullName}`}
-                                className="p-1 rounded-md text-slate-400 hover:text-[#1E3A8A] dark:hover:text-[#F2D17B] hover:bg-amber-50 dark:hover:bg-slate-800 cursor-pointer"
-                              >
-                                <Pencil className="w-3.5 h-3.5" aria-hidden="true" />
-                              </button>
-                            </div>
-                          ) : (
-                            <button
-                              type="button"
-                              onClick={() => handleStartEditBirthDate(m)}
-                              aria-label={`إضافة تاريخ ميلاد ${m.fullName}`}
-                              className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-bold text-amber-800 dark:text-amber-200 bg-amber-50 dark:bg-amber-950/40 border border-amber-300/80 dark:border-amber-800/70 rounded-lg hover:bg-amber-100 dark:hover:bg-amber-900/40 transition-colors cursor-pointer"
-                            >
-                              <Calendar className="w-3 h-3" aria-hidden="true" />
-                              <span>إضافة تاريخ ميلاد</span>
-                            </button>
-                          )}
-                        </td>
-
-                        <td className="py-3 px-4 font-mono tabular-nums text-xs text-slate-600 dark:text-slate-400 hidden md:table-cell whitespace-nowrap">
-                          {summary.lastDateUTC || '—'}
-                        </td>
-
-                        <td className="py-3 px-4 text-center">
-                          <span className="font-mono tabular-nums font-bold text-sm text-[#1E3A8A] dark:text-amber-300">
-                            {summary.totalCount}
-                          </span>
-                        </td>
-                      </tr>
+                        member={m}
+                        isPresent={isPresent}
+                        lastDateUTC={summary?.lastDateUTC ?? null}
+                        totalCount={summary?.totalCount ?? 0}
+                        canTakeAttendanceNow={canTakeAttendanceNow}
+                        canEditMemberData={canEditMemberData}
+                        isEditingBirth={isEditingBirth}
+                        draftBirthDate={isEditingBirth ? draftBirthDate : ''}
+                        activeDate={activeDate}
+                        onToggleAttendance={toggleAttendance}
+                        onStartEditBirthDate={handleStartEditBirthDate}
+                        onDraftBirthDateChange={setDraftBirthDate}
+                        onSaveBirthDate={handleSaveBirthDate}
+                        onCancelEditBirthDate={handleCancelEditBirthDate}
+                        onOpenEditMember={handleOpenEditMember}
+                      />
                     );
                   })}
                 </tbody>
               </table>
+              {registerSlice.hasMore && (
+                <div
+                  ref={registerSlice.sentinelRef}
+                  className="px-4 py-3.5 border-t border-slate-100 dark:border-slate-800 bg-amber-50/40 dark:bg-slate-950/60 flex flex-wrap items-center justify-between gap-2 text-xs"
+                >
+                  <span className="text-slate-600 dark:text-slate-400">
+                    عرض{' '}
+                    <strong className="font-mono text-[#0E2A47] dark:text-amber-300">
+                      {registerSlice.visibleCount}
+                    </strong>{' '}
+                    من{' '}
+                    <strong className="font-mono text-[#0E2A47] dark:text-amber-300">
+                      {registerSlice.totalCount}
+                    </strong>{' '}
+                    مخدوم (متبقي <span className="font-mono">{registerSlice.remainingCount}</span>)
+                  </span>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={registerSlice.showMore}
+                      className="px-3.5 py-1.5 font-bold rounded-lg bg-[#0E2A47] hover:bg-[#1E3A8A] text-white transition-colors cursor-pointer"
+                    >
+                      عرض المزيد
+                    </button>
+                    <button
+                      type="button"
+                      onClick={registerSlice.showAll}
+                      className="px-3 py-1.5 font-bold rounded-lg bg-white dark:bg-slate-800 text-[#0E2A47] dark:text-slate-200 border border-amber-200/80 dark:border-slate-700 hover:bg-amber-50 dark:hover:bg-slate-700 transition-colors cursor-pointer"
+                    >
+                      عرض الكل
+                    </button>
+                  </div>
+                </div>
+              )}
             </div>
           )}
         </div>
@@ -590,7 +731,7 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({ mode }) => {
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                  {orderedPresentEntries.map(({ arrivalNumber, member: m, record: rec }) => (
+                  {todaySlice.visibleItems.map(({ arrivalNumber, member: m, record: rec }) => (
                     <tr
                       key={rec.id}
                       data-testid={`today-attendance-row-${m.id}`}
@@ -621,23 +762,8 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({ mode }) => {
                           {m.gender === 'male' ? 'شباب' : 'شابات'}
                         </span>
                       </td>
-                      <td className="py-3 px-4">
-                        <div className="flex items-center gap-2">
-                          <span className="font-mono tabular-nums text-xs text-slate-700 dark:text-slate-300">
-                            {m.phone}
-                          </span>
-                          {m.phone && m.phone !== '—' && (
-                            <a
-                              href={buildWhatsAppUrl(m.phone)}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              aria-label={`واتساب ${m.fullName}`}
-                              className="p-1.5 rounded-lg bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-100"
-                            >
-                              <MessageCircle className="w-3.5 h-3.5" aria-hidden="true" />
-                            </a>
-                          )}
-                        </div>
+                      <td className="py-3 px-4 w-[224px] whitespace-nowrap">
+                        <PhoneCell phone={m.phone} memberName={m.fullName} />
                       </td>
                       <td className="py-3 px-4 whitespace-nowrap">
                         <span className="inline-flex items-center gap-1 bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 px-2.5 py-0.5 rounded-lg text-xs font-mono tabular-nums font-semibold border border-emerald-200/70 dark:border-emerald-900">
@@ -662,18 +788,67 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({ mode }) => {
                   ))}
                 </tbody>
               </table>
+              {todaySlice.hasMore && (
+                <div
+                  ref={todaySlice.sentinelRef}
+                  className="px-4 py-3.5 border-t border-slate-100 dark:border-slate-800 bg-emerald-50/40 dark:bg-slate-950/60 flex flex-wrap items-center justify-between gap-2 text-xs"
+                >
+                  <span className="text-slate-600 dark:text-slate-400">
+                    عرض{' '}
+                    <strong className="font-mono text-[#0E2A47] dark:text-emerald-300">
+                      {todaySlice.visibleCount}
+                    </strong>{' '}
+                    من{' '}
+                    <strong className="font-mono text-[#0E2A47] dark:text-emerald-300">
+                      {todaySlice.totalCount}
+                    </strong>{' '}
+                    حاضر
+                  </span>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={todaySlice.showMore}
+                      className="px-3.5 py-1.5 font-bold rounded-lg bg-[#0E2A47] hover:bg-[#1E3A8A] text-white transition-colors cursor-pointer"
+                    >
+                      عرض المزيد
+                    </button>
+                    <button
+                      type="button"
+                      onClick={todaySlice.showAll}
+                      className="px-3 py-1.5 font-bold rounded-lg bg-white dark:bg-slate-800 text-[#0E2A47] dark:text-slate-200 border border-emerald-200/80 dark:border-slate-700 hover:bg-emerald-50 dark:hover:bg-slate-700 transition-colors cursor-pointer"
+                    >
+                      عرض الكل
+                    </button>
+                  </div>
+                </div>
+              )}
             </div>
           )}
         </div>
       )}
 
-      {/* Add New Member Modal inside تسجيل الحضور */}
+      {/* Add / Edit Member Modal inside تسجيل الحضور (permission-gated & gender-isolated) */}
       <MemberFormModal
         open={addModalOpen}
+        editingMember={editingMember}
         lockGender={isAdmin ? undefined : currentUser.gender}
         showStage={false}
-        onClose={() => setAddModalOpen(false)}
-        onSubmit={(payload) => addMember(payload)}
+        onClose={() => {
+          setAddModalOpen(false);
+          setEditingMember(null);
+        }}
+        onSubmit={(payload) => {
+          if (editingMember) {
+            return updateMember({
+              ...editingMember,
+              fullName: payload.fullName,
+              phone: payload.phone,
+              birthDate: payload.birthDate,
+              gender: isAdmin ? payload.gender : editingMember.gender,
+            });
+          }
+          return addMember(payload);
+        }}
       />
     </div>
   );

@@ -7,6 +7,7 @@ export type TabId =
   | 'today_attendance'
   | 'visitation'
   | 'absence_tracking'
+  | 'birthdays'
   | 'attendance_by_date'
   | 'attendance_archive'
   | 'master_database'
@@ -22,8 +23,16 @@ export interface UserAccount {
   password: string;
   role: Role;
   gender: Gender;
-  canTakeAttendance: boolean; // صلاحية الحضور
-  canDoVisitation: boolean; // صلاحية الافتقاد
+  canTakeAttendance: boolean; // صلاحية تسجيل الحضور
+  canViewTodayAttendance?: boolean; // صلاحية سجل حضور اليوم
+  canDoVisitation: boolean; // صلاحية الافتقاد والمتابعة
+  canViewAbsenceTracking?: boolean; // صلاحية متابعة الغياب
+  canViewBirthdays?: boolean; // صلاحية داشبورد أعياد الميلاد
+  canViewAttendanceByDate?: boolean; // صلاحية سجل الحضور بالتاريخ
+  canViewAttendanceArchive?: boolean; // صلاحية بيانات سجل الحضور
+  canViewMasterDatabase?: boolean; // صلاحية قاعدة البيانات
+  canAddMembers?: boolean; // صلاحية إضافة مخدوم جديد في تسجيل الحضور
+  canEditMembers?: boolean; // صلاحية تعديل بيانات المخدومين من نفس الجنس في تسجيل الحضور
   phone?: string;
   birthDate?: string; // تاريخ الميلاد YYYY-MM-DD
   approvalStatus?: 'approved' | 'pending'; // حالة موافقة المسؤولين على التسجيل الذاتي

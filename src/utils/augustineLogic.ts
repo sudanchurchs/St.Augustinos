@@ -95,6 +95,13 @@ export function getCurrentUTCDate(now: Date = new Date()): string {
 }
 
 /**
+ * Returns the exact Universal Time Coordinated (UTC) date YYYY-MM-DD (never offset by Cairo/local TZ).
+ */
+export function getTrueUTCDate(now: Date = new Date()): string {
+  return now.toISOString().split('T')[0];
+}
+
+/**
  * Returns the live second-accurate wall-clock time in Egypt (Africa/Cairo), e.g. "12:08:42 ص".
  */
 export function getCurrentEgyptTime(now: Date = new Date()): string {
@@ -175,8 +182,8 @@ export function getVisibleMembersForUser(
 
 /**
  * Strict Permission-Based Tab Visibility:
- * - Admin gets all 7 tabs.
- * - Servant ONLY gets tabs matching canTakeAttendance and canDoVisitation.
+ * - Admin gets all dashboards (including Analytics & Servants Manager).
+ * - Servant gets ONLY the exact dashboards explicitly enabled in Servants Manager.
  */
 export function getAllowedTabsForUser(user: UserAccount): TabId[] {
   if (user.role === 'admin') {
@@ -186,6 +193,7 @@ export function getAllowedTabsForUser(user: UserAccount): TabId[] {
       'today_attendance',
       'visitation',
       'absence_tracking',
+      'birthdays',
       'attendance_by_date',
       'attendance_archive',
       'master_database',
@@ -193,30 +201,83 @@ export function getAllowedTabsForUser(user: UserAccount): TabId[] {
     ];
   }
   const tabs: TabId[] = [];
-  if (user.canTakeAttendance) {
-    tabs.push('attendance', 'today_attendance');
+  if (user.canTakeAttendance || user.canAddMembers || user.canEditMembers) {
+    tabs.push('attendance');
+  }
+  if (user.canViewTodayAttendance) {
+    tabs.push('today_attendance');
   }
   if (user.canDoVisitation) {
-    tabs.push('visitation', 'absence_tracking');
+    tabs.push('visitation');
+  }
+  if (user.canViewAbsenceTracking) {
+    tabs.push('absence_tracking');
+  }
+  if (user.canViewBirthdays) {
+    tabs.push('birthdays');
+  }
+  if (user.canViewAttendanceByDate) {
+    tabs.push('attendance_by_date');
+  }
+  if (user.canViewAttendanceArchive) {
+    tabs.push('attendance_archive');
+  }
+  if (user.canViewMasterDatabase) {
+    tabs.push('master_database');
   }
   return tabs;
+}
+
+export interface MemberAttendanceSummary {
+  lastDateUTC: string | null;
+  totalCount: number;
+}
+
+/**
+ * Single-pass O(R) index mapping memberId -> { lastDateUTC, totalCount }.
+ * Replaces repeated O(R) array scans inside member tables (eliminates O(M * R) freezes).
+ */
+export function buildAttendanceSummaryMap(
+  records: AttendanceRecord[]
+): Map<string, MemberAttendanceSummary> {
+  const map = new Map<string, MemberAttendanceSummary>();
+  for (let i = 0; i < records.length; i++) {
+    const r = records[i];
+    const existing = map.get(r.memberId);
+    if (!existing) {
+      map.set(r.memberId, { lastDateUTC: r.dateUTC, totalCount: 1 });
+    } else {
+      existing.totalCount += 1;
+      if (r.dateUTC > (existing.lastDateUTC ?? '')) {
+        existing.lastDateUTC = r.dateUTC;
+      }
+    }
+  }
+  return map;
 }
 
 export function getMemberAttendanceSummary(
   memberId: string,
   records: AttendanceRecord[]
-): { lastDateUTC: string | null; totalCount: number } {
-  const memberRecs = records.filter((r) => r.memberId === memberId);
-  if (memberRecs.length === 0) {
-    return { lastDateUTC: null, totalCount: 0 };
-  }
-  let latest = memberRecs[0].dateUTC;
-  for (let i = 1; i < memberRecs.length; i++) {
-    if (memberRecs[i].dateUTC > latest) {
-      latest = memberRecs[i].dateUTC;
+): MemberAttendanceSummary {
+  let latest: string | null = null;
+  let totalCount = 0;
+  for (let i = 0; i < records.length; i++) {
+    const r = records[i];
+    if (r.memberId === memberId) {
+      totalCount += 1;
+      if (latest === null || r.dateUTC > latest) {
+        latest = r.dateUTC;
+      }
     }
   }
-  return { lastDateUTC: latest, totalCount: memberRecs.length };
+  return { lastDateUTC: latest, totalCount };
+}
+
+function diffDaysFromDateStrings(startDateUTC: string, endMs: number): number | null {
+  const start = Date.parse(`${startDateUTC}T00:00:00Z`);
+  if (Number.isNaN(start) || Number.isNaN(endMs)) return null;
+  return Math.max(0, Math.floor((endMs - start) / 86400000));
 }
 
 export function getDaysSinceLastAttendance(
@@ -226,10 +287,8 @@ export function getDaysSinceLastAttendance(
 ): number | null {
   const { lastDateUTC } = getMemberAttendanceSummary(memberId, records);
   if (!lastDateUTC) return null;
-  const start = new Date(`${lastDateUTC}T00:00:00Z`).getTime();
-  const end = new Date(`${todayUTC}T00:00:00Z`).getTime();
-  if (Number.isNaN(start) || Number.isNaN(end)) return null;
-  return Math.max(0, Math.floor((end - start) / 86400000));
+  const end = Date.parse(`${todayUTC}T00:00:00Z`);
+  return diffDaysFromDateStrings(lastDateUTC, end);
 }
 
 export function isMemberPresentOnDate(
@@ -442,6 +501,115 @@ export function getUpcomingBirthdays(
   }
 
   return result.sort((a, b) => a.daysUntil - b.daysUntil);
+}
+
+export interface BirthdayEntryUTC {
+  member: Member;
+  /** Signed day offset from UTC today: 0 = today, +1..+30 = upcoming, -1..-7 = past */
+  dayOffset: number;
+  /** Absolute number of days from today */
+  absDays: number;
+  /** Celebration date in YYYY-MM-DD (UTC) */
+  celebrationDateUTC: string;
+  /** Turning age (null if birth year is invalid/missing) */
+  turningAge: number | null;
+}
+
+export interface BirthdaysBreakdownUTC {
+  todayUTC: string;
+  today: BirthdayEntryUTC[];
+  upcomingWeek: BirthdayEntryUTC[]; // +1 .. +7 days after today (UTC)
+  previousWeek: BirthdayEntryUTC[]; // -1 .. -7 days before today (UTC)
+  within30Days: BirthdayEntryUTC[]; // 0 .. +30 days from today (UTC)
+}
+
+/**
+ * Computes exact UTC-based birthday groups:
+ * - today: exact match on today's UTC month/day (dayOffset === 0)
+ * - upcomingWeek: every birthday falling in the next 7 days (+1..+7 from today UTC), handling Dec->Jan wraparound
+ * - previousWeek: every birthday that fell in the previous 7 days (-1..-7 before today UTC), handling Jan->Dec wraparound
+ * - within30Days: every birthday falling within 0..+30 days from today UTC
+ */
+export function getBirthdaysBreakdownUTC(
+  members: Member[],
+  todayUTC: string = getTrueUTCDate()
+): BirthdaysBreakdownUTC {
+  const baseDate = new Date(`${todayUTC}T00:00:00Z`);
+  const baseMs = baseDate.getTime();
+  const baseYear = baseDate.getUTCFullYear();
+
+  const today: BirthdayEntryUTC[] = [];
+  const upcomingWeek: BirthdayEntryUTC[] = [];
+  const previousWeek: BirthdayEntryUTC[] = [];
+  const within30Days: BirthdayEntryUTC[] = [];
+
+  if (Number.isNaN(baseMs)) {
+    return { todayUTC, today, upcomingWeek, previousWeek, within30Days };
+  }
+
+  for (const m of members) {
+    if (!m.birthDate || !/^\d{4}-\d{2}-\d{2}$/.test(m.birthDate)) continue;
+    const [birthYear, mm, dd] = m.birthDate.split('-').map(Number);
+    if (!mm || !dd || mm < 1 || mm > 12 || dd < 1 || dd > 31) continue;
+
+    // Evaluate candidate occurrences in (baseYear - 1, baseYear, baseYear + 1) to handle year boundaries cleanly
+    const candidates = [baseYear - 1, baseYear, baseYear + 1].map((yr) => {
+      const dt = new Date(Date.UTC(yr, mm - 1, dd));
+      const offset = Math.round((dt.getTime() - baseMs) / 86400000);
+      const iso = dt.toISOString().split('T')[0];
+      const age = birthYear > 1900 && birthYear <= yr ? yr - birthYear : null;
+      return { offset, iso, age };
+    });
+
+    // Nearest non-negative occurrence for Today / Upcoming Week / Within 30 Days
+    const nextOcc = candidates
+      .filter((c) => c.offset >= 0)
+      .sort((a, b) => a.offset - b.offset)[0];
+
+    if (nextOcc) {
+      const entry: BirthdayEntryUTC = {
+        member: m,
+        dayOffset: nextOcc.offset,
+        absDays: nextOcc.offset,
+        celebrationDateUTC: nextOcc.iso,
+        turningAge: nextOcc.age,
+      };
+      if (nextOcc.offset === 0) {
+        today.push(entry);
+      }
+      if (nextOcc.offset >= 1 && nextOcc.offset <= 7) {
+        upcomingWeek.push(entry);
+      }
+      if (nextOcc.offset >= 0 && nextOcc.offset <= 30) {
+        within30Days.push(entry);
+      }
+    }
+
+    // Nearest strictly negative occurrence for Previous Week (-1 .. -7 days)
+    const prevOcc = candidates
+      .filter((c) => c.offset < 0 && c.offset >= -7)
+      .sort((a, b) => b.offset - a.offset)[0];
+
+    if (prevOcc) {
+      previousWeek.push({
+        member: m,
+        dayOffset: prevOcc.offset,
+        absDays: Math.abs(prevOcc.offset),
+        celebrationDateUTC: prevOcc.iso,
+        turningAge: prevOcc.age,
+      });
+    }
+  }
+
+  const byNameAr = (a: BirthdayEntryUTC, b: BirthdayEntryUTC) =>
+    a.member.fullName.localeCompare(b.member.fullName, 'ar');
+
+  today.sort(byNameAr);
+  upcomingWeek.sort((a, b) => a.dayOffset - b.dayOffset || byNameAr(a, b));
+  previousWeek.sort((a, b) => a.absDays - b.absDays || byNameAr(a, b));
+  within30Days.sort((a, b) => a.dayOffset - b.dayOffset || byNameAr(a, b));
+
+  return { todayUTC, today, upcomingWeek, previousWeek, within30Days };
 }
 
 export function normalizePhoneDigits(raw: string): string {
@@ -1587,8 +1755,56 @@ export function getPresetAbsenceDayRange(
   }
 }
 
+export interface AbsenceBucketCounts {
+  '1w': number;
+  '2w': number;
+  '3w': number;
+  '1m': number;
+  '2m': number;
+  never_attended: number;
+}
+
 /**
- * Strictly filters members by exact non-overlapping absence bucket:
+ * Single-pass O(M + R) counter for all 6 preset absence buckets simultaneously.
+ * Replaces 6 separate calls to filterMembersByExactAbsenceBucket on every render.
+ */
+export function computeAbsenceBucketCounts(
+  members: Member[],
+  records: AttendanceRecord[],
+  todayUTC: string = getCurrentUTCDate(),
+  precomputedSummaryMap?: Map<string, MemberAttendanceSummary>
+): AbsenceBucketCounts {
+  const summaryMap = precomputedSummaryMap ?? buildAttendanceSummaryMap(records);
+  const endMs = Date.parse(`${todayUTC}T00:00:00Z`);
+  const counts: AbsenceBucketCounts = {
+    '1w': 0,
+    '2w': 0,
+    '3w': 0,
+    '1m': 0,
+    '2m': 0,
+    never_attended: 0,
+  };
+
+  for (let i = 0; i < members.length; i++) {
+    const summary = summaryMap.get(members[i].id);
+    if (!summary || !summary.lastDateUTC) {
+      counts.never_attended += 1;
+      continue;
+    }
+    const days = diffDaysFromDateStrings(summary.lastDateUTC, endMs);
+    if (days === null || days < 7) continue;
+    if (days < 14) counts['1w'] += 1;
+    else if (days < 21) counts['2w'] += 1;
+    else if (days < 28) counts['3w'] += 1;
+    else if (days < 56) counts['1m'] += 1;
+    else if (days < 84) counts['2m'] += 1;
+  }
+
+  return counts;
+}
+
+/**
+ * Strictly filters members by exact non-overlapping absence bucket in O(M + R):
  * - Never-attended members (no attendance record ever) ONLY appear in 'never_attended'.
  * - Attended members ONLY appear in the exact duration bucket matching their absence days.
  */
@@ -1599,14 +1815,17 @@ export function filterMembersByExactAbsenceBucket(
     | { mode: 'never_attended' }
     | { mode: '1w' | '2w' | '3w' | '1m' | '2m' }
     | { mode: 'custom'; amount: number; unit: AbsenceDurationUnit },
-  todayUTC: string = getCurrentUTCDate()
+  todayUTC: string = getCurrentUTCDate(),
+  precomputedSummaryMap?: Map<string, MemberAttendanceSummary>
 ): AbsenteeSummary[] {
+  const summaryMap = precomputedSummaryMap ?? buildAttendanceSummaryMap(records);
   const results: AbsenteeSummary[] = [];
 
   if (filter.mode === 'never_attended') {
-    for (const member of members) {
-      const { lastDateUTC } = getMemberAttendanceSummary(member.id, records);
-      if (lastDateUTC === null) {
+    for (let i = 0; i < members.length; i++) {
+      const member = members[i];
+      const summary = summaryMap.get(member.id);
+      if (!summary || summary.lastDateUTC === null) {
         results.push({
           member,
           lastDateUTC: null,
@@ -1615,22 +1834,25 @@ export function filterMembersByExactAbsenceBucket(
         });
       }
     }
-    return results.sort((a, b) => a.member.fullName.localeCompare(b.member.fullName, 'ar'));
+    return results.sort((a, b) => ARABIC_COLLATOR.compare(a.member.fullName, b.member.fullName));
   }
 
   const range =
     filter.mode === 'custom'
       ? getExactAbsenceDayRange(filter.amount, filter.unit)
       : getPresetAbsenceDayRange(filter.mode);
+  const endMs = Date.parse(`${todayUTC}T00:00:00Z`);
 
-  for (const member of members) {
-    const { lastDateUTC } = getMemberAttendanceSummary(member.id, records);
-    const daysAbsent = getDaysSinceLastAttendance(member.id, records, todayUTC);
+  for (let i = 0; i < members.length; i++) {
+    const member = members[i];
+    const summary = summaryMap.get(member.id);
+    if (!summary || !summary.lastDateUTC) continue;
+    const daysAbsent = diffDaysFromDateStrings(summary.lastDateUTC, endMs);
     if (daysAbsent === null) continue;
     if (daysAbsent >= range.minDays && daysAbsent < range.maxDaysExclusive) {
       results.push({
         member,
-        lastDateUTC,
+        lastDateUTC: summary.lastDateUTC,
         daysAbsent,
         weeksAbsent: Math.floor(daysAbsent / 7),
       });
@@ -1641,7 +1863,7 @@ export function filterMembersByExactAbsenceBucket(
     const scoreA = a.daysAbsent ?? 0;
     const scoreB = b.daysAbsent ?? 0;
     if (scoreB !== scoreA) return scoreB - scoreA;
-    return a.member.fullName.localeCompare(b.member.fullName, 'ar');
+    return ARABIC_COLLATOR.compare(a.member.fullName, b.member.fullName);
   });
 }
 
@@ -1649,20 +1871,25 @@ export function filterMembersByAbsenceDuration(
   members: Member[],
   records: AttendanceRecord[],
   thresholdDays: number,
-  todayUTC: string = getCurrentUTCDate()
+  todayUTC: string = getCurrentUTCDate(),
+  precomputedSummaryMap?: Map<string, MemberAttendanceSummary>
 ): AbsenteeSummary[] {
+  const summaryMap = precomputedSummaryMap ?? buildAttendanceSummaryMap(records);
   const minDays = Math.max(0, Number.isFinite(thresholdDays) ? thresholdDays : 0);
+  const endMs = Date.parse(`${todayUTC}T00:00:00Z`);
   const results: AbsenteeSummary[] = [];
 
-  for (const member of members) {
-    const { lastDateUTC } = getMemberAttendanceSummary(member.id, records);
-    const daysAbsent = getDaysSinceLastAttendance(member.id, records, todayUTC);
+  for (let i = 0; i < members.length; i++) {
+    const member = members[i];
+    const summary = summaryMap.get(member.id);
+    if (!summary || !summary.lastDateUTC) continue;
+    const daysAbsent = diffDaysFromDateStrings(summary.lastDateUTC, endMs);
     // Exclude never-attended members from duration-based reports
     if (daysAbsent === null) continue;
     if (minDays === 0 || daysAbsent >= minDays) {
       results.push({
         member,
-        lastDateUTC,
+        lastDateUTC: summary.lastDateUTC,
         daysAbsent,
         weeksAbsent: Math.floor(daysAbsent / 7),
       });
@@ -1673,7 +1900,7 @@ export function filterMembersByAbsenceDuration(
     const scoreA = a.daysAbsent ?? 0;
     const scoreB = b.daysAbsent ?? 0;
     if (scoreB !== scoreA) return scoreB - scoreA;
-    return a.member.fullName.localeCompare(b.member.fullName, 'ar');
+    return ARABIC_COLLATOR.compare(a.member.fullName, b.member.fullName);
   });
 }
 
@@ -1765,12 +1992,18 @@ export function selectMembersForSpecialAssignment(params: {
 export function sortMembersUnvisitedFirst<
   T extends Pick<Member, 'isVisited' | 'fullName'>
 >(list: T[]): T[] {
-  return [...list].sort((a, b) => {
-    if (a.isVisited !== b.isVisited) {
-      return a.isVisited ? 1 : -1;
+  if (list.length <= 1) return [...list];
+  const decorated = list.map((item) => ({
+    item,
+    key: normalizeArabic(item.fullName),
+  }));
+  decorated.sort((a, b) => {
+    if (a.item.isVisited !== b.item.isVisited) {
+      return a.item.isVisited ? 1 : -1;
     }
-    return a.fullName.localeCompare(b.fullName, 'ar');
+    return ARABIC_COLLATOR.compare(a.key, b.key);
   });
+  return decorated.map((d) => d.item);
 }
 
 export const DEFAULT_CLOUD_WEB_APP_URL =
@@ -1832,12 +2065,14 @@ const ARABIC_COLLATOR = new Intl.Collator('ar', { sensitivity: 'base' });
  * Ensures newly added members never stick at the top of Master Database or Attendance lists.
  */
 export function sortMembersAlphabetically<T extends Pick<Member, 'fullName'>>(list: T[]): T[] {
-  return [...list].sort((a, b) =>
-    ARABIC_COLLATOR.compare(
-      normalizeArabic(a.fullName).trim(),
-      normalizeArabic(b.fullName).trim()
-    )
-  );
+  if (list.length <= 1) return [...list];
+  // Schwartzian transform: normalize each name ONCE in O(N) instead of O(N log N) inside comparator
+  const decorated = list.map((item) => ({
+    item,
+    key: normalizeArabic(item.fullName),
+  }));
+  decorated.sort((a, b) => ARABIC_COLLATOR.compare(a.key, b.key));
+  return decorated.map((d) => d.item);
 }
 
 /**
@@ -1898,6 +2133,201 @@ export function buildCacheBustedCloudUrl(
   return `${trimmed}${sep}_ts=${Math.floor(nowMs)}&_n=${pollSeq}`;
 }
 
+/**
+ * Builds the ultra-lightweight lastUpdated polling endpoint URL (?action=ping&_ts=...&_n=...)
+ * so client devices check a ~40-byte timestamp every 500ms-1s and only download the full
+ * Google Sheet snapshot when lastUpdated actually changes.
+ */
+export function buildPingCloudUrl(
+  baseUrl: string,
+  pollSeq: number,
+  nowMs: number = Date.now()
+): string {
+  const trimmed = baseUrl.trim();
+  if (!trimmed) return '';
+  const sep = trimmed.includes('?') ? '&' : '?';
+  return `${trimmed}${sep}action=ping&_ts=${Math.floor(nowMs)}&_n=${pollSeq}`;
+}
+
+export type CloudPingResult =
+  | { kind: 'ping'; lastUpdated: string }
+  | { kind: 'full_fallback'; lastUpdated: string; data: Record<string, unknown> | null }
+  | { kind: 'error'; error: string };
+
+/**
+ * Parses a response from GET ?action=ping.
+ * - New Apps Script deployments return { ok: true, lastUpdated: "1732919000123" } (no data field).
+ * - Older deployments that ignore ?action=ping return { ok: true, data: {...} }, handled gracefully as full_fallback.
+ */
+export function extractCloudPingLastUpdated(response: unknown): CloudPingResult {
+  if (!response || typeof response !== 'object') {
+    return { kind: 'error', error: 'Invalid cloud ping response' };
+  }
+  const obj = response as Record<string, unknown>;
+  if (obj.ok === false) {
+    return { kind: 'error', error: String(obj.error || 'Apps Script error') };
+  }
+  const rawTs =
+    obj.lastUpdated !== undefined && obj.lastUpdated !== null
+      ? String(obj.lastUpdated).trim()
+      : '';
+  if ('data' in obj) {
+    const dataObj =
+      obj.data && typeof obj.data === 'object' ? (obj.data as Record<string, unknown>) : null;
+    const fallbackTs =
+      rawTs ||
+      (dataObj?.lastUpdated !== undefined && dataObj?.lastUpdated !== null
+        ? String(dataObj.lastUpdated).trim()
+        : dataObj?.rev !== undefined && dataObj?.rev !== null
+        ? String(dataObj.rev).trim()
+        : '');
+    return { kind: 'full_fallback', lastUpdated: fallbackTs, data: dataObj };
+  }
+  return { kind: 'ping', lastUpdated: rawTs };
+}
+
+/**
+ * Decides whether a lightweight ping response requires fetching the full Google Sheet snapshot.
+ * Immune to cross-device clock skew by comparing exact equality rather than '>' comparison.
+ */
+export function shouldFetchFullCloudSnapshot(params: {
+  hasUnpushedLocalEdits: boolean;
+  remoteLastUpdated: string;
+  lastSeenLastUpdated: string;
+}): boolean {
+  if (params.hasUnpushedLocalEdits) return false;
+  if (!params.remoteLastUpdated) return false;
+  return params.remoteLastUpdated !== params.lastSeenLastUpdated;
+}
+
+/**
+ * Computes a CPU- & RAM-friendly adaptive polling interval:
+ * - Tab hidden: slow 10s interval (zero background churn on 1GB RAM devices).
+ * - Lightweight `?action=ping` supported (~40 bytes): fast 750ms sub-second sync,
+ *   gently adapting if the connection/CPU is slow (RTT > 600ms) or failing.
+ * - Legacy Apps Script returning full JSON payload (`full_fallback`): throttles to 4000ms
+ *   so an older Apps Script deployment NEVER floods low-end devices with full downloads twice a second!
+ */
+export function computeAdaptivePollDelayMs(params: {
+  isVisible: boolean;
+  supportsLightweightPing: boolean;
+  lastRttMs?: number;
+  consecutiveFailures?: number;
+}): number {
+  if (!params.isVisible) return 10000;
+  const failures = Math.max(0, params.consecutiveFailures ?? 0);
+  if (failures > 0) {
+    return Math.min(12000, 1500 * Math.pow(2, Math.min(failures - 1, 3)));
+  }
+  if (!params.supportsLightweightPing) {
+    return 4000;
+  }
+  const rtt = Math.max(0, params.lastRttMs ?? 0);
+  if (rtt > 1200) return 1500;
+  if (rtt > 600) return 1000;
+  return 750;
+}
+
+/**
+ * Fast zero-JSON.stringify FNV-1a collection fingerprints for O(N) diffing in applyCloudSnapshot.
+ * Eliminates giant temporary string allocations on 1GB RAM devices.
+ */
+export function getUsersCollectionSignature(usersList: Array<Record<string, unknown>>): string {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < usersList.length; i++) {
+    const u = usersList[i];
+    if (!u || typeof u !== 'object') continue;
+    h = fnv1aUpdate(
+      h,
+      `${u.id}|${u.fullName}|${u.phone}|${u.birthDate}|${u.password}|${u.role}|${u.gender}|${u.canTakeAttendance ? 1 : 0}|${u.canViewTodayAttendance ? 1 : 0}|${u.canDoVisitation ? 1 : 0}|${u.canViewAbsenceTracking ? 1 : 0}|${u.canViewBirthdays ? 1 : 0}|${u.canViewAttendanceByDate ? 1 : 0}|${u.canViewAttendanceArchive ? 1 : 0}|${u.canViewMasterDatabase ? 1 : 0}|${u.canAddMembers ? 1 : 0}|${u.canEditMembers ? 1 : 0}|${u.approvalStatus ?? 'approved'}\x1f`
+    );
+  }
+  return `${usersList.length}:${h.toString(16)}`;
+}
+
+export function getMembersCollectionSignature(membersList: Array<Record<string, unknown>>): string {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < membersList.length; i++) {
+    const m = membersList[i];
+    if (!m || typeof m !== 'object') continue;
+    h = fnv1aUpdate(
+      h,
+      `${m.id}|${m.fullName}|${m.phone}|${m.birthDate}|${m.gender}|${m.stage}|${m.isVisited ? 1 : 0}|${m.visitedAtUTC ?? ''}|${m.visitedByServantName ?? ''}|${m.responsibleServantId ?? ''}\x1f`
+    );
+  }
+  return `${membersList.length}:${h.toString(16)}`;
+}
+
+export function getAttendanceCollectionSignature(attList: Array<Record<string, unknown>>): string {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < attList.length; i++) {
+    const r = attList[i];
+    if (!r || typeof r !== 'object') continue;
+    h = fnv1aUpdate(h, `${r.id}|${r.memberId}|${r.dateUTC}|${r.timestampUTC}\x1f`);
+  }
+  return `${attList.length}:${h.toString(16)}`;
+}
+
+export function getSimpleCollectionSignature(
+  list: Array<Record<string, unknown>>,
+  fields: string[]
+): string {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < list.length; i++) {
+    const item = list[i];
+    if (!item || typeof item !== 'object') continue;
+    for (let f = 0; f < fields.length; f++) {
+      h = fnv1aUpdate(h, String(item[fields[f]] ?? ''));
+      h = fnv1aUpdate(h, '|');
+    }
+    h = fnv1aUpdate(h, '\x1f');
+  }
+  return `${list.length}:${h.toString(16)}`;
+}
+
+/**
+ * Toggles a user's Admin role cleanly:
+ * - Promoting to Admin: enables ALL 10 permissions.
+ * - Revoking Admin (demoting to Servant): revokes ALL 10 permissions so the account starts clean.
+ */
+export function toggleUserAdminRoleWithPermissions(user: UserAccount): UserAccount {
+  const promoting = user.role !== 'admin';
+  return {
+    ...user,
+    role: promoting ? 'admin' : 'servant',
+    canTakeAttendance: promoting,
+    canViewTodayAttendance: promoting,
+    canDoVisitation: promoting,
+    canViewAbsenceTracking: promoting,
+    canViewBirthdays: promoting,
+    canViewAttendanceByDate: promoting,
+    canViewAttendanceArchive: promoting,
+    canViewMasterDatabase: promoting,
+    canAddMembers: promoting,
+    canEditMembers: promoting,
+  };
+}
+
+/**
+ * Counts how many of the 10 granular servant permissions are currently enabled.
+ */
+export function countActiveServantPermissions(user: UserAccount): number {
+  if (user.role === 'admin') return 10;
+  const flags = [
+    user.canTakeAttendance,
+    user.canViewTodayAttendance,
+    user.canDoVisitation,
+    user.canViewAbsenceTracking,
+    user.canViewBirthdays,
+    user.canViewAttendanceByDate,
+    user.canViewAttendanceArchive,
+    user.canViewMasterDatabase,
+    user.canAddMembers,
+    user.canEditMembers,
+  ];
+  return flags.filter(Boolean).length;
+}
+
 function fnv1aUpdate(hash: number, str: string): number {
   let h = hash >>> 0;
   for (let i = 0; i < str.length; i++) {
@@ -1930,7 +2360,7 @@ export function getCloudSnapshotSignature(data: Record<string, unknown> | null |
     const u = usersArr[i];
     if (!u || typeof u !== 'object') continue;
     feed(
-      `${u.id}|${u.fullName}|${u.phone}|${u.birthDate}|${u.password}|${u.role}|${u.gender}|${u.canTakeAttendance ? 1 : 0}|${u.canDoVisitation ? 1 : 0}|${u.approvalStatus ?? 'approved'}`
+      `${u.id}|${u.fullName}|${u.phone}|${u.birthDate}|${u.password}|${u.role}|${u.gender}|${u.canTakeAttendance ? 1 : 0}|${u.canViewTodayAttendance ? 1 : 0}|${u.canDoVisitation ? 1 : 0}|${u.canViewAbsenceTracking ? 1 : 0}|${u.canViewBirthdays ? 1 : 0}|${u.canViewAttendanceByDate ? 1 : 0}|${u.canViewAttendanceArchive ? 1 : 0}|${u.canViewMasterDatabase ? 1 : 0}|${u.canAddMembers ? 1 : 0}|${u.canEditMembers ? 1 : 0}|${u.approvalStatus ?? 'approved'}`
     );
   }
 

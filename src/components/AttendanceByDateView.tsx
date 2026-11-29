@@ -1,19 +1,21 @@
-import React, { useMemo, useState } from 'react';
+import React, { useDeferredValue, useMemo, useState } from 'react';
 import { Calendar as CalendarIcon, CheckCircle2, Download, Printer, Search, X } from 'lucide-react';
-import * as XLSX from 'xlsx';
 import { useApp } from '../context/AppContext';
+import { useProgressiveSlice } from '../hooks/useProgressiveSlice';
 import type { Gender } from '../types/app';
 import {
   buildOrderedAttendanceForDate,
   formatTimeWithSecondsFromUTC,
 } from '../utils/augustineLogic';
 import { InteractiveCalendarPopover } from './InteractiveCalendarPopover';
+import { PhoneCell } from './PhoneCell';
 
 export const AttendanceByDateView: React.FC = () => {
   const { attendanceRecords, members, currentUser, todayUTC, pushToast } = useApp();
   const [selectedDate, setSelectedDate] = useState<string>(todayUTC);
   const [genderFilter, setGenderFilter] = useState<'all' | Gender>('all');
   const [search, setSearch] = useState('');
+  const deferredSearch = useDeferredValue(search);
 
   const highlightedDates = useMemo(() => {
     const s = new Set<string>();
@@ -36,25 +38,36 @@ export const AttendanceByDateView: React.FC = () => {
       dateUTC: selectedDate,
       user: currentUser,
       adminGenderFilter: genderFilter,
-      searchQuery: search,
+      searchQuery: deferredSearch,
     });
-  }, [attendanceRecords, members, selectedDate, currentUser, genderFilter, search]);
+  }, [attendanceRecords, members, selectedDate, currentUser, genderFilter, deferredSearch]);
 
-  const handleExportExcel = () => {
-    const data = dayRows.map(({ arrivalNumber, record, member }) => ({
-      'الترتيب': arrivalNumber,
-      الاسم: member.fullName,
-      القطاع: member.gender === 'male' ? 'شباب' : 'شابات',
-      'رقم التليفون': member.phone,
-      'التاريخ (مصر)': record.dateUTC,
-      'وقت التسجيل': formatTimeWithSecondsFromUTC(record.timestampUTC),
-      'بواسطة الخادم': record.recordedByName,
-    }));
-    const ws = XLSX.utils.json_to_sheet(data);
-    const wb = XLSX.utils.book_new();
-    XLSX.utils.book_append_sheet(wb, ws, `حضور ${selectedDate}`);
-    XLSX.writeFile(wb, `st-augustine-attendance-${selectedDate}.xlsx`);
-    pushToast(`تم تصدير سجل حضور ${selectedDate} بنجاح`, 'success');
+  const rowsSlice = useProgressiveSlice(dayRows, {
+    initialCount: 50,
+    step: 50,
+    resetKey: `${selectedDate}|${genderFilter}|${deferredSearch}`,
+  });
+
+  const handleExportExcel = async () => {
+    try {
+      const XLSX = await import('xlsx');
+      const data = dayRows.map(({ arrivalNumber, record, member }) => ({
+        الترتيب: arrivalNumber,
+        الاسم: member.fullName,
+        القطاع: member.gender === 'male' ? 'شباب' : 'شابات',
+        'رقم التليفون': member.phone,
+        'التاريخ (مصر)': record.dateUTC,
+        'وقت التسجيل': formatTimeWithSecondsFromUTC(record.timestampUTC),
+        'بواسطة الخادم': record.recordedByName,
+      }));
+      const ws = XLSX.utils.json_to_sheet(data);
+      const wb = XLSX.utils.book_new();
+      XLSX.utils.book_append_sheet(wb, ws, `حضور ${selectedDate}`);
+      XLSX.writeFile(wb, `st-augustine-attendance-${selectedDate}.xlsx`);
+      pushToast(`تم تصدير سجل حضور ${selectedDate} بنجاح`, 'success');
+    } catch {
+      pushToast('تعذر تصدير ملف Excel حالياً', 'error');
+    }
   };
 
   return (
@@ -129,7 +142,7 @@ export const AttendanceByDateView: React.FC = () => {
                 key={d}
                 type="button"
                 onClick={() => setSelectedDate(d)}
-                className={`px-2.5 py-1 text-xs font-mono font-bold rounded-lg border transition-all cursor-pointer ${
+                className={`px-2.5 py-1 text-xs font-mono font-bold rounded-lg border transition-colors cursor-pointer ${
                   selectedDate === d
                     ? 'bg-[#0E2A47] text-[#F2D17B] border-[#0E2A47]'
                     : 'bg-[#FCF9F2] dark:bg-slate-950 text-slate-700 dark:text-slate-300 border-amber-200/70 dark:border-slate-700 hover:border-[#C99B3B]'
@@ -157,7 +170,7 @@ export const AttendanceByDateView: React.FC = () => {
                 key={val}
                 type="button"
                 onClick={() => setGenderFilter(val)}
-                className={`px-3.5 py-1.5 text-xs font-bold rounded-lg transition-all cursor-pointer ${
+                className={`px-3.5 py-1.5 text-xs font-bold rounded-lg transition-colors cursor-pointer ${
                   genderFilter === val
                     ? 'bg-[#0E2A47] text-white shadow-xs'
                     : 'text-slate-600 dark:text-slate-300'
@@ -238,14 +251,14 @@ export const AttendanceByDateView: React.FC = () => {
                   <th className="py-3 px-4 text-start">#</th>
                   <th className="py-3 px-4 text-start">الاسم</th>
                   <th className="py-3 px-4 text-start">القطاع</th>
-                  <th className="py-3 px-4 text-start">رقم التليفون</th>
+                  <th className="py-3 px-4 text-start w-[224px] whitespace-nowrap">رقم التليفون</th>
                   <th className="py-3 px-4 text-start">حالة الحضور</th>
                   <th className="py-3 px-4 text-start">وقت التسجيل</th>
                   <th className="py-3 px-4 text-start">مسجل الحضور</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                {dayRows.map(({ arrivalNumber, record, member }) => (
+                {rowsSlice.visibleItems.map(({ arrivalNumber, record, member }) => (
                   <tr key={record.id} className="hover:bg-amber-50/30 dark:hover:bg-slate-800/40">
                     <td className="py-3 px-4 font-mono tabular-nums text-xs font-extrabold text-[#0E2A47] dark:text-[#F2D17B]">
                       {arrivalNumber}
@@ -264,8 +277,8 @@ export const AttendanceByDateView: React.FC = () => {
                         {member.gender === 'male' ? 'شباب' : 'شابات'}
                       </span>
                     </td>
-                    <td className="py-3 px-4 font-mono tabular-nums text-xs text-slate-700 dark:text-slate-300">
-                      {member.phone}
+                    <td className="py-3 px-4 w-[224px] whitespace-nowrap">
+                      <PhoneCell phone={member.phone} memberName={member.fullName} />
                     </td>
                     <td className="py-3 px-4">
                       <span className="inline-flex items-center gap-1 text-emerald-700 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/50 px-2.5 py-0.5 rounded-lg text-xs font-semibold">
@@ -283,6 +296,40 @@ export const AttendanceByDateView: React.FC = () => {
                 ))}
               </tbody>
             </table>
+            {rowsSlice.hasMore && (
+              <div
+                ref={rowsSlice.sentinelRef}
+                className="px-4 py-3.5 border-t border-slate-100 dark:border-slate-800 bg-amber-50/40 dark:bg-slate-950/60 flex flex-wrap items-center justify-between gap-2 text-xs no-print"
+              >
+                <span className="text-slate-600 dark:text-slate-400">
+                  عرض{' '}
+                  <strong className="font-mono text-[#0E2A47] dark:text-amber-300">
+                    {rowsSlice.visibleCount}
+                  </strong>{' '}
+                  من{' '}
+                  <strong className="font-mono text-[#0E2A47] dark:text-amber-300">
+                    {rowsSlice.totalCount}
+                  </strong>{' '}
+                  حاضر
+                </span>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={rowsSlice.showMore}
+                    className="px-3.5 py-1.5 font-bold rounded-lg bg-[#0E2A47] hover:bg-[#1E3A8A] text-white transition-colors cursor-pointer"
+                  >
+                    عرض المزيد
+                  </button>
+                  <button
+                    type="button"
+                    onClick={rowsSlice.showAll}
+                    className="px-3 py-1.5 font-bold rounded-lg bg-white dark:bg-slate-800 text-[#0E2A47] dark:text-slate-200 border border-amber-200/80 dark:border-slate-700 hover:bg-amber-50 dark:hover:bg-slate-700 transition-colors cursor-pointer"
+                  >
+                    عرض الكل
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
         )}
       </div>

@@ -1,11 +1,14 @@
-import React, { useMemo, useState } from 'react';
+import React, { useDeferredValue, useMemo, useState } from 'react';
 import { AlertTriangle, Check, Filter, Phone, Search, UserX } from 'lucide-react';
 import { useApp } from '../context/AppContext';
+import { useProgressiveSlice } from '../hooks/useProgressiveSlice';
 import type { AbsenceDurationUnit, Gender } from '../types/app';
 import {
   ABSENCE_UNIT_LABELS,
   type AbsencePresetFilter,
+  buildAttendanceSummaryMap,
   buildWhatsAppUrl,
+  computeAbsenceBucketCounts,
   filterMembersByExactAbsenceBucket,
   getExactAbsenceDayRange,
   getLatestAttendanceDate,
@@ -28,23 +31,23 @@ export const AbsenceTrackingView: React.FC = () => {
   const [customAmount, setCustomAmount] = useState<string>('2');
   const [customUnit, setCustomUnit] = useState<AbsenceDurationUnit>('week');
   const [search, setSearch] = useState('');
+  const deferredSearch = useDeferredValue(search);
   const [adminGenderFilter, setAdminGenderFilter] = useState<'all' | Gender>('all');
   const [onlyUnvisited, setOnlyUnvisited] = useState<boolean>(false);
 
-  if (!currentUser) return null;
-  const isAdmin = currentUser.role === 'admin';
+  const isAdmin = currentUser?.role === 'admin';
 
   const visibleMembers = useMemo(
-    () => getVisibleMembersForUser(members, currentUser, adminGenderFilter),
+    () => (currentUser ? getVisibleMembersForUser(members, currentUser, adminGenderFilter) : []),
     [members, currentUser, adminGenderFilter]
   );
 
   const filteredCandidates = useMemo(
     () =>
       visibleMembers.filter(
-        (m) => (!onlyUnvisited || !m.isVisited) && matchesMemberSearch(m, search)
+        (m) => (!onlyUnvisited || !m.isVisited) && matchesMemberSearch(m, deferredSearch)
       ),
-    [visibleMembers, onlyUnvisited, search]
+    [visibleMembers, onlyUnvisited, deferredSearch]
   );
 
   const parsedCustomAmount = Math.max(1, Number(customAmount) || 1);
@@ -62,46 +65,23 @@ export const AbsenceTrackingView: React.FC = () => {
   );
   const referenceDateUTC = latestRecordedDate ?? todayUTC;
 
-  const bucketCounts = useMemo(() => {
-    return {
-      '1w': filterMembersByExactAbsenceBucket(
+  // Precompute per-member attendance summary once in O(R)
+  const attendanceSummaryMap = useMemo(
+    () => buildAttendanceSummaryMap(attendanceRecords),
+    [attendanceRecords]
+  );
+
+  // Single O(M) pass for all 6 bucket counters instead of 6× O(M*R) scans
+  const bucketCounts = useMemo(
+    () =>
+      computeAbsenceBucketCounts(
         filteredCandidates,
         attendanceRecords,
-        { mode: '1w' },
-        referenceDateUTC
-      ).length,
-      '2w': filterMembersByExactAbsenceBucket(
-        filteredCandidates,
-        attendanceRecords,
-        { mode: '2w' },
-        referenceDateUTC
-      ).length,
-      '3w': filterMembersByExactAbsenceBucket(
-        filteredCandidates,
-        attendanceRecords,
-        { mode: '3w' },
-        referenceDateUTC
-      ).length,
-      '1m': filterMembersByExactAbsenceBucket(
-        filteredCandidates,
-        attendanceRecords,
-        { mode: '1m' },
-        referenceDateUTC
-      ).length,
-      '2m': filterMembersByExactAbsenceBucket(
-        filteredCandidates,
-        attendanceRecords,
-        { mode: '2m' },
-        referenceDateUTC
-      ).length,
-      never_attended: filterMembersByExactAbsenceBucket(
-        filteredCandidates,
-        attendanceRecords,
-        { mode: 'never_attended' },
-        referenceDateUTC
-      ).length,
-    };
-  }, [filteredCandidates, attendanceRecords, referenceDateUTC]);
+        referenceDateUTC,
+        attendanceSummaryMap
+      ),
+    [filteredCandidates, attendanceRecords, referenceDateUTC, attendanceSummaryMap]
+  );
 
   const absenteeRows = useMemo(() => {
     if (presetMode === 'custom') {
@@ -109,14 +89,16 @@ export const AbsenceTrackingView: React.FC = () => {
         filteredCandidates,
         attendanceRecords,
         { mode: 'custom', amount: parsedCustomAmount, unit: customUnit },
-        referenceDateUTC
+        referenceDateUTC,
+        attendanceSummaryMap
       );
     }
     return filterMembersByExactAbsenceBucket(
       filteredCandidates,
       attendanceRecords,
       { mode: presetMode },
-      referenceDateUTC
+      referenceDateUTC,
+      attendanceSummaryMap
     );
   }, [
     filteredCandidates,
@@ -125,7 +107,14 @@ export const AbsenceTrackingView: React.FC = () => {
     parsedCustomAmount,
     customUnit,
     referenceDateUTC,
+    attendanceSummaryMap,
   ]);
+
+  const rowsSlice = useProgressiveSlice(absenteeRows, {
+    initialCount: 50,
+    step: 50,
+    resetKey: `${presetMode}|${customAmount}|${customUnit}|${adminGenderFilter}|${onlyUnvisited}|${deferredSearch}`,
+  });
 
   const activeFilterHeading = useMemo(() => {
     switch (presetMode) {
@@ -150,6 +139,8 @@ export const AbsenceTrackingView: React.FC = () => {
       }
     }
   }, [presetMode, parsedCustomAmount, customUnit, customRange]);
+
+  if (!currentUser) return null;
 
   return (
     <div className="space-y-6">
@@ -268,7 +259,7 @@ export const AbsenceTrackingView: React.FC = () => {
                 key={preset.id}
                 type="button"
                 onClick={() => setPresetMode(preset.id)}
-                className={`px-3 py-2.5 rounded-xl text-xs font-bold transition-all border cursor-pointer flex items-center justify-center gap-1.5 ${
+                className={`px-3 py-2.5 rounded-xl text-xs font-bold transition-colors border cursor-pointer flex items-center justify-center gap-1.5 ${
                   isActive
                     ? isNeverTab
                       ? 'bg-[#0E2A47] text-white border-[#0E2A47] shadow-sm'
@@ -390,7 +381,7 @@ export const AbsenceTrackingView: React.FC = () => {
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                {absenteeRows.map(
+                {rowsSlice.visibleItems.map(
                   ({ member: m, lastDateUTC, daysAbsent, weeksAbsent }, idx) => {
                     const isNeverAttended = daysAbsent === null;
                     const isVeryLong = daysAbsent !== null && daysAbsent >= 28;
@@ -508,7 +499,7 @@ export const AbsenceTrackingView: React.FC = () => {
                               type="button"
                               onClick={() => markMemberVisited(m.id)}
                               disabled={m.isVisited}
-                              className={`inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-bold rounded-lg transition-all whitespace-nowrap ${
+                              className={`inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-bold rounded-lg transition-colors whitespace-nowrap ${
                                 m.isVisited
                                   ? 'bg-emerald-100 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 cursor-default'
                                   : 'bg-emerald-600 hover:bg-emerald-700 text-white cursor-pointer shadow-xs'
@@ -525,6 +516,40 @@ export const AbsenceTrackingView: React.FC = () => {
                 )}
               </tbody>
             </table>
+            {rowsSlice.hasMore && (
+              <div
+                ref={rowsSlice.sentinelRef}
+                className="px-4 py-3.5 border-t border-slate-100 dark:border-slate-800 bg-rose-50/40 dark:bg-slate-950/60 flex flex-wrap items-center justify-between gap-2 text-xs"
+              >
+                <span className="text-slate-600 dark:text-slate-400">
+                  عرض{' '}
+                  <strong className="font-mono text-[#0E2A47] dark:text-amber-300">
+                    {rowsSlice.visibleCount}
+                  </strong>{' '}
+                  من{' '}
+                  <strong className="font-mono text-[#0E2A47] dark:text-amber-300">
+                    {rowsSlice.totalCount}
+                  </strong>{' '}
+                  مخدوم
+                </span>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={rowsSlice.showMore}
+                    className="px-3.5 py-1.5 font-bold rounded-lg bg-[#0E2A47] hover:bg-[#1E3A8A] text-white transition-colors cursor-pointer"
+                  >
+                    عرض المزيد
+                  </button>
+                  <button
+                    type="button"
+                    onClick={rowsSlice.showAll}
+                    className="px-3 py-1.5 font-bold rounded-lg bg-white dark:bg-slate-800 text-[#0E2A47] dark:text-slate-200 border border-rose-200/80 dark:border-slate-700 hover:bg-rose-50 dark:hover:bg-slate-700 transition-colors cursor-pointer"
+                  >
+                    عرض الكل
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
         )}
       </section>

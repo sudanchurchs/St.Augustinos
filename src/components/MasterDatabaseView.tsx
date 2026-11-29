@@ -9,8 +9,8 @@ import {
   Upload,
   X,
 } from 'lucide-react';
-import * as XLSX from 'xlsx';
 import { useApp } from '../context/AppContext';
+import { useProgressiveSlice } from '../hooks/useProgressiveSlice';
 import type { Gender, Member } from '../types/app';
 import {
   decodeSpreadsheetText,
@@ -19,12 +19,13 @@ import {
   matchesArabicSearch,
   matchesMemberSearch,
   parseSheetMatrixToMembers,
-  sortMembersAlphabetically,
 } from '../utils/augustineLogic';
 import { MemberFormModal, type MemberFormSubmission } from './MemberFormModal';
+import { PhoneCell } from './PhoneCell';
 
 export const MasterDatabaseView: React.FC = () => {
   const {
+    currentUser,
     members,
     attendanceRecords,
     addMember,
@@ -34,6 +35,10 @@ export const MasterDatabaseView: React.FC = () => {
     importMembersBulk,
     pushToast,
   } = useApp();
+
+  const isAdmin = currentUser?.role === 'admin';
+  const canAdd = isAdmin || Boolean(currentUser?.canAddMembers);
+  const canEdit = isAdmin;
 
   const [subTab, setSubTab] = useState<'members' | 'logs'>('members');
   const [search, setSearch] = useState('');
@@ -51,28 +56,50 @@ export const MasterDatabaseView: React.FC = () => {
     { type: 'member'; id: string; label: string } | { type: 'log'; id: string; label: string } | null
   >(null);
 
-  const memberMap = useMemo(() => new Map(members.map((m) => [m.id, m])), [members]);
+  const scopedMembers = useMemo(
+    () => (isAdmin || !currentUser ? members : members.filter((m) => m.gender === currentUser.gender)),
+    [members, isAdmin, currentUser]
+  );
 
+  const memberMap = useMemo(() => new Map(scopedMembers.map((m) => [m.id, m])), [scopedMembers]);
+
+  const scopedAttendanceRecords = useMemo(
+    () => (isAdmin ? attendanceRecords : attendanceRecords.filter((r) => memberMap.has(r.memberId))),
+    [attendanceRecords, isAdmin, memberMap]
+  );
+
+  // `members` is already sorted alphabetically in AppContext
   const filteredMembers = useMemo(() => {
-    const filtered = members.filter((m) => {
-      if (genderFilter !== 'all' && m.gender !== genderFilter) return false;
+    return scopedMembers.filter((m) => {
+      if (isAdmin && genderFilter !== 'all' && m.gender !== genderFilter) return false;
       return matchesMemberSearch(m, deferredSearch);
     });
-    return sortMembersAlphabetically(filtered);
-  }, [members, genderFilter, deferredSearch]);
+  }, [scopedMembers, isAdmin, genderFilter, deferredSearch]);
 
   const filteredLogs = useMemo(() => {
-    return attendanceRecords.filter((r) => {
+    return scopedAttendanceRecords.filter((r) => {
       const m = memberMap.get(r.memberId);
       if (!m) return false;
-      if (genderFilter !== 'all' && m.gender !== genderFilter) return false;
+      if (isAdmin && genderFilter !== 'all' && m.gender !== genderFilter) return false;
       return (
         matchesArabicSearch(m.fullName, deferredSearch) ||
         matchesArabicSearch(r.recordedByName, deferredSearch) ||
         r.dateUTC.includes(deferredSearch.trim())
       );
     });
-  }, [attendanceRecords, memberMap, genderFilter, deferredSearch]);
+  }, [scopedAttendanceRecords, memberMap, isAdmin, genderFilter, deferredSearch]);
+
+  const membersSlice = useProgressiveSlice(filteredMembers, {
+    initialCount: 50,
+    step: 50,
+    resetKey: `${subTab}|${genderFilter}|${deferredSearch}`,
+  });
+
+  const logsSlice = useProgressiveSlice(filteredLogs, {
+    initialCount: 50,
+    step: 50,
+    resetKey: `${subTab}|${genderFilter}|${deferredSearch}`,
+  });
 
   const openAddModal = () => {
     setEditingMember(null);
@@ -110,9 +137,9 @@ export const MasterDatabaseView: React.FC = () => {
     const file = e.target.files?.[0];
     if (!file) return;
     try {
-      const buffer = await file.arrayBuffer();
+      const [XLSX, buffer] = await Promise.all([import('xlsx'), file.arrayBuffer()]);
       const lowerName = file.name.toLowerCase();
-      let workbook: XLSX.WorkBook;
+      let workbook: ReturnType<typeof XLSX.read>;
 
       if (lowerName.endsWith('.csv') || lowerName.endsWith('.htm') || lowerName.endsWith('.html')) {
         const text = decodeSpreadsheetText(buffer);
@@ -158,30 +185,35 @@ export const MasterDatabaseView: React.FC = () => {
     }
   };
 
-  const handleExportBackup = () => {
-    const memberRows = members.map((m) => ({
-      الاسم: m.fullName,
-      'رقم التليفون': m.phone,
-      'تاريخ الميلاد': m.birthDate,
-      النوع: m.gender === 'male' ? 'ذكر' : 'أنثى',
-      'المرحلة / الكلية': m.stage || '',
-      'حالة الافتقاد': m.isVisited ? 'تم الافتقاد' : 'لم يتم الافتقاد',
-    }));
-    const logRows = attendanceRecords.map((r) => ({
-      المخدوم: memberMap.get(r.memberId)?.fullName ?? '',
-      'التاريخ (مصر)': r.dateUTC,
-      'وقت التسجيل': formatTimeWithSecondsFromUTC(r.timestampUTC),
-      'بواسطة الخادم': r.recordedByName,
-    }));
+  const handleExportBackup = async () => {
+    try {
+      const XLSX = await import('xlsx');
+      const memberRows = scopedMembers.map((m) => ({
+        الاسم: m.fullName,
+        'رقم التليفون': m.phone,
+        'تاريخ الميلاد': m.birthDate,
+        النوع: m.gender === 'male' ? 'ذكر' : 'أنثى',
+        'المرحلة / الكلية': m.stage || '',
+        'حالة الافتقاد': m.isVisited ? 'تم الافتقاد' : 'لم يتم الافتقاد',
+      }));
+      const logRows = scopedAttendanceRecords.map((r) => ({
+        المخدوم: memberMap.get(r.memberId)?.fullName ?? '',
+        'التاريخ (مصر)': r.dateUTC,
+        'وقت التسجيل': formatTimeWithSecondsFromUTC(r.timestampUTC),
+        'بواسطة الخادم': r.recordedByName,
+      }));
 
-    const wb = XLSX.utils.book_new();
-    XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(memberRows), 'قاعدة البيانات');
-    XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(logRows), 'سجل الحضور');
-    XLSX.writeFile(
-      wb,
-      `st-augustine-backup-${new Date().toISOString().split('T')[0]}.xlsx`
-    );
-    pushToast('تم تصدير النسخة الاحتياطية الكاملة بصيغة Excel بنجاح', 'success');
+      const wb = XLSX.utils.book_new();
+      XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(memberRows), 'قاعدة البيانات');
+      XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(logRows), 'سجل الحضور');
+      XLSX.writeFile(
+        wb,
+        `st-augustine-backup-${new Date().toISOString().split('T')[0]}.xlsx`
+      );
+      pushToast('تم تصدير النسخة الاحتياطية الكاملة بصيغة Excel بنجاح', 'success');
+    } catch {
+      pushToast('تعذر تصدير النسخة الاحتياطية حالياً', 'error');
+    }
   };
 
   return (
@@ -196,34 +228,38 @@ export const MasterDatabaseView: React.FC = () => {
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          <input
-            ref={fileInputRef}
-            type="file"
-            accept=".xlsx,.xls,.csv,.htm,.html"
-            onChange={handleFileImport}
-            className="hidden"
-          />
-          <select
-            aria-label="وضع الاستيراد"
-            value={importMode}
-            onChange={(e) => setImportMode(e.target.value as 'merge' | 'replace')}
-            className="px-2.5 py-2 text-xs font-semibold bg-white/10 border border-white/20 text-white rounded-xl"
-          >
-            <option value="replace" className="text-slate-900">
-              استبدال الكل
-            </option>
-            <option value="merge" className="text-slate-900">
-              دمج مع الحالي
-            </option>
-          </select>
-          <button
-            type="button"
-            onClick={() => fileInputRef.current?.click()}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-bold bg-[#C99B3B] hover:bg-[#D9AE4E] text-[#0E2A47] rounded-xl shadow-xs cursor-pointer whitespace-nowrap"
-          >
-            <Upload className="w-4 h-4" aria-hidden="true" />
-            <span>استيراد من ملف Excel / CSV</span>
-          </button>
+          {isAdmin && (
+            <>
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept=".xlsx,.xls,.csv,.htm,.html"
+                onChange={handleFileImport}
+                className="hidden"
+              />
+              <select
+                aria-label="وضع الاستيراد"
+                value={importMode}
+                onChange={(e) => setImportMode(e.target.value as 'merge' | 'replace')}
+                className="px-2.5 py-2 text-xs font-semibold bg-white/10 border border-white/20 text-white rounded-xl"
+              >
+                <option value="replace" className="text-slate-900">
+                  استبدال الكل
+                </option>
+                <option value="merge" className="text-slate-900">
+                  دمج مع الحالي
+                </option>
+              </select>
+              <button
+                type="button"
+                onClick={() => fileInputRef.current?.click()}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-bold bg-[#C99B3B] hover:bg-[#D9AE4E] text-[#0E2A47] rounded-xl shadow-xs cursor-pointer whitespace-nowrap"
+              >
+                <Upload className="w-4 h-4" aria-hidden="true" />
+                <span>استيراد من ملف Excel / CSV</span>
+              </button>
+            </>
+          )}
           <button
             type="button"
             onClick={handleExportBackup}
@@ -242,52 +278,54 @@ export const MasterDatabaseView: React.FC = () => {
             <button
               type="button"
               onClick={() => setSubTab('members')}
-              className={`px-3.5 py-1.5 text-xs font-bold rounded-lg transition-all cursor-pointer whitespace-nowrap ${
+              className={`px-3.5 py-1.5 text-xs font-bold rounded-lg transition-colors cursor-pointer whitespace-nowrap ${
                 subTab === 'members'
                   ? 'bg-[#0E2A47] text-white shadow-xs'
                   : 'text-slate-600 dark:text-slate-300'
               }`}
             >
-              قاعدة البيانات ({members.length})
+              قاعدة البيانات ({scopedMembers.length})
             </button>
             <button
               type="button"
               onClick={() => setSubTab('logs')}
-              className={`px-3.5 py-1.5 text-xs font-bold rounded-lg transition-all cursor-pointer whitespace-nowrap ${
+              className={`px-3.5 py-1.5 text-xs font-bold rounded-lg transition-colors cursor-pointer whitespace-nowrap ${
                 subTab === 'logs'
                   ? 'bg-[#0E2A47] text-white shadow-xs'
                   : 'text-slate-600 dark:text-slate-300'
               }`}
             >
-              سجل الحركات الكامل ({attendanceRecords.length})
+              سجل الحركات الكامل ({scopedAttendanceRecords.length})
             </button>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            <div className="flex items-center gap-1 p-1 bg-slate-100 dark:bg-slate-800 rounded-xl">
-              {(
-                [
-                  ['all', 'الكل'],
-                  ['male', 'شباب'],
-                  ['female', 'شابات'],
-                ] as const
-              ).map(([val, label]) => (
-                <button
-                  key={val}
-                  type="button"
-                  onClick={() => setGenderFilter(val)}
-                  className={`px-2.5 py-1 text-xs font-bold rounded-lg cursor-pointer ${
-                    genderFilter === val
-                      ? 'bg-white dark:bg-slate-900 text-[#0E2A47] dark:text-white shadow-xs'
-                      : 'text-slate-500'
-                  }`}
-                >
-                  {label}
-                </button>
-              ))}
-            </div>
+            {isAdmin && (
+              <div className="flex items-center gap-1 p-1 bg-slate-100 dark:bg-slate-800 rounded-xl">
+                {(
+                  [
+                    ['all', 'الكل'],
+                    ['male', 'شباب'],
+                    ['female', 'شابات'],
+                  ] as const
+                ).map(([val, label]) => (
+                  <button
+                    key={val}
+                    type="button"
+                    onClick={() => setGenderFilter(val)}
+                    className={`px-2.5 py-1 text-xs font-bold rounded-lg cursor-pointer ${
+                      genderFilter === val
+                        ? 'bg-white dark:bg-slate-900 text-[#0E2A47] dark:text-white shadow-xs'
+                        : 'text-slate-500'
+                    }`}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+            )}
 
-            {subTab === 'members' && (
+            {subTab === 'members' && canAdd && (
               <button
                 type="button"
                 onClick={openAddModal}
@@ -327,10 +365,10 @@ export const MasterDatabaseView: React.FC = () => {
             )}
           </div>
 
-          {subTab === 'members' && (search.trim() !== '' || genderFilter !== 'all') && (
+          {subTab === 'members' && (search.trim() !== '' || (isAdmin && genderFilter !== 'all')) && (
             <p className="text-xs font-semibold text-slate-600 dark:text-slate-300 tabular-nums whitespace-nowrap">
               النتائج: <span className="font-mono font-bold text-[#0E2A47] dark:text-amber-300">{filteredMembers.length}</span>{' '}
-              من <span className="font-mono">{members.length}</span>
+              من <span className="font-mono">{scopedMembers.length}</span>
             </p>
           )}
         </div>
@@ -347,7 +385,7 @@ export const MasterDatabaseView: React.FC = () => {
             </span>
           </div>
 
-          {members.length === 0 ? (
+          {scopedMembers.length === 0 ? (
             <div className="p-10 text-center space-y-4">
               <div className="mx-auto w-12 h-12 rounded-2xl bg-amber-50 dark:bg-slate-800 text-[#C99B3B] flex items-center justify-center">
                 <FileSpreadsheet className="w-6 h-6" aria-hidden="true" />
@@ -357,27 +395,32 @@ export const MasterDatabaseView: React.FC = () => {
                   قاعدة البيانات فارغة حالياً
                 </p>
                 <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
-                  قم باستيراد ملف Excel (`.xlsx` / `.xls`) أو CSV الخاص بالأسرة من ورقة «قاعدة
-                  البيانات» لإضافة جميع المخدومين فوراً، أو أضف مخدوماً يدوياً.
+                  {isAdmin
+                    ? 'قم باستيراد ملف Excel (.xlsx / .xls) أو CSV الخاص بالأسرة من ورقة «قاعدة البيانات» لإضافة جميع المخدومين فوراً، أو أضف مخدوماً يدوياً.'
+                    : 'لا يوجد مخدومون مسجلون في قطاعك حالياً.'}
                 </p>
               </div>
               <div className="flex flex-wrap items-center justify-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => fileInputRef.current?.click()}
-                  className="inline-flex items-center gap-1.5 px-4 py-2.5 text-xs font-bold bg-[#C99B3B] hover:bg-[#D9AE4E] text-[#0E2A47] rounded-xl shadow-xs cursor-pointer"
-                >
-                  <Upload className="w-4 h-4" aria-hidden="true" />
-                  <span>استيراد من ملف Excel / CSV</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={openAddModal}
-                  className="inline-flex items-center gap-1.5 px-4 py-2.5 text-xs font-bold bg-[#0E2A47] hover:bg-[#1E3A8A] text-white rounded-xl cursor-pointer"
-                >
-                  <Plus className="w-4 h-4" aria-hidden="true" />
-                  <span>إضافة مخدوم يدوياً</span>
-                </button>
+                {isAdmin && (
+                  <button
+                    type="button"
+                    onClick={() => fileInputRef.current?.click()}
+                    className="inline-flex items-center gap-1.5 px-4 py-2.5 text-xs font-bold bg-[#C99B3B] hover:bg-[#D9AE4E] text-[#0E2A47] rounded-xl shadow-xs cursor-pointer"
+                  >
+                    <Upload className="w-4 h-4" aria-hidden="true" />
+                    <span>استيراد من ملف Excel / CSV</span>
+                  </button>
+                )}
+                {canAdd && (
+                  <button
+                    type="button"
+                    onClick={openAddModal}
+                    className="inline-flex items-center gap-1.5 px-4 py-2.5 text-xs font-bold bg-[#0E2A47] hover:bg-[#1E3A8A] text-white rounded-xl cursor-pointer"
+                  >
+                    <Plus className="w-4 h-4" aria-hidden="true" />
+                    <span>إضافة مخدوم يدوياً</span>
+                  </button>
+                )}
               </div>
             </div>
           ) : filteredMembers.length === 0 ? (
@@ -403,14 +446,14 @@ export const MasterDatabaseView: React.FC = () => {
                   <tr className="bg-amber-50/70 dark:bg-slate-950/70 border-b border-amber-200/60 dark:border-slate-800 text-xs font-bold text-[#0E2A47] dark:text-amber-200">
                     <th className="py-3 px-4 text-start">الاسم</th>
                     <th className="py-3 px-4 text-start">النوع / القطاع</th>
-                    <th className="py-3 px-4 text-start">رقم التليفون</th>
+                    <th className="py-3 px-4 text-start w-[224px] whitespace-nowrap">رقم التليفون</th>
                     <th className="py-3 px-4 text-start hidden md:table-cell">تاريخ الميلاد</th>
                     <th className="py-3 px-4 text-start hidden lg:table-cell">المرحلة / الكلية</th>
-                    <th className="py-3 px-4 text-end">إدارة</th>
+                    {(canEdit || isAdmin) && <th className="py-3 px-4 text-end">إدارة</th>}
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                  {filteredMembers.map((m) => (
+                  {membersSlice.visibleItems.map((m) => (
                     <tr key={m.id} className="hover:bg-amber-50/30 dark:hover:bg-slate-800/40">
                       <td className="py-3 px-4 font-bold text-[#0E2A47] dark:text-slate-100">
                         {m.fullName}
@@ -426,39 +469,81 @@ export const MasterDatabaseView: React.FC = () => {
                           {m.gender === 'male' ? 'ذكر (شباب)' : 'أنثى (شابات)'}
                         </span>
                       </td>
-                      <td className="py-3 px-4 font-mono tabular-nums text-xs">{m.phone}</td>
+                      <td className="py-3 px-4 w-[224px] whitespace-nowrap">
+                        <PhoneCell phone={m.phone} memberName={m.fullName} />
+                      </td>
                       <td className="py-3 px-4 font-mono tabular-nums text-xs hidden md:table-cell">
                         {m.birthDate || '—'}
                       </td>
                       <td className="py-3 px-4 text-xs text-slate-600 dark:text-slate-400 hidden lg:table-cell">
                         {m.stage || '—'}
                       </td>
-                      <td className="py-3 px-4">
-                        <div className="flex items-center justify-end gap-1.5">
-                          <button
-                            type="button"
-                            onClick={() => openEditModal(m)}
-                            aria-label={`تعديل ${m.fullName}`}
-                            className="p-1.5 text-slate-500 hover:text-[#0E2A47] dark:hover:text-white rounded-lg hover:bg-amber-50 dark:hover:bg-slate-800 cursor-pointer"
-                          >
-                            <Pencil className="w-4 h-4" aria-hidden="true" />
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setDeleteTarget({ type: 'member', id: m.id, label: m.fullName })
-                            }
-                            aria-label={`حذف ${m.fullName}`}
-                            className="p-1.5 text-slate-400 hover:text-red-700 rounded-lg hover:bg-red-50 dark:hover:bg-red-950/40 cursor-pointer"
-                          >
-                            <Trash2 className="w-4 h-4" aria-hidden="true" />
-                          </button>
-                        </div>
-                      </td>
+                      {(canEdit || isAdmin) && (
+                        <td className="py-3 px-4">
+                          <div className="flex items-center justify-end gap-1.5">
+                            {canEdit && (
+                              <button
+                                type="button"
+                                onClick={() => openEditModal(m)}
+                                aria-label={`تعديل ${m.fullName}`}
+                                className="p-1.5 text-slate-500 hover:text-[#0E2A47] dark:hover:text-white rounded-lg hover:bg-amber-50 dark:hover:bg-slate-800 cursor-pointer"
+                              >
+                                <Pencil className="w-4 h-4" aria-hidden="true" />
+                              </button>
+                            )}
+                            {isAdmin && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setDeleteTarget({ type: 'member', id: m.id, label: m.fullName })
+                                }
+                                aria-label={`حذف ${m.fullName}`}
+                                className="p-1.5 text-slate-400 hover:text-red-700 rounded-lg hover:bg-red-50 dark:hover:bg-red-950/40 cursor-pointer"
+                              >
+                                <Trash2 className="w-4 h-4" aria-hidden="true" />
+                              </button>
+                            )}
+                          </div>
+                        </td>
+                      )}
                     </tr>
                   ))}
                 </tbody>
               </table>
+              {membersSlice.hasMore && (
+                <div
+                  ref={membersSlice.sentinelRef}
+                  className="px-4 py-3.5 border-t border-slate-100 dark:border-slate-800 bg-amber-50/40 dark:bg-slate-950/60 flex flex-wrap items-center justify-between gap-2 text-xs"
+                >
+                  <span className="text-slate-600 dark:text-slate-400">
+                    عرض{' '}
+                    <strong className="font-mono text-[#0E2A47] dark:text-amber-300">
+                      {membersSlice.visibleCount}
+                    </strong>{' '}
+                    من{' '}
+                    <strong className="font-mono text-[#0E2A47] dark:text-amber-300">
+                      {membersSlice.totalCount}
+                    </strong>{' '}
+                    مخدوم
+                  </span>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={membersSlice.showMore}
+                      className="px-3.5 py-1.5 font-bold rounded-lg bg-[#0E2A47] hover:bg-[#1E3A8A] text-white transition-colors cursor-pointer"
+                    >
+                      عرض المزيد
+                    </button>
+                    <button
+                      type="button"
+                      onClick={membersSlice.showAll}
+                      className="px-3 py-1.5 font-bold rounded-lg bg-white dark:bg-slate-800 text-[#0E2A47] dark:text-slate-200 border border-amber-200/80 dark:border-slate-700 hover:bg-amber-50 dark:hover:bg-slate-700 transition-colors cursor-pointer"
+                    >
+                      عرض الكل
+                    </button>
+                  </div>
+                </div>
+              )}
             </div>
           )}
         </div>
@@ -477,11 +562,11 @@ export const MasterDatabaseView: React.FC = () => {
                     <th className="py-3 px-4 text-start">التاريخ (مصر)</th>
                     <th className="py-3 px-4 text-start">وقت التسجيل</th>
                     <th className="py-3 px-4 text-start">بواسطة</th>
-                    <th className="py-3 px-4 text-end">حذف</th>
+                    {isAdmin && <th className="py-3 px-4 text-end">حذف</th>}
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                  {filteredLogs.map((rec) => {
+                  {logsSlice.visibleItems.map((rec) => {
                     const m = memberMap.get(rec.memberId);
                     return (
                       <tr key={rec.id} className="hover:bg-amber-50/30 dark:hover:bg-slate-800/40">
@@ -495,27 +580,63 @@ export const MasterDatabaseView: React.FC = () => {
                         <td className="py-3 px-4 text-xs text-slate-600 dark:text-slate-400">
                           {rec.recordedByName}
                         </td>
-                        <td className="py-3 px-4 text-end">
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setDeleteTarget({
-                                type: 'log',
-                                id: rec.id,
-                                label: `${m?.fullName ?? ''} (${rec.dateUTC})`,
-                              })
-                            }
-                            aria-label={`حذف سجل حضور ${m?.fullName ?? ''}`}
-                            className="p-1.5 text-slate-400 hover:text-red-700 rounded-lg hover:bg-red-50 dark:hover:bg-red-950/40 cursor-pointer"
-                          >
-                            <Trash2 className="w-4 h-4" aria-hidden="true" />
-                          </button>
-                        </td>
+                        {isAdmin && (
+                          <td className="py-3 px-4 text-end">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setDeleteTarget({
+                                  type: 'log',
+                                  id: rec.id,
+                                  label: `${m?.fullName ?? ''} (${rec.dateUTC})`,
+                                })
+                              }
+                              aria-label={`حذف سجل حضور ${m?.fullName ?? ''}`}
+                              className="p-1.5 text-slate-400 hover:text-red-700 rounded-lg hover:bg-red-50 dark:hover:bg-red-950/40 cursor-pointer"
+                            >
+                              <Trash2 className="w-4 h-4" aria-hidden="true" />
+                            </button>
+                          </td>
+                        )}
                       </tr>
                     );
                   })}
                 </tbody>
               </table>
+              {logsSlice.hasMore && (
+                <div
+                  ref={logsSlice.sentinelRef}
+                  className="px-4 py-3.5 border-t border-slate-100 dark:border-slate-800 bg-amber-50/40 dark:bg-slate-950/60 flex flex-wrap items-center justify-between gap-2 text-xs"
+                >
+                  <span className="text-slate-600 dark:text-slate-400">
+                    عرض{' '}
+                    <strong className="font-mono text-[#0E2A47] dark:text-amber-300">
+                      {logsSlice.visibleCount}
+                    </strong>{' '}
+                    من{' '}
+                    <strong className="font-mono text-[#0E2A47] dark:text-amber-300">
+                      {logsSlice.totalCount}
+                    </strong>{' '}
+                    حركة
+                  </span>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={logsSlice.showMore}
+                      className="px-3.5 py-1.5 font-bold rounded-lg bg-[#0E2A47] hover:bg-[#1E3A8A] text-white transition-colors cursor-pointer"
+                    >
+                      عرض المزيد
+                    </button>
+                    <button
+                      type="button"
+                      onClick={logsSlice.showAll}
+                      className="px-3 py-1.5 font-bold rounded-lg bg-white dark:bg-slate-800 text-[#0E2A47] dark:text-slate-200 border border-amber-200/80 dark:border-slate-700 hover:bg-amber-50 dark:hover:bg-slate-700 transition-colors cursor-pointer"
+                    >
+                      عرض الكل
+                    </button>
+                  </div>
+                </div>
+              )}
             </div>
           )}
         </div>
@@ -525,6 +646,7 @@ export const MasterDatabaseView: React.FC = () => {
       <MemberFormModal
         open={memberModalOpen}
         editingMember={editingMember}
+        lockGender={isAdmin ? undefined : currentUser?.gender}
         showStage={true}
         onClose={() => setMemberModalOpen(false)}
         onSubmit={handleSaveMember}
@@ -533,7 +655,7 @@ export const MasterDatabaseView: React.FC = () => {
       {/* Safe Delete Confirmation Modal */}
       {deleteTarget && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/60 backdrop-blur-xs"
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/65"
           role="dialog"
           aria-modal="true"
           aria-labelledby="delete-confirm-title"

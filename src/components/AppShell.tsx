@@ -1,6 +1,7 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   BarChart3,
+  Cake,
   CalendarDays,
   CheckCircle2,
   ClipboardCheck,
@@ -16,7 +17,7 @@ import {
   UserX,
   X,
 } from 'lucide-react';
-import { useApp } from '../context/AppContext';
+import { useApp, useToasts } from '../context/AppContext';
 import { FAMILY_BRAND_NAME, FAMILY_LOGO_PATH, FAMILY_SHORT_NAME } from '../data/seedData';
 import type { TabId } from '../types/app';
 import { getCurrentEgyptTime, getPendingServantRegistrations } from '../utils/augustineLogic';
@@ -29,10 +30,17 @@ const LiveEgyptClock: React.FC<{ todayUTC: string }> = React.memo(({ todayUTC })
   const [timeStr, setTimeStr] = useState<string>(() => getCurrentEgyptTime());
 
   useEffect(() => {
-    const id = window.setInterval(() => {
-      setTimeStr(getCurrentEgyptTime());
-    }, 1000);
-    return () => window.clearInterval(id);
+    const tick = () => {
+      if (document.visibilityState === 'visible') {
+        setTimeStr(getCurrentEgyptTime());
+      }
+    };
+    const id = window.setInterval(tick, 1000);
+    document.addEventListener('visibilitychange', tick);
+    return () => {
+      window.clearInterval(id);
+      document.removeEventListener('visibilitychange', tick);
+    };
   }, []);
 
   return (
@@ -58,6 +66,48 @@ const LiveEgyptClock: React.FC<{ todayUTC: string }> = React.memo(({ todayUTC })
 });
 LiveEgyptClock.displayName = 'LiveEgyptClock';
 
+const ToastStack: React.FC = React.memo(() => {
+  const { toasts, dismissToast } = useToasts();
+  if (toasts.length === 0) return null;
+
+  return (
+    <div
+      aria-live="polite"
+      className="fixed bottom-4 end-4 z-50 flex flex-col gap-2 max-w-sm no-print"
+    >
+      {toasts.map((toast) => (
+        <div
+          key={toast.id}
+          role="status"
+          className={`flex items-center justify-between gap-3 px-4 py-3 rounded-xl shadow-lg border text-xs font-semibold transition-colors ${
+            toast.tone === 'success'
+              ? 'bg-emerald-700 text-white border-emerald-600'
+              : toast.tone === 'error'
+              ? 'bg-red-700 text-white border-red-600'
+              : toast.tone === 'warning'
+              ? 'bg-amber-600 text-white border-amber-500'
+              : 'bg-[#0E2A47] text-white border-[#1E3A8A]'
+          }`}
+        >
+          <span className="flex items-center gap-2">
+            <CheckCircle2 className="w-4 h-4 shrink-0" aria-hidden="true" />
+            <span>{toast.text}</span>
+          </span>
+          <button
+            type="button"
+            onClick={() => dismissToast(toast.id)}
+            aria-label="إغلاق الإشعار"
+            className="p-0.5 hover:bg-white/15 rounded cursor-pointer"
+          >
+            <X className="w-3.5 h-3.5" aria-hidden="true" />
+          </button>
+        </div>
+      ))}
+    </div>
+  );
+});
+ToastStack.displayName = 'ToastStack';
+
 const TAB_META: Record<
   TabId,
   { label: string; icon: React.ComponentType<{ className?: string }> }
@@ -67,6 +117,7 @@ const TAB_META: Record<
   today_attendance: { label: 'حضور اليوم', icon: UserCheck },
   visitation: { label: 'الافتقاد والمتابعة', icon: HeartHandshake },
   absence_tracking: { label: 'متابعة الغياب', icon: UserX },
+  birthdays: { label: 'أعياد الميلاد', icon: Cake },
   attendance_by_date: { label: 'سجل الحضور بالتاريخ', icon: CalendarDays },
   attendance_archive: { label: 'بيانات سجل الحضور', icon: Table2 },
   master_database: { label: 'قاعدة البيانات', icon: Database },
@@ -84,11 +135,66 @@ export const AppShell: React.FC<AppShellProps> = ({ children }) => {
     theme,
     toggleTheme,
     todayUTC,
-    toasts,
-    dismissToast,
     confidentialNotes,
   } = useApp();
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const desktopSidebarRef = useRef<HTMLElement | null>(null);
+  const mobileDrawerOverlayRef = useRef<HTMLDivElement | null>(null);
+  const mainScrollRef = useRef<HTMLDivElement | null>(null);
+
+  // Strict scroll isolation:
+  // 1) Lock background page scroll completely while mobile sidebar drawer is open.
+  // 2) Intercept non-passive wheel events inside both desktop sidebar and mobile drawer
+  //    so touchpad/wheel scrolling inside the sidebar NEVER chains to the page behind/beside it.
+  useEffect(() => {
+    if (!mobileMenuOpen) return;
+    const prevBodyOverflow = document.body.style.overflow;
+    const prevMainOverflow = mainScrollRef.current?.style.overflow ?? '';
+    document.body.style.overflow = 'hidden';
+    if (mainScrollRef.current) {
+      mainScrollRef.current.style.overflow = 'hidden';
+    }
+    return () => {
+      document.body.style.overflow = prevBodyOverflow;
+      if (mainScrollRef.current) {
+        mainScrollRef.current.style.overflow = prevMainOverflow;
+      }
+    };
+  }, [mobileMenuOpen]);
+
+  useEffect(() => {
+    const attachIsolatedWheel = (container: HTMLElement | null) => {
+      if (!container) return () => {};
+      const handleWheel = (e: WheelEvent) => {
+        const nav = container.querySelector<HTMLElement>('[data-sidebar-scroll="true"]');
+        if (!nav || !nav.contains(e.target as Node)) {
+          // Pointer is over sidebar header/footer/backdrop -> never scroll background page
+          e.preventDefault();
+          e.stopPropagation();
+          return;
+        }
+        const canScrollUp = nav.scrollTop > 0;
+        const canScrollDown = nav.scrollTop + nav.clientHeight < nav.scrollHeight - 1;
+        if ((e.deltaY < 0 && !canScrollUp) || (e.deltaY > 0 && !canScrollDown)) {
+          // Nav reached its top/bottom edge or has no overflow -> stop scroll chaining completely
+          e.preventDefault();
+        }
+        e.stopPropagation();
+      };
+      container.addEventListener('wheel', handleWheel, { passive: false });
+      return () => container.removeEventListener('wheel', handleWheel);
+    };
+
+    const detachDesktop = attachIsolatedWheel(desktopSidebarRef.current);
+    const detachMobile = mobileMenuOpen
+      ? attachIsolatedWheel(mobileDrawerOverlayRef.current)
+      : () => {};
+
+    return () => {
+      detachDesktop();
+      detachMobile();
+    };
+  }, [mobileMenuOpen]);
 
   const pendingRegistrationsCount = useMemo(
     () => (currentUser?.role === 'admin' ? getPendingServantRegistrations(users).length : 0),
@@ -110,12 +216,14 @@ export const AppShell: React.FC<AppShellProps> = ({ children }) => {
   const handleNavClick = (tab: TabId) => {
     setActiveTab(tab);
     setMobileMenuOpen(false);
+    // Reset main scroll pane cleanly to top on tab switch
+    mainScrollRef.current?.scrollTo({ top: 0 });
   };
 
   const SidebarContent = (
-    <div className="flex flex-col h-full bg-gradient-to-b from-[#0E2A47] via-[#123359] to-[#0E2A47] text-white">
+    <div className="flex flex-col h-full bg-gradient-to-b from-[#0E2A47] via-[#123359] to-[#0E2A47] text-white overscroll-contain">
       {/* Brand Emblem */}
-      <div className="p-5 border-b border-white/10 flex items-center gap-3">
+      <div className="p-5 border-b border-white/10 flex items-center gap-3 shrink-0">
         <div className="p-0.5 rounded-full bg-gradient-to-tr from-[#C99B3B] to-[#F5D37D] shrink-0 shadow">
           <img
             src={FAMILY_LOGO_PATH}
@@ -134,8 +242,12 @@ export const AppShell: React.FC<AppShellProps> = ({ children }) => {
         </div>
       </div>
 
-      {/* Navigation Links */}
-      <nav aria-label="القائمة الرئيسية" className="flex-1 p-3 space-y-1.5 overflow-y-auto">
+      {/* Navigation Links (strictly isolated scroll region) */}
+      <nav
+        aria-label="القائمة الرئيسية"
+        data-sidebar-scroll="true"
+        className="flex-1 p-3 space-y-1.5 overflow-y-auto overscroll-contain"
+      >
         {allowedTabs.map((tabId) => {
           const meta = TAB_META[tabId];
           const Icon = meta.icon;
@@ -147,7 +259,7 @@ export const AppShell: React.FC<AppShellProps> = ({ children }) => {
               type="button"
               onClick={() => handleNavClick(tabId)}
               aria-current={isActive ? 'page' : undefined}
-              className={`w-full flex items-center justify-between gap-2.5 px-3.5 py-2.5 text-sm font-semibold rounded-xl transition-all whitespace-nowrap cursor-pointer ${
+              className={`w-full flex items-center justify-between gap-2.5 px-3.5 py-2.5 text-sm font-semibold rounded-xl transition-colors whitespace-nowrap cursor-pointer ${
                 isActive
                   ? 'bg-gradient-to-l from-[#C99B3B] to-[#D9AE4E] text-[#0E2A47] shadow-md shadow-black/20'
                   : 'text-blue-100/90 hover:bg-white/10 hover:text-white'
@@ -233,30 +345,36 @@ export const AppShell: React.FC<AppShellProps> = ({ children }) => {
   );
 
   return (
-    <div className="min-h-screen flex bg-[#FCF9F2] dark:bg-slate-950 text-slate-900 dark:text-slate-100">
-      {/* Desktop Sidebar */}
-      <aside className="hidden lg:block w-[272px] shrink-0 sticky top-0 h-screen no-print shadow-xl shadow-slate-900/10">
+    <div className="h-screen overflow-hidden flex bg-[#FCF9F2] dark:bg-slate-950 text-slate-900 dark:text-slate-100 print:h-auto print:overflow-visible">
+      {/* Desktop Sidebar (independent scroll container) */}
+      <aside
+        ref={desktopSidebarRef}
+        data-testid="desktop-sidebar"
+        className="hidden lg:block w-[272px] shrink-0 h-screen overflow-hidden overscroll-contain no-print shadow-xl shadow-slate-900/10"
+      >
         {SidebarContent}
       </aside>
 
-      {/* Mobile Slide-Over Sidebar */}
+      {/* Mobile Slide-Over Sidebar (scroll completely isolated from background page) */}
       {mobileMenuOpen && (
         <div
-          className="fixed inset-0 z-50 lg:hidden flex no-print"
+          ref={mobileDrawerOverlayRef}
+          data-testid="mobile-sidebar-drawer"
+          className="fixed inset-0 z-50 lg:hidden flex no-print overscroll-contain"
           role="dialog"
           aria-modal="true"
           aria-label="القائمة الجانبية"
         >
           <div
-            className="fixed inset-0 bg-slate-950/60 backdrop-blur-xs"
+            className="fixed inset-0 bg-slate-950/65 touch-none"
             onClick={() => setMobileMenuOpen(false)}
           />
-          <div className="relative z-10 w-72 max-w-[85vw] h-full shadow-2xl">
+          <div className="relative z-10 w-72 max-w-[85vw] h-full shadow-2xl overscroll-contain">
             <button
               type="button"
               onClick={() => setMobileMenuOpen(false)}
               aria-label="إغلاق القائمة"
-              className="absolute top-4 end-3 z-20 p-1.5 text-blue-100 hover:bg-white/10 rounded-lg"
+              className="absolute top-4 end-3 z-20 p-1.5 text-blue-100 hover:bg-white/10 rounded-lg cursor-pointer"
             >
               <X className="w-5 h-5" aria-hidden="true" />
             </button>
@@ -265,9 +383,13 @@ export const AppShell: React.FC<AppShellProps> = ({ children }) => {
         </div>
       )}
 
-      {/* Main Content */}
-      <div className="flex-1 min-w-0 flex flex-col">
-        <header className="sticky top-0 z-30 h-15 px-4 sm:px-6 bg-white/95 dark:bg-slate-900/95 backdrop-blur border-b border-amber-200/70 dark:border-slate-800 flex items-center justify-between gap-4 no-print">
+      {/* Main Content (independent scrollable viewport) */}
+      <div
+        ref={mainScrollRef}
+        data-testid="main-scroll-container"
+        className="flex-1 min-w-0 flex flex-col h-screen overflow-y-auto overscroll-contain print:h-auto print:overflow-visible"
+      >
+        <header className="sticky top-0 z-30 h-15 px-4 sm:px-6 bg-white dark:bg-slate-900 border-b border-amber-200/70 dark:border-slate-800 flex items-center justify-between gap-4 no-print">
           <div className="flex items-center gap-3 min-w-0">
             <button
               type="button"
@@ -327,40 +449,8 @@ export const AppShell: React.FC<AppShellProps> = ({ children }) => {
         </main>
       </div>
 
-      {/* Friendly Arabic Toast Notifications */}
-      <div
-        aria-live="polite"
-        className="fixed bottom-4 end-4 z-50 flex flex-col gap-2 max-w-sm no-print"
-      >
-        {toasts.map((toast) => (
-          <div
-            key={toast.id}
-            role="status"
-            className={`flex items-center justify-between gap-3 px-4 py-3 rounded-xl shadow-lg border text-xs font-semibold transition-all ${
-              toast.tone === 'success'
-                ? 'bg-emerald-700 text-white border-emerald-600'
-                : toast.tone === 'error'
-                ? 'bg-red-700 text-white border-red-600'
-                : toast.tone === 'warning'
-                ? 'bg-amber-600 text-white border-amber-500'
-                : 'bg-[#0E2A47] text-white border-[#1E3A8A]'
-            }`}
-          >
-            <span className="flex items-center gap-2">
-              <CheckCircle2 className="w-4 h-4 shrink-0" aria-hidden="true" />
-              <span>{toast.text}</span>
-            </span>
-            <button
-              type="button"
-              onClick={() => dismissToast(toast.id)}
-              aria-label="إغلاق الإشعار"
-              className="p-0.5 hover:bg-white/15 rounded"
-            >
-              <X className="w-3.5 h-3.5" aria-hidden="true" />
-            </button>
-          </div>
-        ))}
-      </div>
+      {/* Isolated Toast Notifications (zero AppShell re-renders on toast changes) */}
+      <ToastStack />
     </div>
   );
 };

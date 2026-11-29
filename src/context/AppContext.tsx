@@ -25,14 +25,21 @@ import type {
 import {
   autoDistributeVisitation,
   buildCacheBustedCloudUrl,
+  buildPingCloudUrl,
   canonicalizePhoneForDuplicate,
+  computeAdaptivePollDelayMs,
   DEFAULT_CLOUD_WEB_APP_URL,
   extractCloudPayload,
+  extractCloudPingLastUpdated,
   findDuplicateMember,
   getAllowedTabsForUser,
+  getAttendanceCollectionSignature,
   getCloudSnapshotSignature,
   getCurrentEgyptDate,
   getCurrentEgyptTime,
+  getMembersCollectionSignature,
+  getSimpleCollectionSignature,
+  getUsersCollectionSignature,
   normalizeArabic,
   normalizeImportedGender,
   normalizePasswordForCompare,
@@ -42,11 +49,26 @@ import {
   safeParseJson,
   selectMembersForSpecialAssignment,
   shouldApplyRemoteCloudSnapshot,
+  shouldFetchFullCloudSnapshot,
   sortMembersAlphabetically,
   toggleMemberAttendance,
 } from '../utils/augustineLogic';
 
 const REALTIME_CHANNEL_NAME = 'st_aug_realtime_sync_v1';
+
+function getSpecialAssignmentsSignature(list: SpecialVisitationAssignment[]): string {
+  let out = `${list.length}:`;
+  for (let i = 0; i < list.length; i++) {
+    const a = list[i];
+    out += `${a.id}|${a.servantName}|${a.durationDays}|${a.startDate}|${a.members.length}:`;
+    for (let j = 0; j < a.members.length; j++) {
+      const m = a.members[j];
+      out += `${m.memberId}:${m.isVisited ? 1 : 0}:${m.visitTimestampUTC ?? ''},`;
+    }
+    out += ';';
+  }
+  return out;
+}
 
 const STORAGE_KEYS = {
   users: 'st_aug_users_v4',
@@ -149,18 +171,25 @@ interface AppContextValue {
     text: string
   ) => boolean;
   toggleNoteReviewed: (noteId: string) => void;
-  // Cloud Sync (Google Sheets + Apps Script)
+  // Toasts (stable action only — toast array lives in ToastContext to prevent whole-tree re-renders)
+  pushToast: (text: string, tone?: ToastMessage['tone']) => void;
+}
+
+interface ToastContextValue {
+  toasts: ToastMessage[];
+  dismissToast: (id: string) => void;
+}
+
+interface CloudSyncContextValue {
   cloudSync: CloudSyncConfig;
   updateCloudSync: (cfg: Partial<CloudSyncConfig>) => void;
   syncNowToCloud: (silent?: boolean) => Promise<boolean>;
   loadFromCloud: (silent?: boolean) => Promise<boolean>;
-  // Toasts
-  toasts: ToastMessage[];
-  pushToast: (text: string, tone?: ToastMessage['tone']) => void;
-  dismissToast: (id: string) => void;
 }
 
 const AppContext = createContext<AppContextValue | null>(null);
+const ToastContext = createContext<ToastContextValue | null>(null);
+const CloudSyncContext = createContext<CloudSyncContextValue | null>(null);
 
 export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [todayUTC, setTodayUTC] = useState<string>(() => getCurrentEgyptDate());
@@ -239,21 +268,49 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   // Realtime Multi-Device Sync Lifecycle (epoch-based: 100% immune to clock skew & race conditions)
   const localEditEpochRef = useRef<number>(0);
   const pushedEditEpochRef = useRef<number>(0);
-  const [localEditTick, setLocalEditTick] = useState<number>(0);
+  const localPushTimerRef = useRef<number | null>(null);
   const isPushingCloudRef = useRef<boolean>(false);
   const pendingCloudPushRef = useRef<boolean>(false);
   const pushRetryCountRef = useRef<number>(0);
   const pushRetryTimerRef = useRef<number | null>(null);
   const pollSeqRef = useRef<number>(0);
   const lastAppliedSignatureRef = useRef<string>('');
+  const lastSeenCloudUpdatedRef = useRef<string>('');
   const wakePollerRef = useRef<(() => void) | null>(null);
   const tabInstanceIdRef = useRef<string>(`tab-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`);
   const broadcastChannelRef = useRef<BroadcastChannel | null>(null);
+  const supportsLightweightPingRef = useRef<boolean>(true);
+  const lastRttMsRef = useRef<number>(0);
+  const consecutiveFailuresRef = useRef<number>(0);
+  const syncNowToCloudRef = useRef<(silent?: boolean) => Promise<boolean>>(async () => false);
 
   const markLocalEdit = useCallback(() => {
     localEditEpochRef.current += 1;
     pushRetryCountRef.current = 0;
-    setLocalEditTick((n) => n + 1);
+
+    if (localPushTimerRef.current !== null) {
+      window.clearTimeout(localPushTimerRef.current);
+    }
+    // Coalesce rapid mutations into a single BroadcastChannel frame + cloud push (zero extra React re-render)
+    localPushTimerRef.current = window.setTimeout(() => {
+      localPushTimerRef.current = null;
+      const syncId = `${tabInstanceIdRef.current}-${Date.now()}-${localEditEpochRef.current}`;
+      try {
+        broadcastChannelRef.current?.postMessage({
+          type: 'SYNC_STATE',
+          sender: tabInstanceIdRef.current,
+          syncId,
+          payload: latestPayloadRef.current,
+        });
+      } catch {
+        // Ignore closed channel
+      }
+
+      const cfg = latestStateRef.current.cloudSync;
+      if (cfg.autoSync && cfg.webAppUrl.trim()) {
+        void syncNowToCloudRef.current(true);
+      }
+    }, 30);
   }, []);
 
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
@@ -332,10 +389,87 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     localStorage.setItem(STORAGE_KEYS.theme, theme);
   }, [theme]);
 
-  // Persist all stores immediately to localStorage
+  // Debounced localStorage persistence for large collections (350ms + guaranteed synchronous flush on hide/unload)
+  // Eliminates 50-150ms synchronous JSON.stringify main-thread stalls on every click on 1GB single-core devices.
+  const dirtyStorageKeysRef = useRef<Set<string>>(new Set());
+  const storageFlushTimerRef = useRef<number | null>(null);
+
+  const flushDirtyStorageNow = useCallback(() => {
+    if (storageFlushTimerRef.current !== null) {
+      window.clearTimeout(storageFlushTimerRef.current);
+      storageFlushTimerRef.current = null;
+    }
+    if (dirtyStorageKeysRef.current.size === 0) return;
+    const keys = Array.from(dirtyStorageKeysRef.current);
+    dirtyStorageKeysRef.current.clear();
+    const snap = latestPayloadRef.current;
+    try {
+      for (const k of keys) {
+        switch (k) {
+          case STORAGE_KEYS.users:
+            localStorage.setItem(STORAGE_KEYS.users, JSON.stringify(snap.users));
+            break;
+          case STORAGE_KEYS.members:
+            localStorage.setItem(STORAGE_KEYS.members, JSON.stringify(snap.members));
+            break;
+          case STORAGE_KEYS.attendance:
+            localStorage.setItem(STORAGE_KEYS.attendance, JSON.stringify(snap.attendanceRecords));
+            break;
+          case STORAGE_KEYS.assignments:
+            localStorage.setItem(
+              STORAGE_KEYS.assignments,
+              JSON.stringify(snap.visitationAssignments)
+            );
+            break;
+          case STORAGE_KEYS.specialAssignments:
+            localStorage.setItem(
+              STORAGE_KEYS.specialAssignments,
+              JSON.stringify(snap.specialAssignments)
+            );
+            break;
+          case STORAGE_KEYS.visitHistory:
+            localStorage.setItem(STORAGE_KEYS.visitHistory, JSON.stringify(snap.visitHistory));
+            break;
+          case STORAGE_KEYS.notes:
+            localStorage.setItem(STORAGE_KEYS.notes, JSON.stringify(snap.confidentialNotes));
+            break;
+        }
+      }
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, []);
+
+  const scheduleStoragePersist = useCallback(
+    (key: string) => {
+      dirtyStorageKeysRef.current.add(key);
+      if (storageFlushTimerRef.current !== null) return;
+      storageFlushTimerRef.current = window.setTimeout(() => {
+        flushDirtyStorageNow();
+      }, 350);
+    },
+    [flushDirtyStorageNow]
+  );
+
   useEffect(() => {
-    localStorage.setItem(STORAGE_KEYS.users, JSON.stringify(users));
-  }, [users]);
+    const onPageHide = () => flushDirtyStorageNow();
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') flushDirtyStorageNow();
+    };
+    window.addEventListener('pagehide', onPageHide);
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => {
+      flushDirtyStorageNow();
+      window.removeEventListener('pagehide', onPageHide);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+    };
+  }, [flushDirtyStorageNow]);
+
+  const didMountStorageRef = useRef<boolean>(false);
+  useEffect(() => {
+    if (!didMountStorageRef.current) return;
+    scheduleStoragePersist(STORAGE_KEYS.users);
+  }, [users, scheduleStoragePersist]);
 
   useEffect(() => {
     if (currentUserId) {
@@ -346,36 +480,46 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   }, [currentUserId]);
 
   useEffect(() => {
-    localStorage.setItem(STORAGE_KEYS.members, JSON.stringify(members));
-  }, [members]);
+    if (!didMountStorageRef.current) return;
+    scheduleStoragePersist(STORAGE_KEYS.members);
+  }, [members, scheduleStoragePersist]);
 
   useEffect(() => {
-    localStorage.setItem(STORAGE_KEYS.attendance, JSON.stringify(attendanceRecords));
-  }, [attendanceRecords]);
+    if (!didMountStorageRef.current) return;
+    scheduleStoragePersist(STORAGE_KEYS.attendance);
+  }, [attendanceRecords, scheduleStoragePersist]);
 
   useEffect(() => {
-    localStorage.setItem(STORAGE_KEYS.assignments, JSON.stringify(visitationAssignments));
-  }, [visitationAssignments]);
+    if (!didMountStorageRef.current) return;
+    scheduleStoragePersist(STORAGE_KEYS.assignments);
+  }, [visitationAssignments, scheduleStoragePersist]);
 
   useEffect(() => {
-    localStorage.setItem(STORAGE_KEYS.specialAssignments, JSON.stringify(specialAssignments));
-  }, [specialAssignments]);
+    if (!didMountStorageRef.current) return;
+    scheduleStoragePersist(STORAGE_KEYS.specialAssignments);
+  }, [specialAssignments, scheduleStoragePersist]);
 
   useEffect(() => {
-    localStorage.setItem(STORAGE_KEYS.visitHistory, JSON.stringify(visitHistory));
-  }, [visitHistory]);
+    if (!didMountStorageRef.current) return;
+    scheduleStoragePersist(STORAGE_KEYS.visitHistory);
+  }, [visitHistory, scheduleStoragePersist]);
 
   useEffect(() => {
     localStorage.setItem(STORAGE_KEYS.visitationMode, visitationMode);
   }, [visitationMode]);
 
   useEffect(() => {
-    localStorage.setItem(STORAGE_KEYS.notes, JSON.stringify(confidentialNotes));
-  }, [confidentialNotes]);
+    if (!didMountStorageRef.current) return;
+    scheduleStoragePersist(STORAGE_KEYS.notes);
+  }, [confidentialNotes, scheduleStoragePersist]);
 
   useEffect(() => {
     localStorage.setItem(STORAGE_KEYS.cloudSync, JSON.stringify(cloudSync));
   }, [cloudSync]);
+
+  useEffect(() => {
+    didMountStorageRef.current = true;
+  }, []);
 
   const dismissToast = useCallback((id: string) => {
     setToasts((prev) => prev.filter((t) => t.id !== id));
@@ -392,986 +536,17 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     []
   );
 
-  const setActiveTab = useCallback(
-    (tab: TabId) => {
-      if (currentUser && getAllowedTabsForUser(currentUser).includes(tab)) {
-        setActiveTabState(tab);
-      }
-    },
-    [currentUser]
+  const setActiveTab = useCallback((tab: TabId) => {
+    const cu = latestStateRef.current.currentUser;
+    if (cu && getAllowedTabsForUser(cu).includes(tab)) {
+      setActiveTabState(tab);
+    }
+  }, []);
+
+  const toggleTheme = useCallback(
+    () => setTheme((prev) => (prev === 'light' ? 'dark' : 'light')),
+    []
   );
-
-  const toggleTheme = () => setTheme((prev) => (prev === 'light' ? 'dark' : 'light'));
-
-  const login = async (
-    fullName: string,
-    password: string
-  ): Promise<{ ok: true } | { ok: false; error: string }> => {
-    const cleanName = normalizeArabic(fullName);
-    const cleanPassword = normalizePasswordForCompare(password);
-    if (!cleanName || !cleanPassword) {
-      return { ok: false, error: 'يرجى إدخال الاسم الثلاثي وكلمة المرور' };
-    }
-
-    const matchUserInList = (list: UserAccount[]) =>
-      list.find(
-        (u) =>
-          normalizeArabic(u.fullName) === cleanName &&
-          normalizePasswordForCompare(u.password) === cleanPassword
-      );
-
-    let candidateList = users;
-    let found = matchUserInList(candidateList);
-
-    // If not found locally OR still pending, pull fresh users directly from Google Sheets
-    // so accounts just added or approved on another device work immediately —
-    // immune to cross-device clock skew while protecting unpushed local edits.
-    if (!found || found.approvalStatus === 'pending') {
-      const url = cloudSync.webAppUrl.trim();
-      if (url && url.startsWith('https://') && url.includes('/exec')) {
-        try {
-          const epochBeforeFetch = localEditEpochRef.current;
-          const controller = new AbortController();
-          const timeoutId = window.setTimeout(() => controller.abort(), 6000);
-          const fetchUrl = buildCacheBustedCloudUrl(url, ++pollSeqRef.current);
-          const res = await fetch(fetchUrl, {
-            method: 'GET',
-            cache: 'no-store',
-            signal: controller.signal,
-          });
-          window.clearTimeout(timeoutId);
-          if (res.ok) {
-            const json = await res.json();
-            const data = extractCloudPayload(json);
-            if (data && Array.isArray(data.users) && data.users.length > 0) {
-              const hasUnpushed =
-                localEditEpochRef.current > pushedEditEpochRef.current ||
-                localEditEpochRef.current !== epochBeforeFetch;
-              if (!hasUnpushed) {
-                const cloudUsers = data.users as UserAccount[];
-                const hasAdmin = cloudUsers.some((u) => u.role === 'admin');
-                candidateList = hasAdmin ? cloudUsers : [INITIAL_USERS[0], ...cloudUsers];
-                applyCloudSnapshot(data);
-                lastAppliedSignatureRef.current = getCloudSnapshotSignature(data);
-                found = matchUserInList(candidateList);
-              }
-            }
-          }
-        } catch {
-          // Offline / timeout — continue with local list
-        }
-      }
-    }
-
-    if (!found) {
-      const nameExists = candidateList.some((u) => normalizeArabic(u.fullName) === cleanName);
-      if (nameExists) {
-        return {
-          ok: false,
-          error: 'كلمة المرور غير صحيحة. يرجى التأكد من كلمة المرور والمحاولة مرة أخرى.',
-        };
-      }
-      return {
-        ok: false,
-        error: 'هذا الحساب غير مسجل في الموقع. تأكد من الاسم الثلاثي أو قم بتسجيل عضوية جديدة.',
-      };
-    }
-
-    if (found.approvalStatus === 'pending') {
-      return {
-        ok: false,
-        error:
-          'طلب تسجيلك ما زال قيد مراجعة مسؤولي الأسرة. يرجى الانتظار حتى قبول التسجيل في لوحة الخدام المسجلين.',
-      };
-    }
-
-    setCurrentUserId(found.id);
-    const tabs = getAllowedTabsForUser(found);
-    if (tabs.length > 0) setActiveTabState(tabs[0]);
-    pushToast(`أهلاً بك يا ${found.fullName} في منصة أسرة القديس أغسطينوس`, 'success');
-    return { ok: true };
-  };
-
-  const registerServant = (params: {
-    fullName: string;
-    phone: string;
-    gender: Gender;
-    password: string;
-  }) => {
-    const cleanName = params.fullName.replace(/\s+/g, ' ').trim();
-    const cleanPhone = params.phone.trim();
-    const cleanPassword = normalizePasswordForCompare(params.password);
-
-    if (cleanName.length < 3) {
-      return { ok: false as const, error: 'يرجى إدخال الاسم الثلاثي بشكل صحيح' };
-    }
-    if (cleanPhone.replace(/\D/g, '').length < 8) {
-      return { ok: false as const, error: 'يرجى إدخال رقم تليفون صحيح' };
-    }
-    if (cleanPassword.length < 3) {
-      return { ok: false as const, error: 'يجب أن تتكون كلمة المرور من 3 أحرف أو أرقام على الأقل' };
-    }
-    const normalized = normalizeArabic(cleanName);
-    if (users.some((u) => normalizeArabic(u.fullName) === normalized)) {
-      return {
-        ok: false as const,
-        error: 'هذا الاسم مسجل أو له طلب قيد المراجعة بالفعل.',
-      };
-    }
-
-    // Self-registered servants start as 'pending' with ZERO permissions until Admin approves & assigns them
-    const newServant: UserAccount = {
-      id: `srv-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
-      fullName: cleanName,
-      phone: cleanPhone,
-      gender: params.gender,
-      password: cleanPassword,
-      role: 'servant',
-      canTakeAttendance: false,
-      canDoVisitation: false,
-      approvalStatus: 'pending',
-      registeredAtUTC: new Date().toISOString(),
-    };
-
-    setUsers((prev) => [...prev, newServant]);
-    markLocalEdit();
-    return { ok: true as const };
-  };
-
-  const logout = () => {
-    setCurrentUserId(null);
-    pushToast('تم تسجيل الخروج بنجاح', 'info');
-  };
-
-  const addUser = (userData: Omit<UserAccount, 'id'>) => {
-    const cleanName = userData.fullName.replace(/\s+/g, ' ').trim();
-    const cleanPassword = normalizePasswordForCompare(userData.password);
-    const normalized = normalizeArabic(cleanName);
-    if (users.some((u) => normalizeArabic(u.fullName) === normalized)) {
-      return { ok: false as const, error: 'يوجد حساب مسجل بنفس الاسم بالفعل' };
-    }
-    const newUser: UserAccount = {
-      ...userData,
-      fullName: cleanName,
-      phone: userData.phone?.trim() ?? '',
-      birthDate: userData.birthDate?.trim() ?? '',
-      password: cleanPassword,
-      approvalStatus: 'approved',
-      registeredAtUTC: new Date().toISOString(),
-      id: `usr-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
-    };
-    setUsers((prev) => [...prev, newUser]);
-    markLocalEdit();
-    pushToast(`تم إضافة وتفعيل حساب ${newUser.fullName} بنجاح`, 'success');
-    return { ok: true as const };
-  };
-
-  const updateUser = (updated: UserAccount) => {
-    const cleanUpdated: UserAccount = {
-      ...updated,
-      fullName: updated.fullName.replace(/\s+/g, ' ').trim(),
-      phone: updated.phone?.trim() ?? '',
-      birthDate: updated.birthDate?.trim() ?? '',
-      password: normalizePasswordForCompare(updated.password),
-    };
-    setUsers((prev) => prev.map((u) => (u.id === cleanUpdated.id ? cleanUpdated : u)));
-    markLocalEdit();
-    pushToast(`تم تحديث بيانات وصلاحيات ${cleanUpdated.fullName}`, 'success');
-  };
-
-  const approveServantRegistration = (id: string) => {
-    const target = users.find((u) => u.id === id);
-    if (!target) return;
-    setUsers((prev) =>
-      prev.map((u) =>
-        u.id === id
-          ? {
-              ...u,
-              approvalStatus: 'approved',
-              canTakeAttendance: false,
-              canDoVisitation: false,
-            }
-          : u
-      )
-    );
-    markLocalEdit();
-    pushToast(
-      `تم قبول تسجيل ${target.fullName} وإضافته إلى الخدام المسجلين (يمكنك الآن منحه الصلاحيات)`,
-      'success'
-    );
-  };
-
-  const rejectServantRegistration = (id: string) => {
-    const target = users.find((u) => u.id === id);
-    setUsers((prev) => prev.filter((u) => u.id !== id));
-    markLocalEdit();
-    pushToast(
-      `تم رفض تسجيل ${target?.fullName ?? 'الخادم'} وحذف الطلب نهائياً`,
-      'info'
-    );
-  };
-
-  const deleteUser = (id: string) => {
-    if (id === currentUserId) {
-      pushToast('لا يمكن حذف الحساب النشط حالياً', 'warning');
-      return;
-    }
-    const target = users.find((u) => u.id === id);
-    if (target?.role === 'admin' && users.filter((u) => u.role === 'admin').length <= 1) {
-      pushToast('يجب الإبقاء على حساب مسؤول واحد على الأقل', 'warning');
-      return;
-    }
-    setUsers((prev) => prev.filter((u) => u.id !== id));
-    markLocalEdit();
-    pushToast('تم حذف الحساب بنجاح', 'info');
-  };
-
-  const addMember = (
-    memberData: Omit<Member, 'id' | 'isVisited'>
-  ): { ok: true } | { ok: false; error: string } => {
-    const cleanName = memberData.fullName.replace(/\s+/g, ' ').trim();
-    const cleanPhone = memberData.phone.trim();
-    const dup = findDuplicateMember(members, cleanName, cleanPhone);
-    if (dup) {
-      const error =
-        dup.duplicateType === 'name'
-          ? `المخدوم «${dup.existingMember.fullName}» مسجل بالفعل في قاعدة البيانات (لا يسمح بالتكرار)`
-          : `رقم التليفون مسجل بالفعل للمخدوم «${dup.existingMember.fullName}» في قاعدة البيانات (لا يسمح بالتكرار)`;
-      pushToast(error, 'warning');
-      return { ok: false, error };
-    }
-
-    const newMember: Member = {
-      ...memberData,
-      fullName: cleanName,
-      phone: cleanPhone,
-      birthDate: memberData.birthDate?.trim() ?? '',
-      stage: memberData.stage?.trim() ?? '',
-      id: `mem-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
-      isVisited: false,
-    };
-    setMembers((prev) => sortMembersAlphabetically([...prev, newMember]));
-    markLocalEdit();
-    pushToast(`تمت إضافة المخدوم ${newMember.fullName} بالترتيب الأبجدي في قاعدة البيانات`, 'success');
-    return { ok: true };
-  };
-
-  const updateMember = (updated: Member): { ok: true } | { ok: false; error: string } => {
-    const cleanName = updated.fullName.replace(/\s+/g, ' ').trim();
-    const cleanPhone = updated.phone.trim();
-    const dup = findDuplicateMember(members, cleanName, cleanPhone, updated.id);
-    if (dup) {
-      const error =
-        dup.duplicateType === 'name'
-          ? `المخدوم «${dup.existingMember.fullName}» مسجل بالفعل في قاعدة البيانات (لا يسمح بالتكرار)`
-          : `رقم التليفون مسجل بالفعل للمخدوم «${dup.existingMember.fullName}» في قاعدة البيانات (لا يسمح بالتكرار)`;
-      pushToast(error, 'warning');
-      return { ok: false, error };
-    }
-
-    const cleanUpdated: Member = {
-      ...updated,
-      fullName: cleanName,
-      phone: cleanPhone,
-      birthDate: updated.birthDate?.trim() ?? '',
-      stage: updated.stage?.trim() ?? '',
-    };
-    setMembers((prev) =>
-      sortMembersAlphabetically(prev.map((m) => (m.id === cleanUpdated.id ? cleanUpdated : m)))
-    );
-    markLocalEdit();
-    pushToast(`تم تحديث بيانات ${cleanUpdated.fullName}`, 'success');
-    return { ok: true };
-  };
-
-  const deleteMember = (id: string) => {
-    const found = members.find((m) => m.id === id);
-    setMembers((prev) => prev.filter((m) => m.id !== id));
-    setAttendanceRecords((prev) => prev.filter((r) => r.memberId !== id));
-    setVisitationAssignments((prev) => prev.filter((a) => a.memberId !== id));
-    setSpecialAssignments((prev) =>
-      prev
-        .map((assign) => ({
-          ...assign,
-          members: assign.members.filter((item) => item.memberId !== id),
-        }))
-        .map((assign) => ({ ...assign, assignedCount: assign.members.length }))
-        .filter((assign) => assign.members.length > 0)
-    );
-    setVisitHistory((prev) => prev.filter((log) => log.memberId !== id));
-    setConfidentialNotes((prev) => prev.filter((n) => n.memberId !== id));
-    markLocalEdit();
-    pushToast(`تم حذف ${found?.fullName ?? 'المخدوم'} وكافة سجلاته`, 'info');
-  };
-
-  const importMembersBulk = (rows: Omit<Member, 'id'>[], mode: 'merge' | 'replace'): number => {
-    if (rows.length === 0) return 0;
-    const now = Date.now();
-    if (mode === 'replace') {
-      const seenNames = new Set<string>();
-      const seenPhones = new Set<string>();
-      const deduped: Member[] = [];
-      rows.forEach((r, i) => {
-        const cleanName = r.fullName.replace(/\s+/g, ' ').trim();
-        const norm = normalizeArabic(cleanName);
-        if (!norm || seenNames.has(norm)) return;
-        const canonPhone = canonicalizePhoneForDuplicate(r.phone);
-        if (canonPhone && canonPhone.length >= 7 && seenPhones.has(canonPhone)) return;
-        seenNames.add(norm);
-        if (canonPhone && canonPhone.length >= 7) seenPhones.add(canonPhone);
-        deduped.push({
-          ...r,
-          fullName: cleanName,
-          id: `mem-imp-${now}-${i}`,
-        });
-      });
-      const fresh = sortMembersAlphabetically(deduped);
-      setMembers(fresh);
-      setAttendanceRecords([]);
-      setVisitationAssignments([]);
-      markLocalEdit();
-      pushToast(`تم استبدال قاعدة البيانات واستيراد ${fresh.length} مخدوم بدون تكرار بنجاح`, 'success');
-      return fresh.length;
-    }
-
-    const existingNames = new Set(members.map((m) => normalizeArabic(m.fullName)));
-    const existingPhones = new Set(
-      members
-        .map((m) => canonicalizePhoneForDuplicate(m.phone))
-        .filter((p) => p.length >= 7)
-    );
-    const additions: Member[] = [];
-    rows.forEach((r, i) => {
-      const cleanName = r.fullName.replace(/\s+/g, ' ').trim();
-      const norm = normalizeArabic(cleanName);
-      if (!norm || existingNames.has(norm)) return;
-      const canonPhone = canonicalizePhoneForDuplicate(r.phone);
-      if (canonPhone && canonPhone.length >= 7 && existingPhones.has(canonPhone)) return;
-      existingNames.add(norm);
-      if (canonPhone && canonPhone.length >= 7) existingPhones.add(canonPhone);
-      additions.push({ ...r, fullName: cleanName, id: `mem-imp-${now}-${i}` });
-    });
-    if (additions.length > 0) {
-      setMembers((prev) => sortMembersAlphabetically([...prev, ...additions]));
-      markLocalEdit();
-      pushToast(`تم استيراد ${additions.length} مخدوم جديد بدون تكرار بنجاح`, 'success');
-    } else {
-      pushToast('جميع الأسماء أو أرقام التليفونات في الملف مسجلة بالفعل في قاعدة البيانات', 'info');
-    }
-    return additions.length;
-  };
-
-  const toggleAttendance = (memberId: string, dateUTC: string): boolean => {
-    if (!currentUser) return false;
-    const member = members.find((m) => m.id === memberId);
-    const res = toggleMemberAttendance(attendanceRecords, memberId, dateUTC, currentUser);
-    setAttendanceRecords(res.nextRecords);
-    markLocalEdit();
-    if (res.added) {
-      pushToast(`تم تسجيل حضور ${member?.fullName ?? ''}`, 'success');
-    } else {
-      pushToast(`تم إلغاء تسجيل حضور ${member?.fullName ?? ''}`, 'info');
-    }
-    return res.added;
-  };
-
-  const quickManualCheckIn = (
-    rawName: string,
-    dateUTC: string
-  ): {
-    status: 'checked_in' | 'added_and_checked_in' | 'already_present' | 'invalid';
-    memberName: string;
-  } => {
-    const cleanName = rawName.replace(/\s+/g, ' ').trim();
-    if (!currentUser || cleanName.length < 2) {
-      pushToast('يرجى كتابة اسم المخدوم بشكل صحيح أولاً', 'warning');
-      return { status: 'invalid', memberName: cleanName };
-    }
-
-    const norm = normalizeArabic(cleanName);
-    const scopedMembers =
-      currentUser.role === 'admin'
-        ? members
-        : members.filter((m) => m.gender === currentUser.gender);
-
-    const matched = scopedMembers.find((m) => normalizeArabic(m.fullName) === norm);
-
-    if (matched) {
-      const already = attendanceRecords.some(
-        (r) => r.memberId === matched.id && r.dateUTC === dateUTC
-      );
-      if (already) {
-        pushToast(`المخدوم ${matched.fullName} مسجل حضوره بالفعل بتاريخ ${dateUTC}`, 'info');
-        return { status: 'already_present', memberName: matched.fullName };
-      }
-      const newRec: AttendanceRecord = {
-        id: `att-man-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
-        memberId: matched.id,
-        dateUTC,
-        timestampUTC: new Date().toISOString(),
-        recordedById: currentUser.id,
-        recordedByName: currentUser.fullName,
-      };
-      setAttendanceRecords((prev) => [newRec, ...prev]);
-      markLocalEdit();
-      pushToast(`تم تسجيل حضور ${matched.fullName} بنجاح ✅`, 'success');
-      return { status: 'checked_in', memberName: matched.fullName };
-    }
-
-    // Prevent duplicating a member that already exists in another sector
-    const existsInOtherSector = members.find((m) => normalizeArabic(m.fullName) === norm);
-    if (existsInOtherSector) {
-      pushToast(
-        `المخدوم «${existsInOtherSector.fullName}» مسجل بالفعل في قطاع ${
-          existsInOtherSector.gender === 'male' ? 'الشباب' : 'الشابات'
-        }`,
-        'warning'
-      );
-      return { status: 'invalid', memberName: cleanName };
-    }
-
-    // New visitor/guest not yet in database — add & check in immediately
-    const inferredGender: Gender =
-      currentUser.role === 'admin'
-        ? normalizeImportedGender('', cleanName)
-        : currentUser.gender;
-
-    const newMember: Member = {
-      id: `mem-quick-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
-      fullName: cleanName,
-      phone: '—',
-      birthDate: '',
-      gender: inferredGender,
-      stage: 'تسجيل يدوي / ضيف',
-      isVisited: false,
-    };
-    const newRec: AttendanceRecord = {
-      id: `att-man-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
-      memberId: newMember.id,
-      dateUTC,
-      timestampUTC: new Date().toISOString(),
-      recordedById: currentUser.id,
-      recordedByName: currentUser.fullName,
-    };
-
-    setMembers((prev) => sortMembersAlphabetically([...prev, newMember]));
-    setAttendanceRecords((prev) => [newRec, ...prev]);
-    markLocalEdit();
-    pushToast(`تمت إضافة وتسجيل حضور ${cleanName} في كشف اليوم بنجاح ✅`, 'success');
-    return { status: 'added_and_checked_in', memberName: cleanName };
-  };
-
-  const deleteAttendanceRecord = (recordId: string) => {
-    setAttendanceRecords((prev) => prev.filter((r) => r.id !== recordId));
-    markLocalEdit();
-    pushToast('تم حذف سجل الحضور وإعادة احتساب الإحصائيات', 'info');
-  };
-
-  const importAttendanceHits = (
-    hits: ParsedAttendanceHit[]
-  ): { addedCount: number; datesCount: number; newMembersCount: number } => {
-    if (hits.length === 0) {
-      return { addedCount: 0, datesCount: 0, newMembersCount: 0 };
-    }
-
-    const now = Date.now();
-    const actorId = currentUser?.id ?? 'adm-1';
-    const actorName = currentUser?.fullName ?? 'admin';
-
-    const memberByNormName = new Map<string, Member>();
-    for (const m of members) {
-      const norm = normalizeArabic(m.fullName);
-      if (norm && !memberByNormName.has(norm)) {
-        memberByNormName.set(norm, m);
-      }
-    }
-
-    const existingKeys = new Set<string>(
-      attendanceRecords.map((r) => `${r.memberId}::${r.dateUTC}`)
-    );
-
-    const newMembers: Member[] = [];
-    const newRecords: AttendanceRecord[] = [];
-    const importedDates = new Set<string>();
-
-    hits.forEach((hit, idx) => {
-      const cleanName = hit.memberName.replace(/\s+/g, ' ').trim();
-      const normName = normalizeArabic(cleanName);
-      if (!normName || !/^\d{4}-\d{2}-\d{2}$/.test(hit.dateUTC)) return;
-
-      let member = memberByNormName.get(normName);
-      if (!member) {
-        member = {
-          id: `mem-att-${now}-${newMembers.length}`,
-          fullName: cleanName,
-          phone: '—',
-          birthDate: '',
-          gender: normalizeImportedGender('', cleanName),
-          stage: '',
-          isVisited: false,
-        };
-        memberByNormName.set(normName, member);
-        newMembers.push(member);
-      }
-
-      const key = `${member.id}::${hit.dateUTC}`;
-      if (!existingKeys.has(key)) {
-        existingKeys.add(key);
-        importedDates.add(hit.dateUTC);
-        newRecords.push({
-          id: `att-imp-${now}-${idx}`,
-          memberId: member.id,
-          dateUTC: hit.dateUTC,
-          timestampUTC: `${hit.dateUTC}T17:00:00.000Z`,
-          recordedById: actorId,
-          recordedByName: actorName,
-        });
-      }
-    });
-
-    if (newMembers.length > 0) {
-      setMembers((prev) => sortMembersAlphabetically([...prev, ...newMembers]));
-    }
-    if (newRecords.length > 0) {
-      setAttendanceRecords((prev) => [...newRecords, ...prev]);
-      markLocalEdit();
-      const extraMembersNote =
-        newMembers.length > 0 ? ` وإضافة ${newMembers.length} مخدوم جديد` : '';
-      pushToast(
-        `تم استيراد ${newRecords.length} تسجيل حضور (✔) في ${importedDates.size} تاريخ بنجاح${extraMembersNote}`,
-        'success'
-      );
-    } else {
-      if (newMembers.length > 0) markLocalEdit();
-      pushToast('جميع علامات الحضور (✔) في الملف مسجلة بالفعل بنفس التواريخ', 'info');
-    }
-
-    return {
-      addedCount: newRecords.length,
-      datesCount: importedDates.size,
-      newMembersCount: newMembers.length,
-    };
-  };
-
-  const runAutoDistribution = (params: {
-    targetGender: Gender;
-    countPerServant?: number | null;
-    periodType: AssignmentPeriodType;
-    startDate?: string;
-    endDate?: string;
-  }): number => {
-    const result = autoDistributeVisitation({
-      members,
-      users,
-      existingAssignments: visitationAssignments,
-      targetGender: params.targetGender,
-      countPerServant: params.countPerServant,
-      periodType: params.periodType,
-      startDate: params.startDate,
-      endDate: params.endDate,
-    });
-
-    if (result.eligibleServantsCount === 0) {
-      pushToast(
-        `لا يوجد خدام لديهم صلاحية الافتقاد في قطاع ${
-          params.targetGender === 'male' ? 'الشباب' : 'الشابات'
-        }`,
-        'warning'
-      );
-      return 0;
-    }
-
-    if (result.assignedCount === 0) {
-      pushToast('لا يوجد مخدومون غير مفتقدين وغير معيّنين متاحين للتوزيع حالياً', 'info');
-      return 0;
-    }
-
-    setVisitationAssignments((prev) => [...result.newAssignments, ...prev]);
-    const assignedMap = new Map(result.newAssignments.map((a) => [a.memberId, a.servantId]));
-    setMembers((prev) =>
-      prev.map((m) =>
-        assignedMap.has(m.id) ? { ...m, responsibleServantId: assignedMap.get(m.id) } : m
-      )
-    );
-    markLocalEdit();
-
-    pushToast(
-      `تم التوزيع العشوائي بنجاح لعدد ${result.assignedCount} مخدوم بدون أي تكرار`,
-      'success'
-    );
-    return result.assignedCount;
-  };
-
-  const runManualAssignment = (params: {
-    servantId: string;
-    memberIds: string[];
-    periodType: AssignmentPeriodType;
-    startDate?: string;
-    endDate?: string;
-  }): number => {
-    const servant = users.find((u) => u.id === params.servantId);
-    if (!servant) return 0;
-
-    const activeIds = new Set(
-      visitationAssignments.filter((a) => !a.completed).map((a) => a.memberId)
-    );
-    const eligibleMembers = members.filter(
-      (m) =>
-        params.memberIds.includes(m.id) &&
-        m.gender === servant.gender &&
-        !m.isVisited &&
-        !activeIds.has(m.id)
-    );
-
-    if (eligibleMembers.length === 0) {
-      pushToast('لم يتم العثور على مخدومين غير مفتقدين صالحين للتوزيع اليدوي', 'warning');
-      return 0;
-    }
-
-    const nowISO = new Date().toISOString();
-    const created: VisitationAssignment[] = eligibleMembers.map((m, i) => ({
-      id: `asg-man-${Date.now()}-${i}`,
-      memberId: m.id,
-      servantId: servant.id,
-      servantName: servant.fullName,
-      gender: servant.gender,
-      periodType: params.periodType,
-      startDate: params.periodType === 'fixed' ? params.startDate : undefined,
-      endDate: params.periodType === 'fixed' ? params.endDate : undefined,
-      assignedAtUTC: nowISO,
-      completed: false,
-    }));
-
-    setVisitationAssignments((prev) => [...created, ...prev]);
-    const memberSet = new Set(eligibleMembers.map((m) => m.id));
-    setMembers((prev) =>
-      prev.map((m) => (memberSet.has(m.id) ? { ...m, responsibleServantId: servant.id } : m))
-    );
-    markLocalEdit();
-    pushToast(
-      `تم إسناد ${created.length} مخدوم إلى ${servant.fullName} بنجاح`,
-      'success'
-    );
-    return created.length;
-  };
-
-  const setVisitationMode = (mode: VisitationMode) => {
-    if (currentUser?.role !== 'admin') return;
-    setVisitationModeState(mode);
-    markLocalEdit();
-    pushToast(
-      mode === 'general'
-        ? 'تم تفعيل نظام الافتقاد العام للمسؤولين وجميع الخدام'
-        : 'تم تفعيل نظام الافتقاد الخاص والتكليفات للمسؤولين وجميع الخدام',
-      'info'
-    );
-  };
-
-  const toggleGeneralVisit = (memberId: string) => {
-    if (!currentUser) return;
-    const member = members.find((m) => m.id === memberId);
-    if (!member) return;
-
-    const nextState = !member.isVisited;
-    const nowDate = new Date();
-    const nowISO = nowDate.toISOString();
-    const dateStr = getCurrentEgyptDate(nowDate);
-
-    setMembers((prev) =>
-      prev.map((m) =>
-        m.id === memberId
-          ? {
-              ...m,
-              isVisited: nextState,
-              visitedAtUTC: nextState ? nowISO : undefined,
-              visitedByServantId: nextState ? currentUser.id : undefined,
-              visitedByServantName: nextState ? currentUser.fullName : undefined,
-            }
-          : m
-      )
-    );
-
-    if (nextState) {
-      const logEntry: VisitLog = {
-        id: `vlog-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
-        memberId: member.id,
-        memberName: member.fullName,
-        servantName: currentUser.fullName,
-        mode: 'general',
-        visitDate: dateStr,
-        timestampUTC: nowISO,
-      };
-      setVisitHistory((prev) => [logEntry, ...prev]);
-      markLocalEdit();
-      pushToast(`تم تسجيل افتقاد ${member.fullName} بنجاح ✅`, 'success');
-    } else {
-      setVisitHistory((prev) =>
-        prev.filter(
-          (log) =>
-            !(
-              log.memberId === member.id &&
-              log.mode === 'general' &&
-              log.visitDate === dateStr
-            )
-        )
-      );
-      markLocalEdit();
-      pushToast(`تم إلغاء حالة افتقاد ${member.fullName}`, 'info');
-    }
-  };
-
-  const createSpecialAssignment = (params: {
-    servantName: string;
-    servantId?: string;
-    gender: Gender;
-    count: number;
-    durationDays: number;
-    manualMemberIds?: string[];
-  }): number => {
-    const cleanServantName = params.servantName.trim();
-    if (!cleanServantName) {
-      pushToast('يرجى إدخال اسم الخادم المكلف أولاً', 'warning');
-      return 0;
-    }
-
-    const matchedUser =
-      (params.servantId ? users.find((u) => u.id === params.servantId) : undefined) ??
-      users.find((u) => normalizeArabic(u.fullName) === normalizeArabic(cleanServantName));
-
-    const selected = selectMembersForSpecialAssignment({
-      members,
-      existingSpecialAssignments: specialAssignments,
-      gender: params.gender,
-      count: Math.max(1, params.count),
-      manualMemberIds: params.manualMemberIds,
-    });
-
-    if (selected.length === 0) {
-      pushToast(
-        `لا يوجد مخدومون غير مفتقدين متاحون في قطاع ${
-          params.gender === 'male' ? 'الشباب' : 'الشابات'
-        }`,
-        'warning'
-      );
-      return 0;
-    }
-
-    const nowDate = new Date();
-    const nowISO = nowDate.toISOString();
-    const newAssignment: SpecialVisitationAssignment = {
-      id: `sp-asg-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
-      servantId: matchedUser?.id,
-      servantName: matchedUser?.fullName ?? cleanServantName,
-      gender: params.gender,
-      assignedCount: selected.length,
-      durationDays: Math.max(1, params.durationDays),
-      startDate: getCurrentEgyptDate(nowDate),
-      createdAtUTC: nowISO,
-      members: selected.map((m) => ({
-        memberId: m.id,
-        memberName: m.fullName,
-        phone: m.phone,
-        isVisited: false,
-      })),
-    };
-
-    setSpecialAssignments((prev) => [newAssignment, ...prev]);
-    markLocalEdit();
-    pushToast(
-      `تم توليد تكليف الافتقاد الخاص للخادم ${newAssignment.servantName} (${selected.length} مخدومين) بنجاح ✅`,
-      'success'
-    );
-    return selected.length;
-  };
-
-  const toggleSpecialMemberVisit = (assignmentId: string, memberId: string) => {
-    if (!currentUser) return;
-    const assign = specialAssignments.find((a) => a.id === assignmentId);
-    if (!assign) return;
-    const targetItem = assign.members.find((m) => m.memberId === memberId);
-    if (!targetItem) return;
-
-    const nextState = !targetItem.isVisited;
-    const nowDate = new Date();
-    const nowISO = nowDate.toISOString();
-    const dateStr = getCurrentEgyptDate(nowDate);
-    const actorName =
-      currentUser.role === 'servant' ? currentUser.fullName : assign.servantName;
-
-    setSpecialAssignments((prev) =>
-      prev.map((a) => {
-        if (a.id !== assignmentId) return a;
-        return {
-          ...a,
-          members: a.members.map((item) =>
-            item.memberId === memberId
-              ? {
-                  ...item,
-                  isVisited: nextState,
-                  visitedBy: nextState ? actorName : undefined,
-                  visitTimestampUTC: nextState ? nowISO : undefined,
-                }
-              : item
-          ),
-        };
-      })
-    );
-
-    if (nextState) {
-      // Also reflect visitation in global member state & master live visit log
-      setMembers((prev) =>
-        prev.map((m) =>
-          m.id === memberId
-            ? {
-                ...m,
-                isVisited: true,
-                visitedAtUTC: nowISO,
-                visitedByServantId: assign.servantId ?? currentUser.id,
-                visitedByServantName: actorName,
-              }
-            : m
-        )
-      );
-      const logEntry: VisitLog = {
-        id: `vlog-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
-        memberId: targetItem.memberId,
-        memberName: targetItem.memberName,
-        servantName: actorName,
-        mode: 'special',
-        visitDate: dateStr,
-        timestampUTC: nowISO,
-        assignmentId,
-      };
-      setVisitHistory((prev) => [logEntry, ...prev]);
-      markLocalEdit();
-      pushToast(`تم تأكيد افتقاد ${targetItem.memberName} ضمن التكليف الخاص ✅`, 'success');
-    } else {
-      setVisitHistory((prev) =>
-        prev.filter(
-          (log) =>
-            !(
-              log.memberId === targetItem.memberId &&
-              log.mode === 'special' &&
-              log.assignmentId === assignmentId
-            )
-        )
-      );
-      markLocalEdit();
-      pushToast(`تم إلغاء تأكيد افتقاد ${targetItem.memberName} في التكليف الخاص`, 'info');
-    }
-  };
-
-  const deleteSpecialAssignment = (assignmentId: string) => {
-    setSpecialAssignments((prev) => prev.filter((a) => a.id !== assignmentId));
-    markLocalEdit();
-    pushToast('تم حذف التكليف الخاص بنجاح', 'info');
-  };
-
-  const markMemberVisited = (memberId: string, assignmentId?: string) => {
-    if (!currentUser) return;
-    const nowDate = new Date();
-    const nowISO = nowDate.toISOString();
-    const dateStr = getCurrentEgyptDate(nowDate);
-    const member = members.find((m) => m.id === memberId);
-
-    setMembers((prev) =>
-      prev.map((m) =>
-        m.id === memberId
-          ? {
-              ...m,
-              isVisited: true,
-              visitedAtUTC: nowISO,
-              visitedByServantId: currentUser.id,
-              visitedByServantName: currentUser.fullName,
-            }
-          : m
-      )
-    );
-
-    setVisitationAssignments((prev) =>
-      prev.map((a) =>
-        a.memberId === memberId || (assignmentId && a.id === assignmentId)
-          ? { ...a, completed: true, completedAtUTC: nowISO }
-          : a
-      )
-    );
-
-    if (member) {
-      const logEntry: VisitLog = {
-        id: `vlog-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
-        memberId: member.id,
-        memberName: member.fullName,
-        servantName: currentUser.fullName,
-        mode: 'general',
-        visitDate: dateStr,
-        timestampUTC: nowISO,
-      };
-      setVisitHistory((prev) => [logEntry, ...prev]);
-    }
-
-    markLocalEdit();
-    pushToast(`تم تأكيد افتقاد ${member?.fullName ?? ''} بنجاح ✅`, 'success');
-  };
-
-  const reopenMemberVisitation = (memberId: string) => {
-    const member = members.find((m) => m.id === memberId);
-    setMembers((prev) =>
-      prev.map((m) =>
-        m.id === memberId
-          ? {
-              ...m,
-              isVisited: false,
-              visitedAtUTC: undefined,
-              visitedByServantId: undefined,
-              visitedByServantName: undefined,
-            }
-          : m
-      )
-    );
-    markLocalEdit();
-    pushToast(`تمت إعادة ${member?.fullName ?? ''} إلى قائمة غير المفتقدين`, 'info');
-  };
-
-  const startNewVisitationCycle = () => {
-    setMembers((prev) => resetVisitationCycle(prev));
-    setVisitationAssignments([]);
-    setSpecialAssignments([]);
-    markLocalEdit();
-    pushToast('تم بدء دورة افتقاد جديدة وإعادة تعيين جميع الحالات والتكليفات بنجاح', 'success');
-  };
-
-  const submitConfidentialNote = (
-    memberId: string,
-    category: 'visitation' | 'attendance',
-    text: string
-  ): boolean => {
-    if (!currentUser || !text.trim()) return false;
-    const note: ConfidentialNote = {
-      id: `note-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
-      memberId,
-      servantId: currentUser.id,
-      servantName: currentUser.fullName,
-      category,
-      text: text.trim(),
-      timestampUTC: new Date().toISOString(),
-      reviewedByAdmin: false,
-    };
-    setConfidentialNotes((prev) => [note, ...prev]);
-    markLocalEdit();
-    pushToast('تم إرسال الملاحظة للمسؤولين بنجاح', 'success');
-    return true;
-  };
-
-  const toggleNoteReviewed = (noteId: string) => {
-    setConfidentialNotes((prev) =>
-      prev.map((n) => (n.id === noteId ? { ...n, reviewedByAdmin: !n.reviewedByAdmin } : n))
-    );
-    markLocalEdit();
-  };
-
-  const updateCloudSync = (cfg: Partial<CloudSyncConfig>) => {
-    setCloudSync((prev) => ({ ...prev, ...cfg }));
-  };
 
   const applyCloudSnapshot = useCallback((data: Record<string, unknown>) => {
     const current = latestPayloadRef.current;
@@ -1380,39 +555,66 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       const cloudUsers = data.users as UserAccount[];
       const hasAdmin = cloudUsers.some((u) => u.role === 'admin');
       const nextUsers = hasAdmin ? cloudUsers : [INITIAL_USERS[0], ...cloudUsers];
-      if (JSON.stringify(nextUsers) !== JSON.stringify(current.users)) {
+      if (
+        getUsersCollectionSignature(nextUsers as unknown as Record<string, unknown>[]) !==
+        getUsersCollectionSignature(current.users as unknown as Record<string, unknown>[])
+      ) {
         setUsers(nextUsers);
       }
     }
     if (Array.isArray(data.members) && data.members.length > 0) {
       const nextMembers = sortMembersAlphabetically(data.members as Member[]);
-      if (JSON.stringify(nextMembers) !== JSON.stringify(current.members)) {
+      if (
+        getMembersCollectionSignature(nextMembers as unknown as Record<string, unknown>[]) !==
+        getMembersCollectionSignature(current.members as unknown as Record<string, unknown>[])
+      ) {
         setMembers(nextMembers);
       }
     }
     if (Array.isArray(data.attendanceRecords)) {
-      if (JSON.stringify(data.attendanceRecords) !== JSON.stringify(current.attendanceRecords)) {
-        setAttendanceRecords(data.attendanceRecords as AttendanceRecord[]);
+      const nextAtt = data.attendanceRecords as AttendanceRecord[];
+      if (
+        getAttendanceCollectionSignature(nextAtt as unknown as Record<string, unknown>[]) !==
+        getAttendanceCollectionSignature(
+          current.attendanceRecords as unknown as Record<string, unknown>[]
+        )
+      ) {
+        setAttendanceRecords(nextAtt);
       }
     }
     if (Array.isArray(data.visitationAssignments)) {
+      const nextAsg = data.visitationAssignments as VisitationAssignment[];
+      const asgFields = ['id', 'memberId', 'servantId', 'completed', 'completedAtUTC'];
       if (
-        JSON.stringify(data.visitationAssignments) !==
-        JSON.stringify(current.visitationAssignments)
+        getSimpleCollectionSignature(nextAsg as unknown as Record<string, unknown>[], asgFields) !==
+        getSimpleCollectionSignature(
+          current.visitationAssignments as unknown as Record<string, unknown>[],
+          asgFields
+        )
       ) {
-        setVisitationAssignments(data.visitationAssignments as VisitationAssignment[]);
+        setVisitationAssignments(nextAsg);
       }
     }
     if (Array.isArray(data.specialAssignments)) {
+      const nextSp = data.specialAssignments as SpecialVisitationAssignment[];
       if (
-        JSON.stringify(data.specialAssignments) !== JSON.stringify(current.specialAssignments)
+        getSpecialAssignmentsSignature(nextSp) !==
+        getSpecialAssignmentsSignature(current.specialAssignments)
       ) {
-        setSpecialAssignments(data.specialAssignments as SpecialVisitationAssignment[]);
+        setSpecialAssignments(nextSp);
       }
     }
     if (Array.isArray(data.visitHistory)) {
-      if (JSON.stringify(data.visitHistory) !== JSON.stringify(current.visitHistory)) {
-        setVisitHistory(data.visitHistory as VisitLog[]);
+      const nextVH = data.visitHistory as VisitLog[];
+      const vhFields = ['id', 'memberId', 'servantName', 'mode', 'visitDate', 'timestampUTC'];
+      if (
+        getSimpleCollectionSignature(nextVH as unknown as Record<string, unknown>[], vhFields) !==
+        getSimpleCollectionSignature(
+          current.visitHistory as unknown as Record<string, unknown>[],
+          vhFields
+        )
+      ) {
+        setVisitHistory(nextVH);
       }
     }
     if (
@@ -1422,13 +624,1106 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       setVisitationModeState(data.visitationMode);
     }
     if (Array.isArray(data.confidentialNotes)) {
-      if (JSON.stringify(data.confidentialNotes) !== JSON.stringify(current.confidentialNotes)) {
-        setConfidentialNotes(data.confidentialNotes as ConfidentialNote[]);
+      const nextNotes = data.confidentialNotes as ConfidentialNote[];
+      const noteFields = ['id', 'memberId', 'servantId', 'text', 'timestampUTC', 'reviewedByAdmin'];
+      if (
+        getSimpleCollectionSignature(
+          nextNotes as unknown as Record<string, unknown>[],
+          noteFields
+        ) !==
+        getSimpleCollectionSignature(
+          current.confidentialNotes as unknown as Record<string, unknown>[],
+          noteFields
+        )
+      ) {
+        setConfidentialNotes(nextNotes);
       }
     }
   }, []);
 
-  // Keep a live ref to latest state snapshot synchronously so async pushes always send the freshest data
+  const login = useCallback(
+    async (
+      fullName: string,
+      password: string
+    ): Promise<{ ok: true } | { ok: false; error: string }> => {
+      const cleanName = normalizeArabic(fullName);
+      const cleanPassword = normalizePasswordForCompare(password);
+      if (!cleanName || !cleanPassword) {
+        return { ok: false, error: 'يرجى إدخال الاسم الثلاثي وكلمة المرور' };
+      }
+
+      const matchUserInList = (list: UserAccount[]) =>
+        list.find(
+          (u) =>
+            normalizeArabic(u.fullName) === cleanName &&
+            normalizePasswordForCompare(u.password) === cleanPassword
+        );
+
+      let candidateList = latestStateRef.current.users;
+      let found = matchUserInList(candidateList);
+
+      // If not found locally OR still pending, pull fresh users directly from Google Sheets
+      // so accounts just added or approved on another device work immediately —
+      // immune to cross-device clock skew while protecting unpushed local edits.
+      if (!found || found.approvalStatus === 'pending') {
+        const url = latestStateRef.current.cloudSync.webAppUrl.trim();
+        if (url && url.startsWith('https://') && url.includes('/exec')) {
+          try {
+            const epochBeforeFetch = localEditEpochRef.current;
+            const controller = new AbortController();
+            const timeoutId = window.setTimeout(() => controller.abort(), 6000);
+            const fetchUrl = buildCacheBustedCloudUrl(url, ++pollSeqRef.current);
+            const res = await fetch(fetchUrl, {
+              method: 'GET',
+              cache: 'no-store',
+              signal: controller.signal,
+            });
+            window.clearTimeout(timeoutId);
+            if (res.ok) {
+              const json = await res.json();
+              const data = extractCloudPayload(json);
+              if (data && Array.isArray(data.users) && data.users.length > 0) {
+                const hasUnpushed =
+                  localEditEpochRef.current > pushedEditEpochRef.current ||
+                  localEditEpochRef.current !== epochBeforeFetch;
+                if (!hasUnpushed) {
+                  const cloudUsers = data.users as UserAccount[];
+                  const hasAdmin = cloudUsers.some((u) => u.role === 'admin');
+                  candidateList = hasAdmin ? cloudUsers : [INITIAL_USERS[0], ...cloudUsers];
+                  applyCloudSnapshot(data);
+                  lastAppliedSignatureRef.current = getCloudSnapshotSignature(data);
+                  found = matchUserInList(candidateList);
+                }
+              }
+            }
+          } catch {
+            // Offline / timeout — continue with local list
+          }
+        }
+      }
+
+      if (!found) {
+        const nameExists = candidateList.some((u) => normalizeArabic(u.fullName) === cleanName);
+        if (nameExists) {
+          return {
+            ok: false,
+            error: 'كلمة المرور غير صحيحة. يرجى التأكد من كلمة المرور والمحاولة مرة أخرى.',
+          };
+        }
+        return {
+          ok: false,
+          error: 'هذا الحساب غير مسجل في الموقع. تأكد من الاسم الثلاثي أو قم بتسجيل عضوية جديدة.',
+        };
+      }
+
+      if (found.approvalStatus === 'pending') {
+        return {
+          ok: false,
+          error:
+            'طلب تسجيلك ما زال قيد مراجعة مسؤولي الأسرة. يرجى الانتظار حتى قبول التسجيل في لوحة الخدام المسجلين.',
+        };
+      }
+
+      setCurrentUserId(found.id);
+      const tabs = getAllowedTabsForUser(found);
+      if (tabs.length > 0) setActiveTabState(tabs[0]);
+      pushToast(`أهلاً بك يا ${found.fullName} في منصة أسرة القديس أغسطينوس`, 'success');
+      return { ok: true };
+    },
+    [applyCloudSnapshot, pushToast]
+  );
+
+  const registerServant = useCallback(
+    (params: { fullName: string; phone: string; gender: Gender; password: string }) => {
+      const cleanName = params.fullName.replace(/\s+/g, ' ').trim();
+      const cleanPhone = params.phone.trim();
+      const cleanPassword = normalizePasswordForCompare(params.password);
+
+      if (cleanName.length < 3) {
+        return { ok: false as const, error: 'يرجى إدخال الاسم الثلاثي بشكل صحيح' };
+      }
+      if (cleanPhone.replace(/\D/g, '').length < 8) {
+        return { ok: false as const, error: 'يرجى إدخال رقم تليفون صحيح' };
+      }
+      if (cleanPassword.length < 3) {
+        return { ok: false as const, error: 'يجب أن تتكون كلمة المرور من 3 أحرف أو أرقام على الأقل' };
+      }
+      const normalized = normalizeArabic(cleanName);
+      if (latestStateRef.current.users.some((u) => normalizeArabic(u.fullName) === normalized)) {
+        return {
+          ok: false as const,
+          error: 'هذا الاسم مسجل أو له طلب قيد المراجعة بالفعل.',
+        };
+      }
+
+      const newServant: UserAccount = {
+        id: `srv-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+        fullName: cleanName,
+        phone: cleanPhone,
+        gender: params.gender,
+        password: cleanPassword,
+        role: 'servant',
+        canTakeAttendance: false,
+        canViewTodayAttendance: false,
+        canDoVisitation: false,
+        canViewAbsenceTracking: false,
+        canViewBirthdays: false,
+        canViewAttendanceByDate: false,
+        canViewAttendanceArchive: false,
+        canViewMasterDatabase: false,
+        canAddMembers: false,
+        canEditMembers: false,
+        approvalStatus: 'pending',
+        registeredAtUTC: new Date().toISOString(),
+      };
+
+      setUsers((prev) => [...prev, newServant]);
+      markLocalEdit();
+      return { ok: true as const };
+    },
+    [markLocalEdit]
+  );
+
+  const logout = useCallback(() => {
+    setCurrentUserId(null);
+    pushToast('تم تسجيل الخروج بنجاح', 'info');
+  }, [pushToast]);
+
+  const addUser = useCallback(
+    (userData: Omit<UserAccount, 'id'>) => {
+      const cleanName = userData.fullName.replace(/\s+/g, ' ').trim();
+      const cleanPassword = normalizePasswordForCompare(userData.password);
+      const normalized = normalizeArabic(cleanName);
+      if (latestStateRef.current.users.some((u) => normalizeArabic(u.fullName) === normalized)) {
+        return { ok: false as const, error: 'يوجد حساب مسجل بنفس الاسم بالفعل' };
+      }
+      const newUser: UserAccount = {
+        ...userData,
+        fullName: cleanName,
+        phone: userData.phone?.trim() ?? '',
+        birthDate: userData.birthDate?.trim() ?? '',
+        password: cleanPassword,
+        approvalStatus: 'approved',
+        registeredAtUTC: new Date().toISOString(),
+        id: `usr-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+      };
+      setUsers((prev) => [...prev, newUser]);
+      markLocalEdit();
+      pushToast(`تم إضافة وتفعيل حساب ${newUser.fullName} بنجاح`, 'success');
+      return { ok: true as const };
+    },
+    [markLocalEdit, pushToast]
+  );
+
+  const updateUser = useCallback(
+    (updated: UserAccount) => {
+      const cleanUpdated: UserAccount = {
+        ...updated,
+        fullName: updated.fullName.replace(/\s+/g, ' ').trim(),
+        phone: updated.phone?.trim() ?? '',
+        birthDate: updated.birthDate?.trim() ?? '',
+        password: normalizePasswordForCompare(updated.password),
+      };
+      setUsers((prev) => prev.map((u) => (u.id === cleanUpdated.id ? cleanUpdated : u)));
+      markLocalEdit();
+      pushToast(`تم تحديث بيانات وصلاحيات ${cleanUpdated.fullName}`, 'success');
+    },
+    [markLocalEdit, pushToast]
+  );
+
+  const approveServantRegistration = useCallback(
+    (id: string) => {
+      const target = latestStateRef.current.users.find((u) => u.id === id);
+      if (!target) return;
+      setUsers((prev) =>
+        prev.map((u) =>
+          u.id === id
+            ? {
+                ...u,
+                approvalStatus: 'approved',
+                canTakeAttendance: false,
+                canViewTodayAttendance: false,
+                canDoVisitation: false,
+                canViewAbsenceTracking: false,
+                canViewBirthdays: false,
+                canViewAttendanceByDate: false,
+                canViewAttendanceArchive: false,
+                canViewMasterDatabase: false,
+                canAddMembers: false,
+                canEditMembers: false,
+              }
+            : u
+        )
+      );
+      markLocalEdit();
+      pushToast(
+        `تم قبول تسجيل ${target.fullName} وإضافته إلى الخدام المسجلين (يمكنك الآن منحه الصلاحيات)`,
+        'success'
+      );
+    },
+    [markLocalEdit, pushToast]
+  );
+
+  const rejectServantRegistration = useCallback(
+    (id: string) => {
+      const target = latestStateRef.current.users.find((u) => u.id === id);
+      setUsers((prev) => prev.filter((u) => u.id !== id));
+      markLocalEdit();
+      pushToast(`تم رفض تسجيل ${target?.fullName ?? 'الخادم'} وحذف الطلب نهائياً`, 'info');
+    },
+    [markLocalEdit, pushToast]
+  );
+
+  const deleteUser = useCallback(
+    (id: string) => {
+      const { currentUserId: activeUid, users: userList } = latestStateRef.current;
+      if (id === activeUid) {
+        pushToast('لا يمكن حذف الحساب النشط حالياً', 'warning');
+        return;
+      }
+      const target = userList.find((u) => u.id === id);
+      if (target?.role === 'admin' && userList.filter((u) => u.role === 'admin').length <= 1) {
+        pushToast('يجب الإبقاء على حساب مسؤول واحد على الأقل', 'warning');
+        return;
+      }
+      setUsers((prev) => prev.filter((u) => u.id !== id));
+      markLocalEdit();
+      pushToast('تم حذف الحساب بنجاح', 'info');
+    },
+    [markLocalEdit, pushToast]
+  );
+
+  const addMember = useCallback(
+    (memberData: Omit<Member, 'id' | 'isVisited'>): { ok: true } | { ok: false; error: string } => {
+      const { currentUser: cu, members: currentMembers } = latestStateRef.current;
+      if (cu && cu.role !== 'admin' && !cu.canAddMembers) {
+        const error = 'ليس لديك صلاحية إضافة مخدوم جديد حالياً';
+        pushToast(error, 'warning');
+        return { ok: false, error };
+      }
+      const cleanName = memberData.fullName.replace(/\s+/g, ' ').trim();
+      const cleanPhone = memberData.phone.trim();
+      const enforcedGender: Gender =
+        cu && cu.role !== 'admin' ? cu.gender : memberData.gender;
+      const dup = findDuplicateMember(currentMembers, cleanName, cleanPhone);
+      if (dup) {
+        const error =
+          dup.duplicateType === 'name'
+            ? `المخدوم «${dup.existingMember.fullName}» مسجل بالفعل في قاعدة البيانات (لا يسمح بالتكرار)`
+            : `رقم التليفون مسجل بالفعل للمخدوم «${dup.existingMember.fullName}» في قاعدة البيانات (لا يسمح بالتكرار)`;
+        pushToast(error, 'warning');
+        return { ok: false, error };
+      }
+
+      const newMember: Member = {
+        ...memberData,
+        gender: enforcedGender,
+        fullName: cleanName,
+        phone: cleanPhone,
+        birthDate: memberData.birthDate?.trim() ?? '',
+        stage: memberData.stage?.trim() ?? '',
+        id: `mem-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+        isVisited: false,
+      };
+      setMembers((prev) => sortMembersAlphabetically([...prev, newMember]));
+      markLocalEdit();
+      pushToast(`تمت إضافة المخدوم ${newMember.fullName} بالترتيب الأبجدي في قاعدة البيانات`, 'success');
+      return { ok: true };
+    },
+    [markLocalEdit, pushToast]
+  );
+
+  const updateMember = useCallback(
+    (updated: Member): { ok: true } | { ok: false; error: string } => {
+      const { currentUser: cu, members: currentMembers } = latestStateRef.current;
+      const existingTarget = currentMembers.find((m) => m.id === updated.id);
+      if (cu && cu.role !== 'admin') {
+        if (existingTarget && existingTarget.gender !== cu.gender) {
+          const error = 'يمكنك تعديل بيانات المخدومين من نفس القطاع فقط';
+          pushToast(error, 'warning');
+          return { ok: false, error };
+        }
+      }
+      const cleanName = updated.fullName.replace(/\s+/g, ' ').trim();
+      const cleanPhone = updated.phone.trim();
+      const enforcedGender: Gender =
+        cu && cu.role !== 'admin'
+          ? existingTarget?.gender ?? cu.gender
+          : updated.gender;
+      const dup = findDuplicateMember(currentMembers, cleanName, cleanPhone, updated.id);
+      if (dup) {
+        const error =
+          dup.duplicateType === 'name'
+            ? `المخدوم «${dup.existingMember.fullName}» مسجل بالفعل في قاعدة البيانات (لا يسمح بالتكرار)`
+            : `رقم التليفون مسجل بالفعل للمخدوم «${dup.existingMember.fullName}» في قاعدة البيانات (لا يسمح بالتكرار)`;
+        pushToast(error, 'warning');
+        return { ok: false, error };
+      }
+
+      const cleanUpdated: Member = {
+        ...updated,
+        gender: enforcedGender,
+        fullName: cleanName,
+        phone: cleanPhone,
+        birthDate: updated.birthDate?.trim() ?? '',
+        stage: updated.stage?.trim() ?? '',
+      };
+      setMembers((prev) =>
+        sortMembersAlphabetically(prev.map((m) => (m.id === cleanUpdated.id ? cleanUpdated : m)))
+      );
+      markLocalEdit();
+      pushToast(`تم تحديث بيانات ${cleanUpdated.fullName}`, 'success');
+      return { ok: true };
+    },
+    [markLocalEdit, pushToast]
+  );
+
+  const deleteMember = useCallback(
+    (id: string) => {
+      const found = latestStateRef.current.members.find((m) => m.id === id);
+      setMembers((prev) => prev.filter((m) => m.id !== id));
+      setAttendanceRecords((prev) => prev.filter((r) => r.memberId !== id));
+      setVisitationAssignments((prev) => prev.filter((a) => a.memberId !== id));
+      setSpecialAssignments((prev) =>
+        prev
+          .map((assign) => ({
+            ...assign,
+            members: assign.members.filter((item) => item.memberId !== id),
+          }))
+          .map((assign) => ({ ...assign, assignedCount: assign.members.length }))
+          .filter((assign) => assign.members.length > 0)
+      );
+      setVisitHistory((prev) => prev.filter((log) => log.memberId !== id));
+      setConfidentialNotes((prev) => prev.filter((n) => n.memberId !== id));
+      markLocalEdit();
+      pushToast(`تم حذف ${found?.fullName ?? 'المخدوم'} وكافة سجلاته`, 'info');
+    },
+    [markLocalEdit, pushToast]
+  );
+
+  const importMembersBulk = useCallback(
+    (rows: Omit<Member, 'id'>[], mode: 'merge' | 'replace'): number => {
+      if (rows.length === 0) return 0;
+      const now = Date.now();
+      if (mode === 'replace') {
+        const seenNames = new Set<string>();
+        const seenPhones = new Set<string>();
+        const deduped: Member[] = [];
+        rows.forEach((r, i) => {
+          const cleanName = r.fullName.replace(/\s+/g, ' ').trim();
+          const norm = normalizeArabic(cleanName);
+          if (!norm || seenNames.has(norm)) return;
+          const canonPhone = canonicalizePhoneForDuplicate(r.phone);
+          if (canonPhone && canonPhone.length >= 7 && seenPhones.has(canonPhone)) return;
+          seenNames.add(norm);
+          if (canonPhone && canonPhone.length >= 7) seenPhones.add(canonPhone);
+          deduped.push({
+            ...r,
+            fullName: cleanName,
+            id: `mem-imp-${now}-${i}`,
+          });
+        });
+        const fresh = sortMembersAlphabetically(deduped);
+        setMembers(fresh);
+        setAttendanceRecords([]);
+        setVisitationAssignments([]);
+        markLocalEdit();
+        pushToast(`تم استبدال قاعدة البيانات واستيراد ${fresh.length} مخدوم بدون تكرار بنجاح`, 'success');
+        return fresh.length;
+      }
+
+      const currentMembers = latestStateRef.current.members;
+      const existingNames = new Set(currentMembers.map((m) => normalizeArabic(m.fullName)));
+      const existingPhones = new Set(
+        currentMembers
+          .map((m) => canonicalizePhoneForDuplicate(m.phone))
+          .filter((p) => p.length >= 7)
+      );
+      const additions: Member[] = [];
+      rows.forEach((r, i) => {
+        const cleanName = r.fullName.replace(/\s+/g, ' ').trim();
+        const norm = normalizeArabic(cleanName);
+        if (!norm || existingNames.has(norm)) return;
+        const canonPhone = canonicalizePhoneForDuplicate(r.phone);
+        if (canonPhone && canonPhone.length >= 7 && existingPhones.has(canonPhone)) return;
+        existingNames.add(norm);
+        if (canonPhone && canonPhone.length >= 7) existingPhones.add(canonPhone);
+        additions.push({ ...r, fullName: cleanName, id: `mem-imp-${now}-${i}` });
+      });
+      if (additions.length > 0) {
+        setMembers((prev) => sortMembersAlphabetically([...prev, ...additions]));
+        markLocalEdit();
+        pushToast(`تم استيراد ${additions.length} مخدوم جديد بدون تكرار بنجاح`, 'success');
+      } else {
+        pushToast('جميع الأسماء أو أرقام التليفونات في الملف مسجلة بالفعل في قاعدة البيانات', 'info');
+      }
+      return additions.length;
+    },
+    [markLocalEdit, pushToast]
+  );
+
+  const toggleAttendance = useCallback(
+    (memberId: string, dateUTC: string): boolean => {
+      const { currentUser: cu, members: currentMembers, attendanceRecords: currentAtt } =
+        latestStateRef.current;
+      if (!cu) return false;
+      const member = currentMembers.find((m) => m.id === memberId);
+      const res = toggleMemberAttendance(currentAtt, memberId, dateUTC, cu);
+      setAttendanceRecords(res.nextRecords);
+      markLocalEdit();
+      if (res.added) {
+        pushToast(`تم تسجيل حضور ${member?.fullName ?? ''}`, 'success');
+      } else {
+        pushToast(`تم إلغاء تسجيل حضور ${member?.fullName ?? ''}`, 'info');
+      }
+      return res.added;
+    },
+    [markLocalEdit, pushToast]
+  );
+
+  const quickManualCheckIn = useCallback(
+    (
+      rawName: string,
+      dateUTC: string
+    ): {
+      status: 'checked_in' | 'added_and_checked_in' | 'already_present' | 'invalid';
+      memberName: string;
+    } => {
+      const { currentUser: cu, members: currentMembers, attendanceRecords: currentAtt } =
+        latestStateRef.current;
+      const cleanName = rawName.replace(/\s+/g, ' ').trim();
+      if (!cu || cleanName.length < 2) {
+        pushToast('يرجى كتابة اسم المخدوم بشكل صحيح أولاً', 'warning');
+        return { status: 'invalid', memberName: cleanName };
+      }
+
+      const norm = normalizeArabic(cleanName);
+      const scopedMembers =
+        cu.role === 'admin'
+          ? currentMembers
+          : currentMembers.filter((m) => m.gender === cu.gender);
+
+      const matched = scopedMembers.find((m) => normalizeArabic(m.fullName) === norm);
+
+      if (matched) {
+        const already = currentAtt.some(
+          (r) => r.memberId === matched.id && r.dateUTC === dateUTC
+        );
+        if (already) {
+          pushToast(`المخدوم ${matched.fullName} مسجل حضوره بالفعل بتاريخ ${dateUTC}`, 'info');
+          return { status: 'already_present', memberName: matched.fullName };
+        }
+        const newRec: AttendanceRecord = {
+          id: `att-man-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+          memberId: matched.id,
+          dateUTC,
+          timestampUTC: new Date().toISOString(),
+          recordedById: cu.id,
+          recordedByName: cu.fullName,
+        };
+        setAttendanceRecords((prev) => [newRec, ...prev]);
+        markLocalEdit();
+        pushToast(`تم تسجيل حضور ${matched.fullName} بنجاح ✅`, 'success');
+        return { status: 'checked_in', memberName: matched.fullName };
+      }
+
+      const existsInOtherSector = currentMembers.find(
+        (m) => normalizeArabic(m.fullName) === norm
+      );
+      if (existsInOtherSector) {
+        pushToast(
+          `المخدوم «${existsInOtherSector.fullName}» مسجل بالفعل في قطاع ${
+            existsInOtherSector.gender === 'male' ? 'الشباب' : 'الشابات'
+          }`,
+          'warning'
+        );
+        return { status: 'invalid', memberName: cleanName };
+      }
+
+      const inferredGender: Gender =
+        cu.role === 'admin' ? normalizeImportedGender('', cleanName) : cu.gender;
+
+      const newMember: Member = {
+        id: `mem-quick-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+        fullName: cleanName,
+        phone: '—',
+        birthDate: '',
+        gender: inferredGender,
+        stage: 'تسجيل يدوي / ضيف',
+        isVisited: false,
+      };
+      const newRec: AttendanceRecord = {
+        id: `att-man-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+        memberId: newMember.id,
+        dateUTC,
+        timestampUTC: new Date().toISOString(),
+        recordedById: cu.id,
+        recordedByName: cu.fullName,
+      };
+
+      setMembers((prev) => sortMembersAlphabetically([...prev, newMember]));
+      setAttendanceRecords((prev) => [newRec, ...prev]);
+      markLocalEdit();
+      pushToast(`تمت إضافة وتسجيل حضور ${cleanName} في كشف اليوم بنجاح ✅`, 'success');
+      return { status: 'added_and_checked_in', memberName: cleanName };
+    },
+    [markLocalEdit, pushToast]
+  );
+
+  const deleteAttendanceRecord = useCallback(
+    (recordId: string) => {
+      setAttendanceRecords((prev) => prev.filter((r) => r.id !== recordId));
+      markLocalEdit();
+      pushToast('تم حذف سجل الحضور وإعادة احتساب الإحصائيات', 'info');
+    },
+    [markLocalEdit, pushToast]
+  );
+
+  const importAttendanceHits = useCallback(
+    (hits: ParsedAttendanceHit[]): { addedCount: number; datesCount: number; newMembersCount: number } => {
+      if (hits.length === 0) {
+        return { addedCount: 0, datesCount: 0, newMembersCount: 0 };
+      }
+
+      const { currentUser: cu, members: currentMembers, attendanceRecords: currentAtt } =
+        latestStateRef.current;
+      const now = Date.now();
+      const actorId = cu?.id ?? 'adm-1';
+      const actorName = cu?.fullName ?? 'admin';
+
+      const memberByNormName = new Map<string, Member>();
+      for (const m of currentMembers) {
+        const norm = normalizeArabic(m.fullName);
+        if (norm && !memberByNormName.has(norm)) {
+          memberByNormName.set(norm, m);
+        }
+      }
+
+      const existingKeys = new Set<string>(
+        currentAtt.map((r) => `${r.memberId}::${r.dateUTC}`)
+      );
+
+      const newMembers: Member[] = [];
+      const newRecords: AttendanceRecord[] = [];
+      const importedDates = new Set<string>();
+
+      hits.forEach((hit, idx) => {
+        const cleanName = hit.memberName.replace(/\s+/g, ' ').trim();
+        const normName = normalizeArabic(cleanName);
+        if (!normName || !/^\d{4}-\d{2}-\d{2}$/.test(hit.dateUTC)) return;
+
+        let member = memberByNormName.get(normName);
+        if (!member) {
+          member = {
+            id: `mem-att-${now}-${newMembers.length}`,
+            fullName: cleanName,
+            phone: '—',
+            birthDate: '',
+            gender: normalizeImportedGender('', cleanName),
+            stage: '',
+            isVisited: false,
+          };
+          memberByNormName.set(normName, member);
+          newMembers.push(member);
+        }
+
+        const key = `${member.id}::${hit.dateUTC}`;
+        if (!existingKeys.has(key)) {
+          existingKeys.add(key);
+          importedDates.add(hit.dateUTC);
+          newRecords.push({
+            id: `att-imp-${now}-${idx}`,
+            memberId: member.id,
+            dateUTC: hit.dateUTC,
+            timestampUTC: `${hit.dateUTC}T17:00:00.000Z`,
+            recordedById: actorId,
+            recordedByName: actorName,
+          });
+        }
+      });
+
+      if (newMembers.length > 0) {
+        setMembers((prev) => sortMembersAlphabetically([...prev, ...newMembers]));
+      }
+      if (newRecords.length > 0) {
+        setAttendanceRecords((prev) => [...newRecords, ...prev]);
+        markLocalEdit();
+        const extraMembersNote =
+          newMembers.length > 0 ? ` وإضافة ${newMembers.length} مخدوم جديد` : '';
+        pushToast(
+          `تم استيراد ${newRecords.length} تسجيل حضور (✔) في ${importedDates.size} تاريخ بنجاح${extraMembersNote}`,
+          'success'
+        );
+      } else {
+        if (newMembers.length > 0) markLocalEdit();
+        pushToast('جميع علامات الحضور (✔) في الملف مسجلة بالفعل بنفس التواريخ', 'info');
+      }
+
+      return {
+        addedCount: newRecords.length,
+        datesCount: importedDates.size,
+        newMembersCount: newMembers.length,
+      };
+    },
+    [markLocalEdit, pushToast]
+  );
+
+  const runAutoDistribution = useCallback(
+    (params: {
+      targetGender: Gender;
+      countPerServant?: number | null;
+      periodType: AssignmentPeriodType;
+      startDate?: string;
+      endDate?: string;
+    }): number => {
+      const { members: currentMembers, users: currentUsers, visitationAssignments: currentAsg } =
+        latestStateRef.current;
+      const result = autoDistributeVisitation({
+        members: currentMembers,
+        users: currentUsers,
+        existingAssignments: currentAsg,
+        targetGender: params.targetGender,
+        countPerServant: params.countPerServant,
+        periodType: params.periodType,
+        startDate: params.startDate,
+        endDate: params.endDate,
+      });
+
+      if (result.eligibleServantsCount === 0) {
+        pushToast(
+          `لا يوجد خدام لديهم صلاحية الافتقاد في قطاع ${
+            params.targetGender === 'male' ? 'الشباب' : 'الشابات'
+          }`,
+          'warning'
+        );
+        return 0;
+      }
+
+      if (result.assignedCount === 0) {
+        pushToast('لا يوجد مخدومون غير مفتقدين وغير معيّنين متاحين للتوزيع حالياً', 'info');
+        return 0;
+      }
+
+      setVisitationAssignments((prev) => [...result.newAssignments, ...prev]);
+      const assignedMap = new Map(result.newAssignments.map((a) => [a.memberId, a.servantId]));
+      setMembers((prev) =>
+        prev.map((m) =>
+          assignedMap.has(m.id) ? { ...m, responsibleServantId: assignedMap.get(m.id) } : m
+        )
+      );
+      markLocalEdit();
+
+      pushToast(
+        `تم التوزيع العشوائي بنجاح لعدد ${result.assignedCount} مخدوم بدون أي تكرار`,
+        'success'
+      );
+      return result.assignedCount;
+    },
+    [markLocalEdit, pushToast]
+  );
+
+  const runManualAssignment = useCallback(
+    (params: {
+      servantId: string;
+      memberIds: string[];
+      periodType: AssignmentPeriodType;
+      startDate?: string;
+      endDate?: string;
+    }): number => {
+      const { users: currentUsers, members: currentMembers, visitationAssignments: currentAsg } =
+        latestStateRef.current;
+      const servant = currentUsers.find((u) => u.id === params.servantId);
+      if (!servant) return 0;
+
+      const activeIds = new Set(
+        currentAsg.filter((a) => !a.completed).map((a) => a.memberId)
+      );
+      const eligibleMembers = currentMembers.filter(
+        (m) =>
+          params.memberIds.includes(m.id) &&
+          m.gender === servant.gender &&
+          !m.isVisited &&
+          !activeIds.has(m.id)
+      );
+
+      if (eligibleMembers.length === 0) {
+        pushToast('لم يتم العثور على مخدومين غير مفتقدين صالحين للتوزيع اليدوي', 'warning');
+        return 0;
+      }
+
+      const nowISO = new Date().toISOString();
+      const created: VisitationAssignment[] = eligibleMembers.map((m, i) => ({
+        id: `asg-man-${Date.now()}-${i}`,
+        memberId: m.id,
+        servantId: servant.id,
+        servantName: servant.fullName,
+        gender: servant.gender,
+        periodType: params.periodType,
+        startDate: params.periodType === 'fixed' ? params.startDate : undefined,
+        endDate: params.periodType === 'fixed' ? params.endDate : undefined,
+        assignedAtUTC: nowISO,
+        completed: false,
+      }));
+
+      setVisitationAssignments((prev) => [...created, ...prev]);
+      const memberSet = new Set(eligibleMembers.map((m) => m.id));
+      setMembers((prev) =>
+        prev.map((m) => (memberSet.has(m.id) ? { ...m, responsibleServantId: servant.id } : m))
+      );
+      markLocalEdit();
+      pushToast(`تم إسناد ${created.length} مخدوم إلى ${servant.fullName} بنجاح`, 'success');
+      return created.length;
+    },
+    [markLocalEdit, pushToast]
+  );
+
+  const setVisitationMode = useCallback(
+    (mode: VisitationMode) => {
+      if (latestStateRef.current.currentUser?.role !== 'admin') return;
+      setVisitationModeState(mode);
+      markLocalEdit();
+      pushToast(
+        mode === 'general'
+          ? 'تم تفعيل نظام الافتقاد العام للمسؤولين وجميع الخدام'
+          : 'تم تفعيل نظام الافتقاد الخاص والتكليفات للمسؤولين وجميع الخدام',
+        'info'
+      );
+    },
+    [markLocalEdit, pushToast]
+  );
+
+  const toggleGeneralVisit = useCallback(
+    (memberId: string) => {
+      const { currentUser: cu, members: currentMembers } = latestStateRef.current;
+      if (!cu) return;
+      const member = currentMembers.find((m) => m.id === memberId);
+      if (!member) return;
+
+      const nextState = !member.isVisited;
+      const nowDate = new Date();
+      const nowISO = nowDate.toISOString();
+      const dateStr = getCurrentEgyptDate(nowDate);
+
+      setMembers((prev) =>
+        prev.map((m) =>
+          m.id === memberId
+            ? {
+                ...m,
+                isVisited: nextState,
+                visitedAtUTC: nextState ? nowISO : undefined,
+                visitedByServantId: nextState ? cu.id : undefined,
+                visitedByServantName: nextState ? cu.fullName : undefined,
+              }
+            : m
+        )
+      );
+
+      if (nextState) {
+        const logEntry: VisitLog = {
+          id: `vlog-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+          memberId: member.id,
+          memberName: member.fullName,
+          servantName: cu.fullName,
+          mode: 'general',
+          visitDate: dateStr,
+          timestampUTC: nowISO,
+        };
+        setVisitHistory((prev) => [logEntry, ...prev]);
+        markLocalEdit();
+        pushToast(`تم تسجيل افتقاد ${member.fullName} بنجاح ✅`, 'success');
+      } else {
+        setVisitHistory((prev) =>
+          prev.filter(
+            (log) =>
+              !(
+                log.memberId === member.id &&
+                log.mode === 'general' &&
+                log.visitDate === dateStr
+              )
+          )
+        );
+        markLocalEdit();
+        pushToast(`تم إلغاء حالة افتقاد ${member.fullName}`, 'info');
+      }
+    },
+    [markLocalEdit, pushToast]
+  );
+
+  const createSpecialAssignment = useCallback(
+    (params: {
+      servantName: string;
+      servantId?: string;
+      gender: Gender;
+      count: number;
+      durationDays: number;
+      manualMemberIds?: string[];
+    }): number => {
+      const cleanServantName = params.servantName.trim();
+      if (!cleanServantName) {
+        pushToast('يرجى إدخال اسم الخادم المكلف أولاً', 'warning');
+        return 0;
+      }
+
+      const { users: currentUsers, members: currentMembers, specialAssignments: currentSp } =
+        latestStateRef.current;
+
+      const matchedUser =
+        (params.servantId ? currentUsers.find((u) => u.id === params.servantId) : undefined) ??
+        currentUsers.find((u) => normalizeArabic(u.fullName) === normalizeArabic(cleanServantName));
+
+      const selected = selectMembersForSpecialAssignment({
+        members: currentMembers,
+        existingSpecialAssignments: currentSp,
+        gender: params.gender,
+        count: Math.max(1, params.count),
+        manualMemberIds: params.manualMemberIds,
+      });
+
+      if (selected.length === 0) {
+        pushToast(
+          `لا يوجد مخدومون غير مفتقدين متاحون في قطاع ${
+            params.gender === 'male' ? 'الشباب' : 'الشابات'
+          }`,
+          'warning'
+        );
+        return 0;
+      }
+
+      const nowDate = new Date();
+      const nowISO = nowDate.toISOString();
+      const newAssignment: SpecialVisitationAssignment = {
+        id: `sp-asg-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+        servantId: matchedUser?.id,
+        servantName: matchedUser?.fullName ?? cleanServantName,
+        gender: params.gender,
+        assignedCount: selected.length,
+        durationDays: Math.max(1, params.durationDays),
+        startDate: getCurrentEgyptDate(nowDate),
+        createdAtUTC: nowISO,
+        members: selected.map((m) => ({
+          memberId: m.id,
+          memberName: m.fullName,
+          phone: m.phone,
+          isVisited: false,
+        })),
+      };
+
+      setSpecialAssignments((prev) => [newAssignment, ...prev]);
+      markLocalEdit();
+      pushToast(
+        `تم توليد تكليف الافتقاد الخاص للخادم ${newAssignment.servantName} (${selected.length} مخدومين) بنجاح ✅`,
+        'success'
+      );
+      return selected.length;
+    },
+    [markLocalEdit, pushToast]
+  );
+
+  const toggleSpecialMemberVisit = useCallback(
+    (assignmentId: string, memberId: string) => {
+      const { currentUser: cu, specialAssignments: currentSp } = latestStateRef.current;
+      if (!cu) return;
+      const assign = currentSp.find((a) => a.id === assignmentId);
+      if (!assign) return;
+      const targetItem = assign.members.find((m) => m.memberId === memberId);
+      if (!targetItem) return;
+
+      const nextState = !targetItem.isVisited;
+      const nowDate = new Date();
+      const nowISO = nowDate.toISOString();
+      const dateStr = getCurrentEgyptDate(nowDate);
+      const actorName = cu.role === 'servant' ? cu.fullName : assign.servantName;
+
+      setSpecialAssignments((prev) =>
+        prev.map((a) => {
+          if (a.id !== assignmentId) return a;
+          return {
+            ...a,
+            members: a.members.map((item) =>
+              item.memberId === memberId
+                ? {
+                    ...item,
+                    isVisited: nextState,
+                    visitedBy: nextState ? actorName : undefined,
+                    visitTimestampUTC: nextState ? nowISO : undefined,
+                  }
+                : item
+            ),
+          };
+        })
+      );
+
+      if (nextState) {
+        setMembers((prev) =>
+          prev.map((m) =>
+            m.id === memberId
+              ? {
+                  ...m,
+                  isVisited: true,
+                  visitedAtUTC: nowISO,
+                  visitedByServantId: assign.servantId ?? cu.id,
+                  visitedByServantName: actorName,
+                }
+              : m
+          )
+        );
+        const logEntry: VisitLog = {
+          id: `vlog-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+          memberId: targetItem.memberId,
+          memberName: targetItem.memberName,
+          servantName: actorName,
+          mode: 'special',
+          visitDate: dateStr,
+          timestampUTC: nowISO,
+          assignmentId,
+        };
+        setVisitHistory((prev) => [logEntry, ...prev]);
+        markLocalEdit();
+        pushToast(`تم تأكيد افتقاد ${targetItem.memberName} ضمن التكليف الخاص ✅`, 'success');
+      } else {
+        setVisitHistory((prev) =>
+          prev.filter(
+            (log) =>
+              !(
+                log.memberId === targetItem.memberId &&
+                log.mode === 'special' &&
+                log.assignmentId === assignmentId
+              )
+          )
+        );
+        markLocalEdit();
+        pushToast(`تم إلغاء تأكيد افتقاد ${targetItem.memberName} في التكليف الخاص`, 'info');
+      }
+    },
+    [markLocalEdit, pushToast]
+  );
+
+  const deleteSpecialAssignment = useCallback(
+    (assignmentId: string) => {
+      setSpecialAssignments((prev) => prev.filter((a) => a.id !== assignmentId));
+      markLocalEdit();
+      pushToast('تم حذف التكليف الخاص بنجاح', 'info');
+    },
+    [markLocalEdit, pushToast]
+  );
+
+  const markMemberVisited = useCallback(
+    (memberId: string, assignmentId?: string) => {
+      const { currentUser: cu, members: currentMembers } = latestStateRef.current;
+      if (!cu) return;
+      const nowDate = new Date();
+      const nowISO = nowDate.toISOString();
+      const dateStr = getCurrentEgyptDate(nowDate);
+      const member = currentMembers.find((m) => m.id === memberId);
+
+      setMembers((prev) =>
+        prev.map((m) =>
+          m.id === memberId
+            ? {
+                ...m,
+                isVisited: true,
+                visitedAtUTC: nowISO,
+                visitedByServantId: cu.id,
+                visitedByServantName: cu.fullName,
+              }
+            : m
+        )
+      );
+
+      setVisitationAssignments((prev) =>
+        prev.map((a) =>
+          a.memberId === memberId || (assignmentId && a.id === assignmentId)
+            ? { ...a, completed: true, completedAtUTC: nowISO }
+            : a
+        )
+      );
+
+      if (member) {
+        const logEntry: VisitLog = {
+          id: `vlog-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+          memberId: member.id,
+          memberName: member.fullName,
+          servantName: cu.fullName,
+          mode: 'general',
+          visitDate: dateStr,
+          timestampUTC: nowISO,
+        };
+        setVisitHistory((prev) => [logEntry, ...prev]);
+      }
+
+      markLocalEdit();
+      pushToast(`تم تأكيد افتقاد ${member?.fullName ?? ''} بنجاح ✅`, 'success');
+    },
+    [markLocalEdit, pushToast]
+  );
+
+  const reopenMemberVisitation = useCallback(
+    (memberId: string) => {
+      const member = latestStateRef.current.members.find((m) => m.id === memberId);
+      setMembers((prev) =>
+        prev.map((m) =>
+          m.id === memberId
+            ? {
+                ...m,
+                isVisited: false,
+                visitedAtUTC: undefined,
+                visitedByServantId: undefined,
+                visitedByServantName: undefined,
+              }
+            : m
+        )
+      );
+      markLocalEdit();
+      pushToast(`تمت إعادة ${member?.fullName ?? ''} إلى قائمة غير المفتقدين`, 'info');
+    },
+    [markLocalEdit, pushToast]
+  );
+
+  const startNewVisitationCycle = useCallback(() => {
+    setMembers((prev) => resetVisitationCycle(prev));
+    setVisitationAssignments([]);
+    setSpecialAssignments([]);
+    markLocalEdit();
+    pushToast('تم بدء دورة افتقاد جديدة وإعادة تعيين جميع الحالات والتكليفات بنجاح', 'success');
+  }, [markLocalEdit, pushToast]);
+
+  const submitConfidentialNote = useCallback(
+    (memberId: string, category: 'visitation' | 'attendance', text: string): boolean => {
+      const cu = latestStateRef.current.currentUser;
+      if (!cu || !text.trim()) return false;
+      const note: ConfidentialNote = {
+        id: `note-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+        memberId,
+        servantId: cu.id,
+        servantName: cu.fullName,
+        category,
+        text: text.trim(),
+        timestampUTC: new Date().toISOString(),
+        reviewedByAdmin: false,
+      };
+      setConfidentialNotes((prev) => [note, ...prev]);
+      markLocalEdit();
+      pushToast('تم إرسال الملاحظة للمسؤولين بنجاح', 'success');
+      return true;
+    },
+    [markLocalEdit, pushToast]
+  );
+
+  const toggleNoteReviewed = useCallback(
+    (noteId: string) => {
+      setConfidentialNotes((prev) =>
+        prev.map((n) => (n.id === noteId ? { ...n, reviewedByAdmin: !n.reviewedByAdmin } : n))
+      );
+      markLocalEdit();
+    },
+    [markLocalEdit]
+  );
+
+  const updateCloudSync = useCallback((cfg: Partial<CloudSyncConfig>) => {
+    setCloudSync((prev) => ({ ...prev, ...cfg }));
+  }, []);
+
+  // Keep live refs to latest state synchronously so stable callbacks & async syncs always read freshest data
   const latestPayloadRef = useRef({
     users,
     members,
@@ -1448,6 +1743,33 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     visitHistory,
     visitationMode,
     confidentialNotes,
+  };
+
+  const latestStateRef = useRef({
+    users,
+    members,
+    attendanceRecords,
+    visitationAssignments,
+    specialAssignments,
+    visitHistory,
+    visitationMode,
+    confidentialNotes,
+    currentUser,
+    currentUserId,
+    cloudSync,
+  });
+  latestStateRef.current = {
+    users,
+    members,
+    attendanceRecords,
+    visitationAssignments,
+    specialAssignments,
+    visitHistory,
+    visitationMode,
+    confidentialNotes,
+    currentUser,
+    currentUserId,
+    cloudSync,
   };
 
   // Sub-10ms cross-tab Realtime BroadcastChannel (no wall-clock rejection!)
@@ -1502,11 +1824,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       let succeeded = false;
       try {
         const now = new Date();
-        const syncId = `${tabInstanceIdRef.current}-${now.getTime()}-${sentEpoch}`;
+        const nowMs = now.getTime();
+        const syncId = `${tabInstanceIdRef.current}-${nowMs}-${sentEpoch}`;
         const snap = latestPayloadRef.current;
         const payload = {
           syncId,
-          rev: now.getTime(),
+          rev: nowMs,
+          lastUpdated: String(nowMs),
           syncedAtUTC: now.toISOString(),
           syncedAtEgypt: `${getCurrentEgyptDate(now)} ${getCurrentEgyptTime(now)}`,
           users: snap.users,
@@ -1526,10 +1850,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         if (!res.ok) {
           throw new Error(`HTTP ${res.status}`);
         }
+        let serverLastUpdated = payload.lastUpdated;
         try {
           const bodyJson = await res.json();
           if (bodyJson && bodyJson.ok === false) {
             throw new Error(String(bodyJson.error || 'Apps Script error'));
+          }
+          if (bodyJson && bodyJson.lastUpdated !== undefined && bodyJson.lastUpdated !== null) {
+            serverLastUpdated = String(bodyJson.lastUpdated).trim() || serverLastUpdated;
           }
         } catch (parseErr) {
           if (parseErr instanceof Error && parseErr.message !== 'Unexpected end of JSON input') {
@@ -1542,6 +1870,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         pushRetryCountRef.current = 0;
         pushedEditEpochRef.current = Math.max(pushedEditEpochRef.current, sentEpoch);
         lastAppliedSignatureRef.current = getCloudSnapshotSignature(payload);
+        lastSeenCloudUpdatedRef.current = serverLastUpdated;
         setCloudSync((prev) => ({
           ...prev,
           lastSyncedAtUTC: `${getCurrentEgyptDate(now)} · ${getCurrentEgyptTime(now)}`,
@@ -1606,6 +1935,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const json = await res.json();
         const data = extractCloudPayload(json);
+        const topLevelTs =
+          json && typeof json === 'object' && (json as Record<string, unknown>).lastUpdated != null
+            ? String((json as Record<string, unknown>).lastUpdated).trim()
+            : '';
 
         // Discard stale poll response if user edited anything while GET was in flight
         const hasUnpushed =
@@ -1626,6 +1959,17 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             );
           }
           return seeded;
+        }
+
+        const resolvedTs =
+          topLevelTs ||
+          (data.lastUpdated != null
+            ? String(data.lastUpdated).trim()
+            : data.rev != null
+            ? String(data.rev).trim()
+            : '');
+        if (resolvedTs) {
+          lastSeenCloudUpdatedRef.current = resolvedTs;
         }
 
         const incomingSig = getCloudSnapshotSignature(data);
@@ -1664,12 +2008,96 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     [cloudSync.webAppUrl, applyCloudSnapshot, syncNowToCloud, pushToast]
   );
 
-  // Continuous Zero-Gap Realtime Multi-Device Sync Loop
-  // - Single sequential GET in flight (zero overlap, 0% CPU when tab hidden)
-  // - 350ms gap between polls when visible + instant wakeup on visibility/focus/online
+  syncNowToCloudRef.current = syncNowToCloud;
+
+  // Fast Adaptive Lightweight 'lastUpdated' Timestamp Check:
+  // Fetches only ~40 bytes (?action=ping) from Google Apps Script CacheService / Sheet cell.
+  // Automatically throttles legacy deployments (full_fallback) to 4s and backs off on slow RTT / failures
+  // so 1GB RAM single-core devices stay silky smooth with zero CPU or network thrash.
+  const pollCloudTimestampAndSync = useCallback(async (): Promise<void> => {
+    const url = cloudSync.webAppUrl.trim();
+    if (!url || localEditEpochRef.current > pushedEditEpochRef.current) return;
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+
+    const epochBeforePing = localEditEpochRef.current;
+    const controller = new AbortController();
+    const timeoutId = window.setTimeout(() => controller.abort(), 5000);
+    const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    try {
+      const pingUrl = buildPingCloudUrl(url, ++pollSeqRef.current);
+      const res = await fetch(pingUrl, {
+        method: 'GET',
+        cache: 'no-store',
+        signal: controller.signal,
+      });
+      window.clearTimeout(timeoutId);
+      lastRttMsRef.current =
+        (typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0;
+      if (!res.ok) {
+        consecutiveFailuresRef.current += 1;
+        return;
+      }
+      const json = await res.json();
+      const parsed = extractCloudPingLastUpdated(json);
+      if (parsed.kind === 'error') {
+        consecutiveFailuresRef.current += 1;
+        return;
+      }
+
+      consecutiveFailuresRef.current = 0;
+
+      const hasUnpushed =
+        localEditEpochRef.current > pushedEditEpochRef.current ||
+        localEditEpochRef.current !== epochBeforePing;
+      if (hasUnpushed) return;
+
+      if (parsed.kind === 'ping') {
+        supportsLightweightPingRef.current = true;
+        if (
+          shouldFetchFullCloudSnapshot({
+            hasUnpushedLocalEdits: hasUnpushed,
+            remoteLastUpdated: parsed.lastUpdated,
+            lastSeenLastUpdated: lastSeenCloudUpdatedRef.current,
+          })
+        ) {
+          await loadFromCloud(true);
+          if (parsed.lastUpdated) {
+            lastSeenCloudUpdatedRef.current = parsed.lastUpdated;
+          }
+        }
+        return;
+      }
+
+      // Legacy Apps Script returned full { ok: true, data } directly -> throttle poll cadence to 4000ms
+      supportsLightweightPingRef.current = false;
+      if (parsed.data === null) return;
+      if (parsed.lastUpdated) {
+        lastSeenCloudUpdatedRef.current = parsed.lastUpdated;
+      }
+      const incomingSig = getCloudSnapshotSignature(parsed.data);
+      if (
+        shouldApplyRemoteCloudSnapshot({
+          hasUnpushedLocalEdits: hasUnpushed,
+          incomingSignature: incomingSig,
+          lastAppliedSignature: lastAppliedSignatureRef.current,
+        })
+      ) {
+        applyCloudSnapshot(parsed.data);
+        lastAppliedSignatureRef.current = incomingSig;
+      }
+    } catch {
+      window.clearTimeout(timeoutId);
+      consecutiveFailuresRef.current += 1;
+    }
+  }, [cloudSync.webAppUrl, loadFromCloud, applyCloudSnapshot]);
+
+  // Continuous Adaptive Realtime Multi-Device Sync Loop
   useEffect(() => {
     const url = cloudSync.webAppUrl.trim();
     if (!url || !url.startsWith('https://') || !url.includes('/exec')) return;
+
+    supportsLightweightPingRef.current = true;
+    consecutiveFailuresRef.current = 0;
 
     let cancelled = false;
     let sleepTimer: number | null = null;
@@ -1699,24 +2127,29 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       });
 
     const runLoop = async () => {
-      // Immediate first hydration on startup (even before login)
-      if (!cancelled) {
+      if (!cancelled && (typeof navigator === 'undefined' || navigator.onLine !== false)) {
         await loadFromCloud(true);
       }
 
       while (!cancelled) {
-        const delayMs = document.visibilityState === 'visible' ? 350 : 6000;
+        const delayMs = computeAdaptivePollDelayMs({
+          isVisible: document.visibilityState === 'visible',
+          supportsLightweightPing: supportsLightweightPingRef.current,
+          lastRttMs: lastRttMsRef.current,
+          consecutiveFailures: consecutiveFailuresRef.current,
+        });
         await interruptibleSleep(delayMs);
         if (cancelled) break;
         if (
           document.visibilityState !== 'visible' ||
+          (typeof navigator !== 'undefined' && navigator.onLine === false) ||
           isPushingCloudRef.current ||
           pendingCloudPushRef.current ||
           localEditEpochRef.current > pushedEditEpochRef.current
         ) {
           continue;
         }
-        await loadFromCloud(true);
+        await pollCloudTimestampAndSync();
       }
     };
 
@@ -1724,6 +2157,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     const onWakeEvent = () => {
       if (document.visibilityState === 'visible') {
+        consecutiveFailuresRef.current = 0;
         if (localEditEpochRef.current > pushedEditEpochRef.current && !isPushingCloudRef.current) {
           void syncNowToCloud(true);
         } else {
@@ -1744,88 +2178,138 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       window.removeEventListener('focus', onWakeEvent);
       window.removeEventListener('online', onWakeEvent);
     };
-  }, [cloudSync.webAppUrl, loadFromCloud, syncNowToCloud]);
+  }, [cloudSync.webAppUrl, loadFromCloud, pollCloudTimestampAndSync, syncNowToCloud]);
 
-  // Immediate Coalesced Push (30ms) + Sub-10ms BroadcastChannel on EVERY explicit local mutation
+  // Clean up any pending coalesced push timer on unmount
   useEffect(() => {
-    if (localEditTick === 0) return;
+    return () => {
+      if (localPushTimerRef.current !== null) {
+        window.clearTimeout(localPushTimerRef.current);
+      }
+      if (pushRetryTimerRef.current !== null) {
+        window.clearTimeout(pushRetryTimerRef.current);
+      }
+    };
+  }, []);
 
-    const syncId = `${tabInstanceIdRef.current}-${Date.now()}-${localEditEpochRef.current}`;
-    // Broadcast instantly to all open tabs on the same device (<5ms)
-    try {
-      broadcastChannelRef.current?.postMessage({
-        type: 'SYNC_STATE',
-        sender: tabInstanceIdRef.current,
-        syncId,
-        payload: latestPayloadRef.current,
-      });
-    } catch {
-      // Ignore closed channel
-    }
+  const appContextValue = useMemo<AppContextValue>(
+    () => ({
+      todayUTC,
+      theme,
+      toggleTheme,
+      users,
+      currentUser,
+      activeTab,
+      setActiveTab,
+      allowedTabs,
+      login,
+      registerServant,
+      logout,
+      addUser,
+      updateUser,
+      deleteUser,
+      approveServantRegistration,
+      rejectServantRegistration,
+      members,
+      addMember,
+      updateMember,
+      deleteMember,
+      importMembersBulk,
+      attendanceRecords,
+      toggleAttendance,
+      quickManualCheckIn,
+      deleteAttendanceRecord,
+      importAttendanceHits,
+      visitationMode,
+      setVisitationMode,
+      visitationAssignments,
+      specialAssignments,
+      visitHistory,
+      runAutoDistribution,
+      runManualAssignment,
+      toggleGeneralVisit,
+      createSpecialAssignment,
+      toggleSpecialMemberVisit,
+      deleteSpecialAssignment,
+      markMemberVisited,
+      reopenMemberVisitation,
+      startNewVisitationCycle,
+      confidentialNotes,
+      submitConfidentialNote,
+      toggleNoteReviewed,
+      pushToast,
+    }),
+    [
+      todayUTC,
+      theme,
+      toggleTheme,
+      users,
+      currentUser,
+      activeTab,
+      setActiveTab,
+      allowedTabs,
+      login,
+      registerServant,
+      logout,
+      addUser,
+      updateUser,
+      deleteUser,
+      approveServantRegistration,
+      rejectServantRegistration,
+      members,
+      addMember,
+      updateMember,
+      deleteMember,
+      importMembersBulk,
+      attendanceRecords,
+      toggleAttendance,
+      quickManualCheckIn,
+      deleteAttendanceRecord,
+      importAttendanceHits,
+      visitationMode,
+      setVisitationMode,
+      visitationAssignments,
+      specialAssignments,
+      visitHistory,
+      runAutoDistribution,
+      runManualAssignment,
+      toggleGeneralVisit,
+      createSpecialAssignment,
+      toggleSpecialMemberVisit,
+      deleteSpecialAssignment,
+      markMemberVisited,
+      reopenMemberVisitation,
+      startNewVisitationCycle,
+      confidentialNotes,
+      submitConfidentialNote,
+      toggleNoteReviewed,
+      pushToast,
+    ]
+  );
 
-    if (!cloudSync.autoSync || !cloudSync.webAppUrl.trim()) return;
-    const timer = window.setTimeout(() => {
-      void syncNowToCloud(true);
-    }, 30);
-    return () => window.clearTimeout(timer);
-  }, [localEditTick, cloudSync.autoSync, cloudSync.webAppUrl, syncNowToCloud]);
+  const cloudSyncContextValue = useMemo<CloudSyncContextValue>(
+    () => ({
+      cloudSync,
+      updateCloudSync,
+      syncNowToCloud,
+      loadFromCloud,
+    }),
+    [cloudSync, updateCloudSync, syncNowToCloud, loadFromCloud]
+  );
+
+  const toastContextValue = useMemo<ToastContextValue>(
+    () => ({
+      toasts,
+      dismissToast,
+    }),
+    [toasts, dismissToast]
+  );
 
   return (
-    <AppContext.Provider
-      value={{
-        todayUTC,
-        theme,
-        toggleTheme,
-        users,
-        currentUser,
-        activeTab,
-        setActiveTab,
-        allowedTabs,
-        login,
-        registerServant,
-        logout,
-        addUser,
-        updateUser,
-        deleteUser,
-        approveServantRegistration,
-        rejectServantRegistration,
-        members,
-        addMember,
-        updateMember,
-        deleteMember,
-        importMembersBulk,
-        attendanceRecords,
-        toggleAttendance,
-        quickManualCheckIn,
-        deleteAttendanceRecord,
-        importAttendanceHits,
-        visitationMode,
-        setVisitationMode,
-        visitationAssignments,
-        specialAssignments,
-        visitHistory,
-        runAutoDistribution,
-        runManualAssignment,
-        toggleGeneralVisit,
-        createSpecialAssignment,
-        toggleSpecialMemberVisit,
-        deleteSpecialAssignment,
-        markMemberVisited,
-        reopenMemberVisitation,
-        startNewVisitationCycle,
-        confidentialNotes,
-        submitConfidentialNote,
-        toggleNoteReviewed,
-        cloudSync,
-        updateCloudSync,
-        syncNowToCloud,
-        loadFromCloud,
-        toasts,
-        pushToast,
-        dismissToast,
-      }}
-    >
-      {children}
+    <AppContext.Provider value={appContextValue}>
+      <CloudSyncContext.Provider value={cloudSyncContextValue}>
+        <ToastContext.Provider value={toastContextValue}>{children}</ToastContext.Provider>
+      </CloudSyncContext.Provider>
     </AppContext.Provider>
   );
 };
@@ -1833,5 +2317,17 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 export const useApp = (): AppContextValue => {
   const ctx = useContext(AppContext);
   if (!ctx) throw new Error('useApp must be used inside AppProvider');
+  return ctx;
+};
+
+export const useToasts = (): ToastContextValue => {
+  const ctx = useContext(ToastContext);
+  if (!ctx) throw new Error('useToasts must be used inside AppProvider');
+  return ctx;
+};
+
+export const useCloudSync = (): CloudSyncContextValue => {
+  const ctx = useContext(CloudSyncContext);
+  if (!ctx) throw new Error('useCloudSync must be used inside AppProvider');
   return ctx;
 };

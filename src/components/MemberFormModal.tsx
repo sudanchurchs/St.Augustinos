@@ -129,7 +129,7 @@ export const MemberFormModal: React.FC<MemberFormModalProps> = ({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/60 backdrop-blur-xs"
+      className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/65"
       role="dialog"
       aria-modal="true"
       aria-labelledby="member-form-modal-title"
