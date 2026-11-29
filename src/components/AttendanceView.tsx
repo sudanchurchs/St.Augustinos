@@ -1,23 +1,24 @@
 import React, { useDeferredValue, useEffect, useMemo, useState } from 'react';
 import {
+  Calendar,
   Check,
   CheckCircle2,
   Clock,
-  Lock,
   MessageCircle,
+  Pencil,
   Phone,
   Search,
-  Send,
-  ShieldAlert,
   UserCheck,
+  UserPlus,
   X,
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import type { Gender, Member } from '../types/app';
 import {
+  buildOrderedAttendanceForDate,
   buildWhatsAppUrl,
   computeTodayAttendanceStats,
-  formatTimeFromUTC,
+  formatTimeWithSecondsFromUTC,
   getMemberAttendanceSummary,
   getVisibleMembersForUser,
   isMemberPresentOnDate,
@@ -25,6 +26,7 @@ import {
   sortMembersAlphabetically,
 } from '../utils/augustineLogic';
 import { InteractiveCalendarPopover } from './InteractiveCalendarPopover';
+import { MemberFormModal } from './MemberFormModal';
 
 interface AttendanceViewProps {
   mode: 'register' | 'today';
@@ -36,9 +38,10 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({ mode }) => {
     members,
     attendanceRecords,
     todayUTC,
+    addMember,
+    updateMember,
     toggleAttendance,
     quickManualCheckIn,
-    submitConfidentialNote,
   } = useApp();
 
   const [selectedDate, setSelectedDate] = useState<string>(todayUTC);
@@ -47,10 +50,12 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({ mode }) => {
   const [manualMemberName, setManualMemberName] = useState('');
   const [adminGenderFilter, setAdminGenderFilter] = useState<'all' | Gender>('all');
 
-  // Confidential Note Modal state (disappears strictly after sending)
-  const [noteMember, setNoteMember] = useState<Member | null>(null);
-  const [noteText, setNoteText] = useState('');
-  const [recentlySentIds, setRecentlySentIds] = useState<Record<string, boolean>>({});
+  // Add New Member Modal state (inside تسجيل الحضور)
+  const [addModalOpen, setAddModalOpen] = useState(false);
+
+  // Inline Birth Date editing state inside تسجيل الحضور
+  const [editingBirthMemberId, setEditingBirthMemberId] = useState<string | null>(null);
+  const [draftBirthDate, setDraftBirthDate] = useState('');
 
   // Reset date automatically to today's UTC date when switching mode or mounting
   useEffect(() => {
@@ -102,9 +107,17 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({ mode }) => {
     return map;
   }, [attendanceRecords, activeDate]);
 
-  const presentMembers = useMemo(
-    () => filteredMembers.filter((m) => todayRecordsByMember.has(m.id)),
-    [filteredMembers, todayRecordsByMember]
+  const orderedPresentEntries = useMemo(
+    () =>
+      buildOrderedAttendanceForDate({
+        records: attendanceRecords,
+        members,
+        dateUTC: activeDate,
+        user: currentUser,
+        adminGenderFilter,
+        searchQuery: deferredSearch,
+      }),
+    [attendanceRecords, members, activeDate, currentUser, adminGenderFilter, deferredSearch]
   );
 
   const totalPresentInScope = useMemo(
@@ -125,15 +138,19 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({ mode }) => {
     }
   };
 
-  const handleSendNote = (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!noteMember || !noteText.trim()) return;
-    const ok = submitConfidentialNote(noteMember.id, 'attendance', noteText);
-    if (ok) {
-      // Strictly clear and hide note text immediately from servant screen
-      setNoteText('');
-      setRecentlySentIds((prev) => ({ ...prev, [noteMember.id]: true }));
-      setNoteMember(null);
+  const handleStartEditBirthDate = (m: Member) => {
+    setEditingBirthMemberId(m.id);
+    setDraftBirthDate(m.birthDate || '');
+  };
+
+  const handleSaveBirthDate = (m: Member) => {
+    const res = updateMember({
+      ...m,
+      birthDate: draftBirthDate.trim(),
+    });
+    if (res.ok) {
+      setEditingBirthMemberId(null);
+      setDraftBirthDate('');
     }
   };
 
@@ -146,13 +163,11 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({ mode }) => {
             <h2 className="text-xl sm:text-2xl font-bold">
               {mode === 'register' ? 'تسجيل الحضور اليومي' : 'حضور اليوم المباشر'}
             </h2>
-            <p className="text-xs sm:text-sm text-blue-100/90 mt-1">
-              {isAdmin
-                ? 'عرض شامل لجميع القطاعات مع إمكانية اختيار التاريخ من التقويم'
-                : currentUser.gender === 'male'
-                ? 'قطاع الشباب فقط (عزل تام حسب الصلاحية)'
-                : 'قطاع الشابات فقط (عزل تام حسب الصلاحية)'}
-            </p>
+            {isAdmin && (
+              <p className="text-xs sm:text-sm text-blue-100/90 mt-1">
+                عرض شامل لجميع القطاعات مع إمكانية اختيار التاريخ من التقويم
+              </p>
+            )}
           </div>
 
           <InteractiveCalendarPopover
@@ -330,30 +345,43 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({ mode }) => {
           />
         </div>
 
-        {isAdmin && (
-          <div className="flex items-center gap-1 p-1 bg-amber-50 dark:bg-slate-800 rounded-xl border border-amber-200/70 dark:border-slate-700">
-            {(
-              [
-                ['all', 'الكل'],
-                ['male', 'شباب'],
-                ['female', 'شابات'],
-              ] as const
-            ).map(([val, label]) => (
-              <button
-                key={val}
-                type="button"
-                onClick={() => setAdminGenderFilter(val)}
-                className={`px-3.5 py-1.5 text-xs font-bold rounded-lg transition-all whitespace-nowrap cursor-pointer ${
-                  adminGenderFilter === val
-                    ? 'bg-[#0E2A47] text-white shadow-xs'
-                    : 'text-slate-600 dark:text-slate-300 hover:text-[#0E2A47] dark:hover:text-white'
-                }`}
-              >
-                {label}
-              </button>
-            ))}
-          </div>
-        )}
+        <div className="flex flex-wrap items-center gap-2.5">
+          {mode === 'register' && (
+            <button
+              type="button"
+              onClick={() => setAddModalOpen(true)}
+              className="inline-flex items-center gap-1.5 px-4 py-2.5 text-xs font-bold bg-gradient-to-l from-[#0E2A47] to-[#1E3A8A] hover:brightness-110 text-white rounded-xl shadow-xs transition-all cursor-pointer whitespace-nowrap"
+            >
+              <UserPlus className="w-4 h-4 text-[#F2D17B]" aria-hidden="true" />
+              <span>إضافة مخدوم جديد</span>
+            </button>
+          )}
+
+          {isAdmin && (
+            <div className="flex items-center gap-1 p-1 bg-amber-50 dark:bg-slate-800 rounded-xl border border-amber-200/70 dark:border-slate-700">
+              {(
+                [
+                  ['all', 'الكل'],
+                  ['male', 'شباب'],
+                  ['female', 'شابات'],
+                ] as const
+              ).map(([val, label]) => (
+                <button
+                  key={val}
+                  type="button"
+                  onClick={() => setAdminGenderFilter(val)}
+                  className={`px-3.5 py-1.5 text-xs font-bold rounded-lg transition-all whitespace-nowrap cursor-pointer ${
+                    adminGenderFilter === val
+                      ? 'bg-[#0E2A47] text-white shadow-xs'
+                      : 'text-slate-600 dark:text-slate-300 hover:text-[#0E2A47] dark:hover:text-white'
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
       </div>
 
       {/* Attendance List / Table */}
@@ -371,17 +399,16 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({ mode }) => {
                     <th className="py-3.5 px-4 text-center w-20">حضور</th>
                     <th className="py-3.5 px-4 text-start">الاسم</th>
                     <th className="py-3.5 px-4 text-start">رقم التليفون</th>
-                    <th className="py-3.5 px-4 text-start hidden lg:table-cell">تاريخ الميلاد</th>
+                    <th className="py-3.5 px-4 text-start">تاريخ الميلاد</th>
                     <th className="py-3.5 px-4 text-start hidden md:table-cell">آخر تاريخ حضور</th>
                     <th className="py-3.5 px-4 text-center">إجمالي الحضور</th>
-                    <th className="py-3.5 px-4 text-end">ملاحظة للمسؤولين</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
                   {filteredMembers.map((m) => {
                     const isPresent = isMemberPresentOnDate(attendanceRecords, m.id, activeDate);
                     const summary = getMemberAttendanceSummary(m.id, attendanceRecords);
-                    const sentBadge = recentlySentIds[m.id];
+                    const isEditingBirth = editingBirthMemberId === m.id;
 
                     return (
                       <tr
@@ -447,8 +474,61 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({ mode }) => {
                           </div>
                         </td>
 
-                        <td className="py-3 px-4 font-mono tabular-nums text-xs text-slate-600 dark:text-slate-400 hidden lg:table-cell whitespace-nowrap">
-                          {m.birthDate || '—'}
+                        <td className="py-3 px-4 whitespace-nowrap">
+                          {isEditingBirth ? (
+                            <div className="flex items-center gap-1.5">
+                              <input
+                                type="date"
+                                value={draftBirthDate}
+                                onChange={(e) => setDraftBirthDate(e.target.value)}
+                                aria-label={`تعديل تاريخ ميلاد ${m.fullName}`}
+                                className="px-2 py-1 text-xs font-mono bg-[#FCF9F2] dark:bg-slate-950 border border-amber-300 dark:border-slate-600 rounded-lg text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-[#1E3A8A]"
+                              />
+                              <button
+                                type="button"
+                                onClick={() => handleSaveBirthDate(m)}
+                                aria-label={`حفظ تاريخ ميلاد ${m.fullName}`}
+                                className="px-2.5 py-1 text-[11px] font-bold bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg cursor-pointer"
+                              >
+                                حفظ
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setEditingBirthMemberId(null);
+                                  setDraftBirthDate('');
+                                }}
+                                aria-label="إلغاء تعديل تاريخ الميلاد"
+                                className="p-1 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 rounded-lg cursor-pointer"
+                              >
+                                <X className="w-3.5 h-3.5" aria-hidden="true" />
+                              </button>
+                            </div>
+                          ) : m.birthDate ? (
+                            <div className="inline-flex items-center gap-1.5">
+                              <span className="font-mono tabular-nums text-xs text-slate-700 dark:text-slate-300">
+                                {m.birthDate}
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => handleStartEditBirthDate(m)}
+                                aria-label={`تعديل تاريخ ميلاد ${m.fullName}`}
+                                className="p-1 rounded-md text-slate-400 hover:text-[#1E3A8A] dark:hover:text-[#F2D17B] hover:bg-amber-50 dark:hover:bg-slate-800 cursor-pointer"
+                              >
+                                <Pencil className="w-3.5 h-3.5" aria-hidden="true" />
+                              </button>
+                            </div>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => handleStartEditBirthDate(m)}
+                              aria-label={`إضافة تاريخ ميلاد ${m.fullName}`}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-bold text-amber-800 dark:text-amber-200 bg-amber-50 dark:bg-amber-950/40 border border-amber-300/80 dark:border-amber-800/70 rounded-lg hover:bg-amber-100 dark:hover:bg-amber-900/40 transition-colors cursor-pointer"
+                            >
+                              <Calendar className="w-3 h-3" aria-hidden="true" />
+                              <span>إضافة تاريخ ميلاد</span>
+                            </button>
+                          )}
                         </td>
 
                         <td className="py-3 px-4 font-mono tabular-nums text-xs text-slate-600 dark:text-slate-400 hidden md:table-cell whitespace-nowrap">
@@ -460,28 +540,6 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({ mode }) => {
                             {summary.totalCount}
                           </span>
                         </td>
-
-                        <td className="py-3 px-4 text-end">
-                          <div className="flex flex-col items-end gap-1">
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setNoteMember(m);
-                                setNoteText('');
-                              }}
-                              aria-label={`إرسال ملاحظة عن ${m.fullName}`}
-                              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-[#0E2A47] dark:text-amber-200 bg-amber-50 dark:bg-slate-800 border border-amber-300/80 dark:border-slate-700 rounded-lg hover:bg-amber-100 dark:hover:bg-slate-700 transition-colors whitespace-nowrap cursor-pointer"
-                            >
-                              <Lock className="w-3.5 h-3.5 text-[#C99B3B]" aria-hidden="true" />
-                              <span>ملاحظات</span>
-                            </button>
-                            {sentBadge && (
-                              <span className="text-[11px] font-semibold text-emerald-700 dark:text-emerald-400">
-                                تم إرسال الملاحظة للمسؤولين بنجاح ✓
-                              </span>
-                            )}
-                          </div>
-                        </td>
                       </tr>
                     );
                   })}
@@ -491,18 +549,23 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({ mode }) => {
           )}
         </div>
       ) : (
-        /* TODAY'S ATTENDANCE TAB */
+        /* TODAY'S ATTENDANCE TAB — strictly ordered by exact arrival timestamp with preserved global rank */
         <div className="bg-white dark:bg-slate-900 border border-amber-200/70 dark:border-slate-800 rounded-2xl shadow-sm overflow-hidden">
           <div className="px-5 py-3.5 border-b border-amber-200/60 dark:border-slate-800 bg-amber-50/40 dark:bg-slate-950/60 flex flex-wrap items-center justify-between gap-2">
-            <h3 className="font-bold text-[#0E2A47] dark:text-slate-100 text-sm">
-              كشف حضور اليوم المباشر ({presentMembers.length} حاضر)
-            </h3>
+            <div>
+              <h3 className="font-bold text-[#0E2A47] dark:text-slate-100 text-sm">
+                كشف حضور اليوم المباشر ({orderedPresentEntries.length} حاضر)
+              </h3>
+              <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                مرتب حسب وقت تسجيل الحضور الفعلي بالثانية مع الحفاظ على رقم الترتيب العام للحضور
+              </p>
+            </div>
             <span className="text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400">
               {activeDate}
             </span>
           </div>
 
-          {presentMembers.length === 0 ? (
+          {orderedPresentEntries.length === 0 ? (
             <div className="py-14 px-6 text-center space-y-2">
               <p className="text-base font-bold text-[#0E2A47] dark:text-slate-100">
                 لم يتم تسجيل حضور اليوم بعد
@@ -517,7 +580,7 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({ mode }) => {
               <table className="w-full text-sm border-collapse">
                 <thead>
                   <tr className="bg-emerald-50/70 dark:bg-slate-950/70 border-b border-emerald-200/70 dark:border-slate-800 text-xs font-bold text-emerald-900 dark:text-emerald-300">
-                    <th className="py-3.5 px-4 text-start">#</th>
+                    <th className="py-3.5 px-4 text-start">الترتيب</th>
                     <th className="py-3.5 px-4 text-start">الاسم</th>
                     <th className="py-3.5 px-4 text-start">القطاع</th>
                     <th className="py-3.5 px-4 text-start">رقم التليفون</th>
@@ -527,75 +590,76 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({ mode }) => {
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                  {presentMembers.map((m, idx) => {
-                    const rec = todayRecordsByMember.get(m.id);
-                    return (
-                      <tr
-                        key={m.id}
-                        className="hover:bg-emerald-50/30 dark:hover:bg-slate-800/40 transition-colors"
-                      >
-                        <td className="py-3 px-4 font-mono tabular-nums text-xs text-slate-500">
-                          {idx + 1}
-                        </td>
-                        <td className="py-3 px-4">
-                          <p className="font-bold text-[#0E2A47] dark:text-slate-100">
-                            {m.fullName}
-                          </p>
-                          {m.stage && (
-                            <p className="text-xs text-slate-500 dark:text-slate-400">{m.stage}</p>
+                  {orderedPresentEntries.map(({ arrivalNumber, member: m, record: rec }) => (
+                    <tr
+                      key={rec.id}
+                      data-testid={`today-attendance-row-${m.id}`}
+                      data-arrival-number={arrivalNumber}
+                      className="hover:bg-emerald-50/30 dark:hover:bg-slate-800/40 transition-colors"
+                    >
+                      <td className="py-3 px-4">
+                        <span className="inline-flex items-center justify-center min-w-8 px-2 py-0.5 rounded-lg bg-[#0E2A47] text-[#F2D17B] font-mono tabular-nums text-xs font-extrabold shadow-xs">
+                          #{arrivalNumber}
+                        </span>
+                      </td>
+                      <td className="py-3 px-4">
+                        <p className="font-bold text-[#0E2A47] dark:text-slate-100">
+                          {m.fullName}
+                        </p>
+                        {m.stage && (
+                          <p className="text-xs text-slate-500 dark:text-slate-400">{m.stage}</p>
+                        )}
+                      </td>
+                      <td className="py-3 px-4">
+                        <span
+                          className={`px-2 py-0.5 rounded-md text-[11px] font-bold ${
+                            m.gender === 'male'
+                              ? 'bg-indigo-100 text-indigo-800 dark:bg-indigo-950/60 dark:text-indigo-300'
+                              : 'bg-rose-100 text-rose-800 dark:bg-rose-950/60 dark:text-rose-300'
+                          }`}
+                        >
+                          {m.gender === 'male' ? 'شباب' : 'شابات'}
+                        </span>
+                      </td>
+                      <td className="py-3 px-4">
+                        <div className="flex items-center gap-2">
+                          <span className="font-mono tabular-nums text-xs text-slate-700 dark:text-slate-300">
+                            {m.phone}
+                          </span>
+                          {m.phone && m.phone !== '—' && (
+                            <a
+                              href={buildWhatsAppUrl(m.phone)}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              aria-label={`واتساب ${m.fullName}`}
+                              className="p-1.5 rounded-lg bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-100"
+                            >
+                              <MessageCircle className="w-3.5 h-3.5" aria-hidden="true" />
+                            </a>
                           )}
-                        </td>
-                        <td className="py-3 px-4">
-                          <span
-                            className={`px-2 py-0.5 rounded-md text-[11px] font-bold ${
-                              m.gender === 'male'
-                                ? 'bg-indigo-100 text-indigo-800 dark:bg-indigo-950/60 dark:text-indigo-300'
-                                : 'bg-rose-100 text-rose-800 dark:bg-rose-950/60 dark:text-rose-300'
-                            }`}
-                          >
-                            {m.gender === 'male' ? 'شباب' : 'شابات'}
-                          </span>
-                        </td>
-                        <td className="py-3 px-4">
-                          <div className="flex items-center gap-2">
-                            <span className="font-mono tabular-nums text-xs text-slate-700 dark:text-slate-300">
-                              {m.phone}
-                            </span>
-                            {m.phone && m.phone !== '—' && (
-                              <a
-                                href={buildWhatsAppUrl(m.phone)}
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                aria-label={`واتساب ${m.fullName}`}
-                                className="p-1.5 rounded-lg bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-100"
-                              >
-                                <MessageCircle className="w-3.5 h-3.5" aria-hidden="true" />
-                              </a>
-                            )}
-                          </div>
-                        </td>
-                        <td className="py-3 px-4 whitespace-nowrap">
-                          <span className="inline-flex items-center gap-1 bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 px-2.5 py-0.5 rounded-lg text-xs font-mono tabular-nums font-semibold border border-emerald-200/70 dark:border-emerald-900">
-                            <CheckCircle2 className="w-3.5 h-3.5" aria-hidden="true" />
-                            <span>{rec ? formatTimeFromUTC(rec.timestampUTC) : '—'}</span>
-                          </span>
-                        </td>
-                        <td className="py-3 px-4 text-xs text-slate-600 dark:text-slate-400 hidden sm:table-cell">
-                          {rec?.recordedByName || '—'}
-                        </td>
-                        <td className="py-3 px-4 text-end">
-                          <button
-                            type="button"
-                            onClick={() => toggleAttendance(m.id, activeDate)}
-                            aria-label={`إلغاء حضور ${m.fullName}`}
-                            className="px-2.5 py-1 text-xs font-semibold text-red-700 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/40 rounded-lg transition-colors cursor-pointer"
-                          >
-                            إلغاء
-                          </button>
-                        </td>
-                      </tr>
-                    );
-                  })}
+                        </div>
+                      </td>
+                      <td className="py-3 px-4 whitespace-nowrap">
+                        <span className="inline-flex items-center gap-1 bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 px-2.5 py-0.5 rounded-lg text-xs font-mono tabular-nums font-semibold border border-emerald-200/70 dark:border-emerald-900">
+                          <CheckCircle2 className="w-3.5 h-3.5" aria-hidden="true" />
+                          <span>{formatTimeWithSecondsFromUTC(rec.timestampUTC)}</span>
+                        </span>
+                      </td>
+                      <td className="py-3 px-4 text-xs text-slate-600 dark:text-slate-400 hidden sm:table-cell">
+                        {rec.recordedByName || '—'}
+                      </td>
+                      <td className="py-3 px-4 text-end">
+                        <button
+                          type="button"
+                          onClick={() => toggleAttendance(m.id, activeDate)}
+                          aria-label={`إلغاء حضور ${m.fullName}`}
+                          className="px-2.5 py-1 text-xs font-semibold text-red-700 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/40 rounded-lg transition-colors cursor-pointer"
+                        >
+                          إلغاء
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
                 </tbody>
               </table>
             </div>
@@ -603,82 +667,14 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({ mode }) => {
         </div>
       )}
 
-      {/* Confidential Note Modal */}
-      {noteMember && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/60 backdrop-blur-xs"
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="confidential-note-title"
-        >
-          <div className="w-full max-w-md bg-white dark:bg-slate-900 border border-amber-200 dark:border-slate-700 rounded-2xl shadow-2xl p-6">
-            <div className="flex items-center justify-between mb-4">
-              <div className="flex items-center gap-2">
-                <Lock className="w-5 h-5 text-[#C99B3B]" aria-hidden="true" />
-                <h3
-                  id="confidential-note-title"
-                  className="text-base font-bold text-[#0E2A47] dark:text-slate-100"
-                >
-                  إرسال ملاحظة للمسؤولين
-                </h3>
-              </div>
-              <button
-                type="button"
-                onClick={() => setNoteMember(null)}
-                aria-label="إغلاق"
-                className="p-1 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
-              >
-                <X className="w-5 h-5" aria-hidden="true" />
-              </button>
-            </div>
-
-            <div className="mb-4 p-3 rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200/80 dark:border-amber-900/50 text-xs text-[#0E2A47] dark:text-amber-200 flex items-start gap-2">
-              <ShieldAlert className="w-4 h-4 text-[#C99B3B] shrink-0 mt-0.5" aria-hidden="true" />
-              <span>
-                الملاحظة الخاصة بالمخدوم <strong>{noteMember.fullName}</strong> ستختفي فوراً من
-                شاشتك بعد الإرسال وستظهر لمسؤولي الأسرة فقط.
-              </span>
-            </div>
-
-            <form onSubmit={handleSendNote} className="space-y-4">
-              <div>
-                <label
-                  htmlFor="attendance-secret-note"
-                  className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1.5"
-                >
-                  نص الملاحظة
-                </label>
-                <textarea
-                  id="attendance-secret-note"
-                  rows={4}
-                  required
-                  value={noteText}
-                  onChange={(e) => setNoteText(e.target.value)}
-                  placeholder="اكتب الملاحظة هنا..."
-                  className="w-full px-3.5 py-2.5 text-sm bg-[#FCF9F2]/60 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-xl text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-[#1E3A8A]"
-                />
-              </div>
-
-              <div className="flex items-center justify-end gap-2">
-                <button
-                  type="button"
-                  onClick={() => setNoteMember(null)}
-                  className="px-4 py-2 text-xs font-semibold text-slate-600 dark:text-slate-300 border border-slate-300 dark:border-slate-700 rounded-xl hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
-                >
-                  إلغاء
-                </button>
-                <button
-                  type="submit"
-                  className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-bold bg-gradient-to-l from-[#0E2A47] to-[#1E3A8A] text-white rounded-xl hover:brightness-110 cursor-pointer"
-                >
-                  <Send className="w-3.5 h-3.5" aria-hidden="true" />
-                  <span>حفظ وإرسال الملاحظة</span>
-                </button>
-              </div>
-            </form>
-          </div>
-        </div>
-      )}
+      {/* Add New Member Modal inside تسجيل الحضور */}
+      <MemberFormModal
+        open={addModalOpen}
+        lockGender={isAdmin ? undefined : currentUser.gender}
+        showStage={false}
+        onClose={() => setAddModalOpen(false)}
+        onSubmit={(payload) => addMember(payload)}
+      />
     </div>
   );
 };

@@ -25,8 +25,10 @@ import type {
 import {
   autoDistributeVisitation,
   buildCacheBustedCloudUrl,
+  canonicalizePhoneForDuplicate,
   DEFAULT_CLOUD_WEB_APP_URL,
   extractCloudPayload,
+  findDuplicateMember,
   getAllowedTabsForUser,
   getCloudSnapshotSignature,
   getCurrentEgyptDate,
@@ -88,8 +90,10 @@ interface AppContextValue {
   rejectServantRegistration: (id: string) => void;
   // Members
   members: Member[];
-  addMember: (member: Omit<Member, 'id' | 'isVisited'>) => void;
-  updateMember: (member: Member) => void;
+  addMember: (
+    member: Omit<Member, 'id' | 'isVisited'>
+  ) => { ok: true } | { ok: false; error: string };
+  updateMember: (member: Member) => { ok: true } | { ok: false; error: string };
   deleteMember: (id: string) => void;
   importMembersBulk: (rows: Omit<Member, 'id'>[], mode: 'merge' | 'replace') => number;
   // Attendance
@@ -622,24 +626,62 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     pushToast('تم حذف الحساب بنجاح', 'info');
   };
 
-  const addMember = (memberData: Omit<Member, 'id' | 'isVisited'>) => {
+  const addMember = (
+    memberData: Omit<Member, 'id' | 'isVisited'>
+  ): { ok: true } | { ok: false; error: string } => {
+    const cleanName = memberData.fullName.replace(/\s+/g, ' ').trim();
+    const cleanPhone = memberData.phone.trim();
+    const dup = findDuplicateMember(members, cleanName, cleanPhone);
+    if (dup) {
+      const error =
+        dup.duplicateType === 'name'
+          ? `المخدوم «${dup.existingMember.fullName}» مسجل بالفعل في قاعدة البيانات (لا يسمح بالتكرار)`
+          : `رقم التليفون مسجل بالفعل للمخدوم «${dup.existingMember.fullName}» في قاعدة البيانات (لا يسمح بالتكرار)`;
+      pushToast(error, 'warning');
+      return { ok: false, error };
+    }
+
     const newMember: Member = {
       ...memberData,
-      fullName: memberData.fullName.replace(/\s+/g, ' ').trim(),
+      fullName: cleanName,
+      phone: cleanPhone,
+      birthDate: memberData.birthDate?.trim() ?? '',
+      stage: memberData.stage?.trim() ?? '',
       id: `mem-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
       isVisited: false,
     };
     setMembers((prev) => sortMembersAlphabetically([...prev, newMember]));
     markLocalEdit();
     pushToast(`تمت إضافة المخدوم ${newMember.fullName} بالترتيب الأبجدي في قاعدة البيانات`, 'success');
+    return { ok: true };
   };
 
-  const updateMember = (updated: Member) => {
+  const updateMember = (updated: Member): { ok: true } | { ok: false; error: string } => {
+    const cleanName = updated.fullName.replace(/\s+/g, ' ').trim();
+    const cleanPhone = updated.phone.trim();
+    const dup = findDuplicateMember(members, cleanName, cleanPhone, updated.id);
+    if (dup) {
+      const error =
+        dup.duplicateType === 'name'
+          ? `المخدوم «${dup.existingMember.fullName}» مسجل بالفعل في قاعدة البيانات (لا يسمح بالتكرار)`
+          : `رقم التليفون مسجل بالفعل للمخدوم «${dup.existingMember.fullName}» في قاعدة البيانات (لا يسمح بالتكرار)`;
+      pushToast(error, 'warning');
+      return { ok: false, error };
+    }
+
+    const cleanUpdated: Member = {
+      ...updated,
+      fullName: cleanName,
+      phone: cleanPhone,
+      birthDate: updated.birthDate?.trim() ?? '',
+      stage: updated.stage?.trim() ?? '',
+    };
     setMembers((prev) =>
-      sortMembersAlphabetically(prev.map((m) => (m.id === updated.id ? updated : m)))
+      sortMembersAlphabetically(prev.map((m) => (m.id === cleanUpdated.id ? cleanUpdated : m)))
     );
     markLocalEdit();
-    pushToast(`تم تحديث بيانات ${updated.fullName}`, 'success');
+    pushToast(`تم تحديث بيانات ${cleanUpdated.fullName}`, 'success');
+    return { ok: true };
   };
 
   const deleteMember = (id: string) => {
@@ -666,35 +708,55 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     if (rows.length === 0) return 0;
     const now = Date.now();
     if (mode === 'replace') {
-      const fresh: Member[] = sortMembersAlphabetically(
-        rows.map((r, i) => ({
+      const seenNames = new Set<string>();
+      const seenPhones = new Set<string>();
+      const deduped: Member[] = [];
+      rows.forEach((r, i) => {
+        const cleanName = r.fullName.replace(/\s+/g, ' ').trim();
+        const norm = normalizeArabic(cleanName);
+        if (!norm || seenNames.has(norm)) return;
+        const canonPhone = canonicalizePhoneForDuplicate(r.phone);
+        if (canonPhone && canonPhone.length >= 7 && seenPhones.has(canonPhone)) return;
+        seenNames.add(norm);
+        if (canonPhone && canonPhone.length >= 7) seenPhones.add(canonPhone);
+        deduped.push({
           ...r,
+          fullName: cleanName,
           id: `mem-imp-${now}-${i}`,
-        }))
-      );
+        });
+      });
+      const fresh = sortMembersAlphabetically(deduped);
       setMembers(fresh);
       setAttendanceRecords([]);
       setVisitationAssignments([]);
       markLocalEdit();
-      pushToast(`تم استبدال قاعدة البيانات واستيراد ${fresh.length} مخدوم بنجاح`, 'success');
+      pushToast(`تم استبدال قاعدة البيانات واستيراد ${fresh.length} مخدوم بدون تكرار بنجاح`, 'success');
       return fresh.length;
     }
 
     const existingNames = new Set(members.map((m) => normalizeArabic(m.fullName)));
+    const existingPhones = new Set(
+      members
+        .map((m) => canonicalizePhoneForDuplicate(m.phone))
+        .filter((p) => p.length >= 7)
+    );
     const additions: Member[] = [];
     rows.forEach((r, i) => {
-      const norm = normalizeArabic(r.fullName);
-      if (!existingNames.has(norm)) {
-        existingNames.add(norm);
-        additions.push({ ...r, id: `mem-imp-${now}-${i}` });
-      }
+      const cleanName = r.fullName.replace(/\s+/g, ' ').trim();
+      const norm = normalizeArabic(cleanName);
+      if (!norm || existingNames.has(norm)) return;
+      const canonPhone = canonicalizePhoneForDuplicate(r.phone);
+      if (canonPhone && canonPhone.length >= 7 && existingPhones.has(canonPhone)) return;
+      existingNames.add(norm);
+      if (canonPhone && canonPhone.length >= 7) existingPhones.add(canonPhone);
+      additions.push({ ...r, fullName: cleanName, id: `mem-imp-${now}-${i}` });
     });
     if (additions.length > 0) {
       setMembers((prev) => sortMembersAlphabetically([...prev, ...additions]));
       markLocalEdit();
-      pushToast(`تم استيراد ${additions.length} مخدوم جديد بنجاح`, 'success');
+      pushToast(`تم استيراد ${additions.length} مخدوم جديد بدون تكرار بنجاح`, 'success');
     } else {
-      pushToast('جميع الأسماء في الملف مسجلة بالفعل في قاعدة البيانات', 'info');
+      pushToast('جميع الأسماء أو أرقام التليفونات في الملف مسجلة بالفعل في قاعدة البيانات', 'info');
     }
     return additions.length;
   };
@@ -754,6 +816,18 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       markLocalEdit();
       pushToast(`تم تسجيل حضور ${matched.fullName} بنجاح ✅`, 'success');
       return { status: 'checked_in', memberName: matched.fullName };
+    }
+
+    // Prevent duplicating a member that already exists in another sector
+    const existsInOtherSector = members.find((m) => normalizeArabic(m.fullName) === norm);
+    if (existsInOtherSector) {
+      pushToast(
+        `المخدوم «${existsInOtherSector.fullName}» مسجل بالفعل في قطاع ${
+          existsInOtherSector.gender === 'male' ? 'الشباب' : 'الشابات'
+        }`,
+        'warning'
+      );
+      return { status: 'invalid', memberName: cleanName };
     }
 
     // New visitor/guest not yet in database — add & check in immediately

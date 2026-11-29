@@ -15,12 +15,13 @@ import type { Gender, Member } from '../types/app';
 import {
   decodeSpreadsheetText,
   findDatabaseSheetName,
-  formatTimeFromUTC,
+  formatTimeWithSecondsFromUTC,
   matchesArabicSearch,
   matchesMemberSearch,
   parseSheetMatrixToMembers,
   sortMembersAlphabetically,
 } from '../utils/augustineLogic';
+import { MemberFormModal, type MemberFormSubmission } from './MemberFormModal';
 
 export const MasterDatabaseView: React.FC = () => {
   const {
@@ -44,12 +45,6 @@ export const MasterDatabaseView: React.FC = () => {
   // Add/Edit Member Modal
   const [memberModalOpen, setMemberModalOpen] = useState(false);
   const [editingMember, setEditingMember] = useState<Member | null>(null);
-  const [fullName, setFullName] = useState('');
-  const [phone, setPhone] = useState('');
-  const [birthDate, setBirthDate] = useState('');
-  const [gender, setGender] = useState<Gender>('male');
-  const [stage, setStage] = useState('');
-  const [formError, setFormError] = useState('');
 
   // Safe delete confirmation modals
   const [deleteTarget, setDeleteTarget] = useState<
@@ -81,51 +76,34 @@ export const MasterDatabaseView: React.FC = () => {
 
   const openAddModal = () => {
     setEditingMember(null);
-    setFullName('');
-    setPhone('');
-    setBirthDate('2001-01-01');
-    setGender('male');
-    setStage('');
-    setFormError('');
     setMemberModalOpen(true);
   };
 
   const openEditModal = (m: Member) => {
     setEditingMember(m);
-    setFullName(m.fullName);
-    setPhone(m.phone);
-    setBirthDate(m.birthDate);
-    setGender(m.gender);
-    setStage(m.stage || '');
-    setFormError('');
     setMemberModalOpen(true);
   };
 
-  const handleSaveMember = (e: React.FormEvent) => {
-    e.preventDefault();
-    if (fullName.trim().length < 3 || !phone.trim()) {
-      setFormError('يرجى إدخال الاسم الثلاثي ورقم التليفون بشكل صحيح');
-      return;
-    }
+  const handleSaveMember = (
+    payload: MemberFormSubmission
+  ): { ok: true } | { ok: false; error: string } => {
     if (editingMember) {
-      updateMember({
+      return updateMember({
         ...editingMember,
-        fullName: fullName.trim(),
-        phone: phone.trim(),
-        birthDate: birthDate || '2000-01-01',
-        gender,
-        stage: stage.trim(),
-      });
-    } else {
-      addMember({
-        fullName: fullName.trim(),
-        phone: phone.trim(),
-        birthDate: birthDate || '2000-01-01',
-        gender,
-        stage: stage.trim(),
+        fullName: payload.fullName,
+        phone: payload.phone,
+        birthDate: payload.birthDate,
+        gender: payload.gender,
+        stage: payload.stage,
       });
     }
-    setMemberModalOpen(false);
+    return addMember({
+      fullName: payload.fullName,
+      phone: payload.phone,
+      birthDate: payload.birthDate,
+      gender: payload.gender,
+      stage: payload.stage,
+    });
   };
 
   const handleFileImport = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -192,7 +170,7 @@ export const MasterDatabaseView: React.FC = () => {
     const logRows = attendanceRecords.map((r) => ({
       المخدوم: memberMap.get(r.memberId)?.fullName ?? '',
       'التاريخ (مصر)': r.dateUTC,
-      'وقت التسجيل': formatTimeFromUTC(r.timestampUTC),
+      'وقت التسجيل': formatTimeWithSecondsFromUTC(r.timestampUTC),
       'بواسطة الخادم': r.recordedByName,
     }));
 
@@ -512,7 +490,7 @@ export const MasterDatabaseView: React.FC = () => {
                         </td>
                         <td className="py-3 px-4 font-mono tabular-nums text-xs">{rec.dateUTC}</td>
                         <td className="py-3 px-4 font-mono tabular-nums text-xs text-emerald-700 dark:text-emerald-400">
-                          {formatTimeFromUTC(rec.timestampUTC)}
+                          {formatTimeWithSecondsFromUTC(rec.timestampUTC)}
                         </td>
                         <td className="py-3 px-4 text-xs text-slate-600 dark:text-slate-400">
                           {rec.recordedByName}
@@ -543,143 +521,14 @@ export const MasterDatabaseView: React.FC = () => {
         </div>
       )}
 
-      {/* Add/Edit Member Modal */}
-      {memberModalOpen && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/60 backdrop-blur-xs"
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="member-modal-title"
-        >
-          <div className="w-full max-w-lg bg-white dark:bg-slate-900 border border-amber-200 dark:border-slate-700 rounded-2xl shadow-2xl p-6">
-            <div className="flex items-center justify-between mb-4">
-              <h3
-                id="member-modal-title"
-                className="text-base font-bold text-[#0E2A47] dark:text-slate-100"
-              >
-                {editingMember ? 'تعديل بيانات المخدوم' : 'إضافة مخدوم جديد'}
-              </h3>
-              <button
-                type="button"
-                onClick={() => setMemberModalOpen(false)}
-                aria-label="إغلاق"
-                className="p-1 text-slate-400 hover:text-slate-700"
-              >
-                <X className="w-5 h-5" aria-hidden="true" />
-              </button>
-            </div>
-
-            <form onSubmit={handleSaveMember} className="space-y-4">
-              <div>
-                <label
-                  htmlFor="db-member-name"
-                  className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1"
-                >
-                  الاسم الثلاثي
-                </label>
-                <input
-                  id="db-member-name"
-                  type="text"
-                  value={fullName}
-                  onChange={(e) => setFullName(e.target.value)}
-                  className="w-full px-3.5 py-2 text-sm bg-[#FCF9F2]/60 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-xl"
-                />
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div>
-                  <label
-                    htmlFor="db-member-phone"
-                    className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1"
-                  >
-                    رقم التليفون
-                  </label>
-                  <input
-                    id="db-member-phone"
-                    type="tel"
-                    value={phone}
-                    onChange={(e) => setPhone(e.target.value)}
-                    className="w-full px-3.5 py-2 text-sm font-mono bg-[#FCF9F2]/60 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-xl"
-                  />
-                </div>
-                <div>
-                  <label
-                    htmlFor="db-member-bday"
-                    className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1"
-                  >
-                    تاريخ الميلاد
-                  </label>
-                  <input
-                    id="db-member-bday"
-                    type="date"
-                    value={birthDate}
-                    onChange={(e) => setBirthDate(e.target.value)}
-                    className="w-full px-3.5 py-2 text-sm font-mono bg-[#FCF9F2]/60 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-xl"
-                  />
-                </div>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div>
-                  <label
-                    htmlFor="db-member-gender"
-                    className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1"
-                  >
-                    النوع / القطاع
-                  </label>
-                  <select
-                    id="db-member-gender"
-                    value={gender}
-                    onChange={(e) => setGender(e.target.value as Gender)}
-                    className="w-full px-3.5 py-2 text-sm bg-[#FCF9F2]/60 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-xl"
-                  >
-                    <option value="male">شباب (ذكر)</option>
-                    <option value="female">شابات (أنثى)</option>
-                  </select>
-                </div>
-                <div>
-                  <label
-                    htmlFor="db-member-stage"
-                    className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1"
-                  >
-                    الكلية / الخريجين
-                  </label>
-                  <input
-                    id="db-member-stage"
-                    type="text"
-                    value={stage}
-                    onChange={(e) => setStage(e.target.value)}
-                    placeholder="مثال: هندسة - الفرقة الثالثة"
-                    className="w-full px-3.5 py-2 text-sm bg-[#FCF9F2]/60 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-xl"
-                  />
-                </div>
-              </div>
-
-              {formError && (
-                <p role="alert" className="text-xs font-semibold text-red-700 dark:text-red-400">
-                  {formError}
-                </p>
-              )}
-
-              <div className="flex justify-end gap-2 pt-2">
-                <button
-                  type="button"
-                  onClick={() => setMemberModalOpen(false)}
-                  className="px-4 py-2 text-xs font-semibold border border-slate-300 dark:border-slate-700 rounded-xl cursor-pointer"
-                >
-                  إلغاء
-                </button>
-                <button
-                  type="submit"
-                  className="px-4 py-2 text-xs font-bold bg-[#0E2A47] hover:bg-[#1E3A8A] text-white rounded-xl cursor-pointer"
-                >
-                  حفظ البيانات
-                </button>
-              </div>
-            </form>
-          </div>
-        </div>
-      )}
+      {/* Add/Edit Member Modal (shared validation & zero-duplicate enforcement) */}
+      <MemberFormModal
+        open={memberModalOpen}
+        editingMember={editingMember}
+        showStage={true}
+        onClose={() => setMemberModalOpen(false)}
+        onSubmit={handleSaveMember}
+      />
 
       {/* Safe Delete Confirmation Modal */}
       {deleteTarget && (

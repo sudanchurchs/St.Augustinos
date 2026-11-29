@@ -3,16 +3,17 @@ import { Calendar as CalendarIcon, CheckCircle2, Download, Printer, Search, X } 
 import * as XLSX from 'xlsx';
 import { useApp } from '../context/AppContext';
 import type { Gender } from '../types/app';
-import { formatTimeFromUTC, matchesMemberSearch } from '../utils/augustineLogic';
+import {
+  buildOrderedAttendanceForDate,
+  formatTimeWithSecondsFromUTC,
+} from '../utils/augustineLogic';
 import { InteractiveCalendarPopover } from './InteractiveCalendarPopover';
 
 export const AttendanceByDateView: React.FC = () => {
-  const { attendanceRecords, members, todayUTC, pushToast } = useApp();
+  const { attendanceRecords, members, currentUser, todayUTC, pushToast } = useApp();
   const [selectedDate, setSelectedDate] = useState<string>(todayUTC);
   const [genderFilter, setGenderFilter] = useState<'all' | Gender>('all');
   const [search, setSearch] = useState('');
-
-  const memberMap = useMemo(() => new Map(members.map((m) => [m.id, m])), [members]);
 
   const highlightedDates = useMemo(() => {
     const s = new Set<string>();
@@ -28,24 +29,25 @@ export const AttendanceByDateView: React.FC = () => {
   }, [highlightedDates]);
 
   const dayRows = useMemo(() => {
-    return attendanceRecords
-      .filter((r) => r.dateUTC === selectedDate)
-      .map((r) => ({ record: r, member: memberMap.get(r.memberId) }))
-      .filter((pair) => {
-        if (!pair.member) return false;
-        if (genderFilter !== 'all' && pair.member.gender !== genderFilter) return false;
-        return matchesMemberSearch(pair.member, search);
-      });
-  }, [attendanceRecords, selectedDate, memberMap, genderFilter, search]);
+    if (!currentUser) return [];
+    return buildOrderedAttendanceForDate({
+      records: attendanceRecords,
+      members,
+      dateUTC: selectedDate,
+      user: currentUser,
+      adminGenderFilter: genderFilter,
+      searchQuery: search,
+    });
+  }, [attendanceRecords, members, selectedDate, currentUser, genderFilter, search]);
 
   const handleExportExcel = () => {
-    const data = dayRows.map(({ record, member }, idx) => ({
-      '#': idx + 1,
-      الاسم: member?.fullName ?? '',
-      القطاع: member?.gender === 'male' ? 'شباب' : 'شابات',
-      'رقم التليفون': member?.phone ?? '',
+    const data = dayRows.map(({ arrivalNumber, record, member }) => ({
+      'الترتيب': arrivalNumber,
+      الاسم: member.fullName,
+      القطاع: member.gender === 'male' ? 'شباب' : 'شابات',
+      'رقم التليفون': member.phone,
       'التاريخ (مصر)': record.dateUTC,
-      'وقت التسجيل': formatTimeFromUTC(record.timestampUTC),
+      'وقت التسجيل': formatTimeWithSecondsFromUTC(record.timestampUTC),
       'بواسطة الخادم': record.recordedByName,
     }));
     const ws = XLSX.utils.json_to_sheet(data);
@@ -243,27 +245,27 @@ export const AttendanceByDateView: React.FC = () => {
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                {dayRows.map(({ record, member }, idx) => (
+                {dayRows.map(({ arrivalNumber, record, member }) => (
                   <tr key={record.id} className="hover:bg-amber-50/30 dark:hover:bg-slate-800/40">
-                    <td className="py-3 px-4 font-mono tabular-nums text-xs text-slate-500">
-                      {idx + 1}
+                    <td className="py-3 px-4 font-mono tabular-nums text-xs font-extrabold text-[#0E2A47] dark:text-[#F2D17B]">
+                      {arrivalNumber}
                     </td>
                     <td className="py-3 px-4 font-bold text-[#0E2A47] dark:text-slate-100">
-                      {member?.fullName}
+                      {member.fullName}
                     </td>
                     <td className="py-3 px-4 text-xs">
                       <span
                         className={`px-2 py-0.5 rounded-md font-bold ${
-                          member?.gender === 'male'
+                          member.gender === 'male'
                             ? 'bg-indigo-100 text-indigo-800 dark:bg-indigo-950/60 dark:text-indigo-300'
                             : 'bg-rose-100 text-rose-800 dark:bg-rose-950/60 dark:text-rose-300'
                         }`}
                       >
-                        {member?.gender === 'male' ? 'شباب' : 'شابات'}
+                        {member.gender === 'male' ? 'شباب' : 'شابات'}
                       </span>
                     </td>
                     <td className="py-3 px-4 font-mono tabular-nums text-xs text-slate-700 dark:text-slate-300">
-                      {member?.phone}
+                      {member.phone}
                     </td>
                     <td className="py-3 px-4">
                       <span className="inline-flex items-center gap-1 text-emerald-700 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/50 px-2.5 py-0.5 rounded-lg text-xs font-semibold">
@@ -272,7 +274,7 @@ export const AttendanceByDateView: React.FC = () => {
                       </span>
                     </td>
                     <td className="py-3 px-4 font-mono tabular-nums text-xs text-emerald-700 dark:text-emerald-400 font-semibold">
-                      {formatTimeFromUTC(record.timestampUTC)}
+                      {formatTimeWithSecondsFromUTC(record.timestampUTC)}
                     </td>
                     <td className="py-3 px-4 text-xs text-slate-600 dark:text-slate-400">
                       {record.recordedByName}

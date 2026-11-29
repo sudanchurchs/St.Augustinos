@@ -120,6 +120,20 @@ export function formatTimeFromUTC(iso: string): string {
   }
 }
 
+export function formatTimeWithSecondsFromUTC(iso: string): string {
+  try {
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return '';
+    if (EGYPT_TIME_FORMATTER) {
+      return EGYPT_TIME_FORMATTER.format(d);
+    }
+    const cairoMs = d.getTime() + 2 * 60 * 60 * 1000;
+    return new Date(cairoMs).toISOString().slice(11, 19);
+  } catch {
+    return '';
+  }
+}
+
 /**
  * Normalizes Arabic text for forgiving search:
  * أ / إ / آ -> ا, ة -> ه, ى -> ي, strips tashkeel diacritics & extra spaces.
@@ -2008,6 +2022,261 @@ export function shouldApplyRemoteCloudSnapshot(params: {
   if (params.incomingSignature === params.lastAppliedSignature) return false;
   return true;
 }
+
+export interface OrderedAttendanceEntry {
+  /** Global 1-based arrival order across ALL members (males & females) on that date */
+  arrivalNumber: number;
+  member: Member;
+  record: AttendanceRecord;
+}
+
+/**
+ * Builds the exact chronological check-in list for a specific date:
+ * 1. Sorts ALL attendance records on `dateUTC` (across BOTH males and females) strictly
+ *    by check-in timestamp ascending (hour, minute, second, millisecond) — NEVER alphabetically.
+ * 2. Assigns each arrival its global 1-based `arrivalNumber` (#1, #2, #3, #4...).
+ * 3. Applies strict gender isolation (Male servant sees only males with their global numbers e.g. #1, #3;
+ *    Female servant sees only females with their global numbers e.g. #2, #4;
+ *    Admin sees all in full global order or filtered by adminGenderFilter preserving global numbers).
+ */
+export function buildOrderedAttendanceForDate(params: {
+  records: AttendanceRecord[];
+  members: Member[];
+  dateUTC: string;
+  user: UserAccount;
+  adminGenderFilter?: 'all' | Gender;
+  searchQuery?: string;
+}): OrderedAttendanceEntry[] {
+  const {
+    records,
+    members,
+    dateUTC,
+    user,
+    adminGenderFilter = 'all',
+    searchQuery = '',
+  } = params;
+
+  const memberById = new Map<string, Member>();
+  for (const m of members) memberById.set(m.id, m);
+
+  // Deduplicate by memberId on dateUTC keeping the earliest check-in timestamp
+  const earliestByMember = new Map<string, AttendanceRecord>();
+  for (const r of records) {
+    if (r.dateUTC !== dateUTC) continue;
+    if (!memberById.has(r.memberId)) continue;
+    const prev = earliestByMember.get(r.memberId);
+    if (!prev) {
+      earliestByMember.set(r.memberId, r);
+    } else {
+      const tCur = Date.parse(r.timestampUTC);
+      const tPrev = Date.parse(prev.timestampUTC);
+      if (Number.isFinite(tCur) && (!Number.isFinite(tPrev) || tCur < tPrev)) {
+        earliestByMember.set(r.memberId, r);
+      }
+    }
+  }
+
+  // Sort globally by exact timestamp (hour:minute:second:ms) ascending
+  const globalSorted = Array.from(earliestByMember.values()).sort((a, b) => {
+    const tA = Date.parse(a.timestampUTC);
+    const tB = Date.parse(b.timestampUTC);
+    if (Number.isFinite(tA) && Number.isFinite(tB) && tA !== tB) {
+      return tA - tB;
+    }
+    const cmpTs = a.timestampUTC.localeCompare(b.timestampUTC);
+    if (cmpTs !== 0) return cmpTs;
+    return a.id.localeCompare(b.id);
+  });
+
+  const ranked: OrderedAttendanceEntry[] = [];
+  globalSorted.forEach((record, index) => {
+    const member = memberById.get(record.memberId);
+    if (!member) return;
+    ranked.push({
+      arrivalNumber: index + 1,
+      member,
+      record,
+    });
+  });
+
+  return ranked.filter(({ member }) => {
+    if (user.role !== 'admin') {
+      if (member.gender !== user.gender) return false;
+    } else if (adminGenderFilter !== 'all' && member.gender !== adminGenderFilter) {
+      return false;
+    }
+    if (searchQuery.trim()) {
+      return matchesMemberSearch(member, searchQuery);
+    }
+    return true;
+  });
+}
+
+export type PhoneCountryCode = 'EG' | 'SD';
+
+export const PHONE_COUNTRY_CONFIG: Record<
+  PhoneCountryCode,
+  {
+    code: PhoneCountryCode;
+    label: string;
+    dialCode: string;
+    requiredDigits: number;
+    placeholder: string;
+  }
+> = {
+  EG: {
+    code: 'EG',
+    label: 'مصر',
+    dialCode: '+20',
+    requiredDigits: 10,
+    placeholder: '10XXXXXXXX (10 أرقام)',
+  },
+  SD: {
+    code: 'SD',
+    label: 'السودان',
+    dialCode: '+249',
+    requiredDigits: 9,
+    placeholder: '9XXXXXXXX (9 أرقام)',
+  },
+};
+
+/**
+ * Validates that a member's name is strictly tripartite (الاسم الثلاثي — at least 3 valid words).
+ */
+export function validateTripartiteName(
+  rawName: string
+): { ok: true; cleanName: string } | { ok: false; error: string } {
+  const cleanName = rawName.replace(/\s+/g, ' ').trim();
+  if (!cleanName) {
+    return { ok: false, error: 'يرجى إدخال الاسم الثلاثي للمخدوم' };
+  }
+  const parts = cleanName.split(' ').filter((w) => w.length > 0);
+  if (parts.length < 3) {
+    return {
+      ok: false,
+      error: 'يجب إدخال الاسم ثلاثياً على الأقل (مثال: الاسم الأول + اسم الأب + اسم الجد)',
+    };
+  }
+  if (parts.some((w) => w.replace(/[^\p{L}\p{N}]/gu, '').length < 2)) {
+    return {
+      ok: false,
+      error: 'يرجى كتابة كل جزء من الاسم الثلاثي بشكل واضح وكامل',
+    };
+  }
+  return { ok: true, cleanName };
+}
+
+/**
+ * Validates local phone digits against the chosen country code (Egypt = 10 digits, Sudan = 9 digits).
+ * Produces explicit Arabic error messages: "خطأ الرقم ناقص" or "خطأ الرقم زايد".
+ */
+export function validateCountryPhone(
+  country: PhoneCountryCode,
+  rawLocalDigits: string
+): { ok: true; formatted: string; localDigits: string } | { ok: false; error: string } {
+  const cfg = PHONE_COUNTRY_CONFIG[country];
+  const digits = normalizePhoneDigits(rawLocalDigits);
+
+  if (digits.length < cfg.requiredDigits) {
+    return {
+      ok: false,
+      error: `خطأ الرقم ناقص — يجب إدخال ${cfg.requiredDigits} أرقام بعد رمز ${cfg.label} (${cfg.dialCode})`,
+    };
+  }
+  if (digits.length > cfg.requiredDigits) {
+    return {
+      ok: false,
+      error: `خطأ الرقم زايد — يجب إدخال ${cfg.requiredDigits} أرقام فقط بعد رمز ${cfg.label} (${cfg.dialCode})`,
+    };
+  }
+  return {
+    ok: true,
+    formatted: `${cfg.dialCode}${digits}`,
+    localDigits: digits,
+  };
+}
+
+/**
+ * Parses an existing stored phone string into its country code ('EG' or 'SD') and local digits
+ * for pre-filling Edit Member forms seamlessly.
+ */
+export function parsePhoneToCountryAndLocal(phone: string): {
+  country: PhoneCountryCode;
+  localDigits: string;
+} {
+  const digits = normalizePhoneDigits(phone || '');
+  if (!digits) {
+    return { country: 'EG', localDigits: '' };
+  }
+  if (digits.startsWith('249')) {
+    return { country: 'SD', localDigits: digits.slice(3) };
+  }
+  if (digits.startsWith('00249')) {
+    return { country: 'SD', localDigits: digits.slice(5) };
+  }
+  if (digits.startsWith('20') && digits.length >= 11) {
+    return { country: 'EG', localDigits: digits.slice(2).replace(/^0/, '') };
+  }
+  if (digits.startsWith('0020')) {
+    return { country: 'EG', localDigits: digits.slice(4).replace(/^0/, '') };
+  }
+  if (digits.length === 11 && digits.startsWith('01')) {
+    return { country: 'EG', localDigits: digits.slice(1) };
+  }
+  if (digits.length === 10 && digits.startsWith('09')) {
+    return { country: 'SD', localDigits: digits.slice(1) };
+  }
+  if (digits.length === 9 && digits.startsWith('9')) {
+    return { country: 'SD', localDigits: digits };
+  }
+  return { country: 'EG', localDigits: digits };
+}
+
+/**
+ * Normalizes any Egyptian or Sudanese phone representation (010..., +2010..., 2010..., 09..., +2499...)
+ * into a single canonical digit string for airtight duplicate-phone detection across the database.
+ */
+export function canonicalizePhoneForDuplicate(phone: string): string {
+  const digits = normalizePhoneDigits(phone || '');
+  if (!digits) return '';
+  if (digits.startsWith('00249')) return `249${digits.slice(5).replace(/^0/, '')}`;
+  if (digits.startsWith('249')) return `249${digits.slice(3).replace(/^0/, '')}`;
+  if (digits.startsWith('0020')) return `20${digits.slice(4).replace(/^0/, '')}`;
+  if (digits.startsWith('20') && digits.length >= 11) return `20${digits.slice(2).replace(/^0/, '')}`;
+  if (digits.length === 11 && digits.startsWith('01')) return `20${digits.slice(1)}`;
+  if (digits.length === 10 && digits.startsWith('1')) return `20${digits}`;
+  if (digits.length === 10 && digits.startsWith('09')) return `249${digits.slice(1)}`;
+  if (digits.length === 9 && digits.startsWith('9')) return `249${digits}`;
+  return digits;
+}
+
+/**
+ * Checks whether a candidate member's name or phone already exists in the Master Database.
+ */
+export function findDuplicateMember(
+  members: Member[],
+  fullName: string,
+  phone: string,
+  excludeMemberId?: string
+): { duplicateType: 'name' | 'phone'; existingMember: Member } | null {
+  const normName = normalizeArabic(fullName);
+  const canonPhone = canonicalizePhoneForDuplicate(phone);
+
+  for (const m of members) {
+    if (excludeMemberId && m.id === excludeMemberId) continue;
+    if (normName && normalizeArabic(m.fullName) === normName) {
+      return { duplicateType: 'name', existingMember: m };
+    }
+    if (canonPhone && canonPhone.length >= 7) {
+      const existingCanon = canonicalizePhoneForDuplicate(m.phone);
+      if (existingCanon && existingCanon === canonPhone) {
+        return { duplicateType: 'phone', existingMember: m };
+      }
+    }
+  }
+  return null;
+}
+
 
 
 

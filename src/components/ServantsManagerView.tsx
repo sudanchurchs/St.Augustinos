@@ -157,15 +157,27 @@ function doPost(e) {
       })
     );
 
-    // 4. جدول سجل الحضور
+    // 4. جدول سجل الحضور (مرتب زمنياً بالثانية حسب أسبقية الحضور مع رقم الترتيب اليومي)
+    var sortedAttendance = attendance.slice().sort(function (a, b) {
+      var dCmp = String(a.dateUTC || '').localeCompare(String(b.dateUTC || ''));
+      if (dCmp !== 0) return dCmp;
+      var tA = Date.parse(a.timestampUTC || '');
+      var tB = Date.parse(b.timestampUTC || '');
+      if (!isNaN(tA) && !isNaN(tB) && tA !== tB) return tA - tB;
+      return String(a.timestampUTC || '').localeCompare(String(b.timestampUTC || ''));
+    });
+    var dailyRankCounter = {};
     writeTable_(
       ss,
       'سجل الحضور',
-      ['المعرف', 'التاريخ', 'الوقت', 'اسم المخدوم', 'مسجل الحضور'],
-      attendance.map(function (r) {
+      ['الترتيب اليومي', 'المعرف', 'التاريخ', 'الوقت', 'اسم المخدوم', 'مسجل الحضور'],
+      sortedAttendance.map(function (r) {
+        var dKey = r.dateUTC || '';
+        dailyRankCounter[dKey] = (dailyRankCounter[dKey] || 0) + 1;
         return [
+          dailyRankCounter[dKey],
           r.id || '',
-          r.dateUTC || '',
+          dKey,
           r.timestampUTC || '',
           memberNameById[r.memberId] || r.memberId || '',
           r.recordedByName || ''

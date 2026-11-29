@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import {
   autoDistributeVisitation,
   buildCacheBustedCloudUrl,
+  buildOrderedAttendanceForDate,
+  canonicalizePhoneForDuplicate,
   computeTodayAttendanceStats,
   convertAbsenceDurationToDays,
   DEFAULT_CLOUD_WEB_APP_URL,
@@ -11,6 +13,8 @@ import {
   filterMembersByExactAbsenceBucket,
   filterServantsForCombobox,
   findDatabaseSheetName,
+  findDuplicateMember,
+  formatTimeWithSecondsFromUTC,
   getAllowedTabsForUser,
   getApprovedUsers,
   getCloudSnapshotSignature,
@@ -31,6 +35,7 @@ import {
   parseAttendanceHtmlDocument,
   parseAttendanceSheetMatrix,
   parseImportedMemberRows,
+  parsePhoneToCountryAndLocal,
   parseSheetMatrixToMembers,
   resetVisitationCycle,
   resolveInitialCloudSyncConfig,
@@ -39,6 +44,8 @@ import {
   sortMembersAlphabetically,
   sortMembersUnvisitedFirst,
   toggleMemberAttendance,
+  validateCountryPhone,
+  validateTripartiteName,
 } from './augustineLogic';
 import type { AttendanceRecord, Member, UserAccount, VisitationAssignment } from '../types/app';
 
@@ -674,6 +681,144 @@ test('Realtime sync helpers bust caches, detect every state mutation, and stay 1
   });
   assert.notEqual(sigAtt, sigBase);
 });
+
+test('buildOrderedAttendanceForDate ranks strictly by arrival timestamp (seconds) and preserves global numbers across gender isolation', () => {
+  const sampleMembers: Member[] = [
+    { id: 'm-abanoub', fullName: 'أبانوب مجدي كامل', phone: '+201011111111', birthDate: '2001-01-01', gender: 'male', isVisited: false },
+    { id: 'f-ardina', fullName: 'أردينا سمير ثابت', phone: '+201022222222', birthDate: '2002-02-02', gender: 'female', isVisited: false },
+    { id: 'f-demiana', fullName: 'دميانة عادل فوزي', phone: '+201033333333', birthDate: '2003-03-03', gender: 'female', isVisited: false },
+    { id: 'm-mikhail', fullName: 'ميخائيل جرجس نادر', phone: '+201044444444', birthDate: '2000-04-04', gender: 'male', isVisited: false },
+  ];
+
+  // Arrival order (intentionally opposite to Arabic alphabetical order):
+  // #1 ميخائيل (male) -> #2 أردينا (female) -> #3 أبانوب (male) -> #4 دميانة (female)
+  const dayRecords: AttendanceRecord[] = [
+    { id: 'r3', memberId: 'm-abanoub', dateUTC: '2026-11-29', timestampUTC: '2026-11-29T16:00:15.000Z', recordedById: 'm1', recordedByName: 'أبانوب جرجس' },
+    { id: 'r4', memberId: 'f-demiana', dateUTC: '2026-11-29', timestampUTC: '2026-11-29T16:00:22.000Z', recordedById: 'f1', recordedByName: 'مريم فؤاد' },
+    { id: 'r1', memberId: 'm-mikhail', dateUTC: '2026-11-29', timestampUTC: '2026-11-29T16:00:05.000Z', recordedById: 'm1', recordedByName: 'أبانوب جرجس' },
+    { id: 'r2', memberId: 'f-ardina', dateUTC: '2026-11-29', timestampUTC: '2026-11-29T16:00:09.000Z', recordedById: 'f1', recordedByName: 'مريم فؤاد' },
+  ];
+
+  const adminUser = users[0];
+  const maleServant = users[1];
+  const femaleServant = users[3];
+
+  // Admin sees all 4 in exact chronological order #1, #2, #3, #4
+  const adminView = buildOrderedAttendanceForDate({
+    records: dayRecords,
+    members: sampleMembers,
+    dateUTC: '2026-11-29',
+    user: adminUser,
+  });
+  assert.deepEqual(
+    adminView.map((e) => [e.arrivalNumber, e.member.fullName]),
+    [
+      [1, 'ميخائيل جرجس نادر'],
+      [2, 'أردينا سمير ثابت'],
+      [3, 'أبانوب مجدي كامل'],
+      [4, 'دميانة عادل فوزي'],
+    ]
+  );
+
+  // Male servant sees ONLY males with preserved global arrival numbers #1 and #3
+  const maleView = buildOrderedAttendanceForDate({
+    records: dayRecords,
+    members: sampleMembers,
+    dateUTC: '2026-11-29',
+    user: maleServant,
+  });
+  assert.deepEqual(
+    maleView.map((e) => [e.arrivalNumber, e.member.fullName]),
+    [
+      [1, 'ميخائيل جرجس نادر'],
+      [3, 'أبانوب مجدي كامل'],
+    ]
+  );
+
+  // Female servant sees ONLY females with preserved global arrival numbers #2 and #4
+  const femaleView = buildOrderedAttendanceForDate({
+    records: dayRecords,
+    members: sampleMembers,
+    dateUTC: '2026-11-29',
+    user: femaleServant,
+  });
+  assert.deepEqual(
+    femaleView.map((e) => [e.arrivalNumber, e.member.fullName]),
+    [
+      [2, 'أردينا سمير ثابت'],
+      [4, 'دميانة عادل فوزي'],
+    ]
+  );
+
+  // Seconds formatting works accurately
+  assert.match(formatTimeWithSecondsFromUTC('2026-11-29T16:00:05.000Z'), /:00:05/);
+});
+
+test('Tripartite name validation, Egypt (+20, 10 digits) & Sudan (+249, 9 digits) phone validation, and zero-duplicate checks', () => {
+  // Tripartite name
+  assert.equal(validateTripartiteName('مينا').ok, false);
+  assert.equal(validateTripartiteName('مينا جرجس').ok, false);
+  const validName = validateTripartiteName('  مينا   جرجس   حبيب  ');
+  assert.equal(validName.ok, true);
+  if (validName.ok) assert.equal(validName.cleanName, 'مينا جرجس حبيب');
+
+  // Sudan (+249) requires EXACTLY 9 digits
+  const sdShort = validateCountryPhone('SD', '91234567');
+  assert.equal(sdShort.ok, false);
+  if (!sdShort.ok) assert.match(sdShort.error, /خطأ الرقم ناقص/);
+
+  const sdLong = validateCountryPhone('SD', '9123456789');
+  assert.equal(sdLong.ok, false);
+  if (!sdLong.ok) assert.match(sdLong.error, /خطأ الرقم زايد/);
+
+  const sdOk = validateCountryPhone('SD', '٩١٢٣٤٥٦٧٨');
+  assert.equal(sdOk.ok, true);
+  if (sdOk.ok) assert.equal(sdOk.formatted, '+249912345678');
+
+  // Egypt (+20) requires EXACTLY 10 digits
+  const egShort = validateCountryPhone('EG', '101234567');
+  assert.equal(egShort.ok, false);
+  if (!egShort.ok) assert.match(egShort.error, /خطأ الرقم ناقص/);
+
+  const egLong = validateCountryPhone('EG', '01012345678'); // 11 digits
+  assert.equal(egLong.ok, false);
+  if (!egLong.ok) assert.match(egLong.error, /خطأ الرقم زايد/);
+
+  const egOk = validateCountryPhone('EG', '1012345678');
+  assert.equal(egOk.ok, true);
+  if (egOk.ok) assert.equal(egOk.formatted, '+201012345678');
+
+  // Parse existing phone back to country + local digits
+  assert.deepEqual(parsePhoneToCountryAndLocal('+249912345678'), { country: 'SD', localDigits: '912345678' });
+  assert.deepEqual(parsePhoneToCountryAndLocal('01012345678'), { country: 'EG', localDigits: '1012345678' });
+  assert.deepEqual(parsePhoneToCountryAndLocal('+201012345678'), { country: 'EG', localDigits: '1012345678' });
+
+  // Canonical duplicate phone detection across local & international formats
+  assert.equal(canonicalizePhoneForDuplicate('01012345678'), canonicalizePhoneForDuplicate('+201012345678'));
+  assert.equal(canonicalizePhoneForDuplicate('0912345678'), canonicalizePhoneForDuplicate('+249912345678'));
+
+  // findDuplicateMember catches normalized Arabic name & cross-format phone
+  const db: Member[] = [
+    { id: 'd1', fullName: 'أحمد إبراهيم سامي', phone: '01012345678', birthDate: '2001-01-01', gender: 'male', isVisited: false },
+    { id: 'd2', fullName: 'مريم عادل فوزي', phone: '+249912345678', birthDate: '2002-02-02', gender: 'female', isVisited: false },
+  ];
+
+  const dupName = findDuplicateMember(db, 'احمد ابراهيم سامى', '+201299999999');
+  assert.equal(dupName?.duplicateType, 'name');
+  assert.equal(dupName?.existingMember.id, 'd1');
+
+  const dupPhoneEg = findDuplicateMember(db, 'شخص جديد تماما', '+201012345678');
+  assert.equal(dupPhoneEg?.duplicateType, 'phone');
+  assert.equal(dupPhoneEg?.existingMember.id, 'd1');
+
+  const dupPhoneSd = findDuplicateMember(db, 'شخص سوداني جديد', '0912345678');
+  assert.equal(dupPhoneSd?.duplicateType, 'phone');
+  assert.equal(dupPhoneSd?.existingMember.id, 'd2');
+
+  // Excluding self during edit allows saving without false duplicate
+  assert.equal(findDuplicateMember(db, 'أحمد إبراهيم سامي', '+201012345678', 'd1'), null);
+});
+
 
 
 
