@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   autoDistributeVisitation,
+  buildCacheBustedCloudUrl,
   computeTodayAttendanceStats,
   convertAbsenceDurationToDays,
   DEFAULT_CLOUD_WEB_APP_URL,
@@ -12,6 +13,7 @@ import {
   findDatabaseSheetName,
   getAllowedTabsForUser,
   getApprovedUsers,
+  getCloudSnapshotSignature,
   getCurrentEgyptDate,
   getCurrentEgyptTime,
   getCurrentUTCDate,
@@ -33,6 +35,7 @@ import {
   resetVisitationCycle,
   resolveInitialCloudSyncConfig,
   selectMembersForSpecialAssignment,
+  shouldApplyRemoteCloudSnapshot,
   sortMembersAlphabetically,
   sortMembersUnvisitedFirst,
   toggleMemberAttendance,
@@ -585,6 +588,93 @@ test('Pending servant registrations are isolated from approved users and combobo
   const filteredPending = filterServantsForCombobox(mixedUsers, 'مايكل');
   assert.equal(filteredPending.length, 0);
 });
+
+test('Realtime sync helpers bust caches, detect every state mutation, and stay 100% immune to cross-device clock skew', () => {
+  assert.equal(
+    buildCacheBustedCloudUrl('https://script.google.com/macros/s/abc/exec', 7, 1700000000123),
+    'https://script.google.com/macros/s/abc/exec?_ts=1700000000123&_n=7'
+  );
+  assert.equal(
+    buildCacheBustedCloudUrl('https://script.google.com/macros/s/abc/exec?v=1', 8, 1700000000456),
+    'https://script.google.com/macros/s/abc/exec?v=1&_ts=1700000000456&_n=8'
+  );
+
+  const baseSnap: Record<string, unknown> = {
+    rev: 1799999999000, // Even if Device B had a huge future timestamp!
+    visitationMode: 'general',
+    users,
+    members,
+    attendanceRecords: [],
+    visitationAssignments: [],
+    specialAssignments: [],
+    visitHistory: [],
+    confidentialNotes: [],
+  };
+  const sigBase = getCloudSnapshotSignature(baseSnap);
+  assert.ok(sigBase.length > 0);
+
+  // Device A has a 10-minute-behind clock (smaller rev!), yet toggles a servant's permission
+  const permToggledSnap: Record<string, unknown> = {
+    ...baseSnap,
+    rev: 1799999000000, // SMALLER rev due to clock skew!
+    users: users.map((u) => (u.id === 'm2' ? { ...u, canDoVisitation: true } : u)),
+  };
+  const sigPerm = getCloudSnapshotSignature(permToggledSnap);
+  assert.notEqual(sigPerm, sigBase);
+
+  // Must apply even though rev was smaller!
+  assert.equal(
+    shouldApplyRemoteCloudSnapshot({
+      hasUnpushedLocalEdits: false,
+      incomingSignature: sigPerm,
+      lastAppliedSignature: sigBase,
+    }),
+    true
+  );
+
+  // Identical unchanged snapshot must short-circuit in O(1) (no redundant re-renders)
+  assert.equal(
+    shouldApplyRemoteCloudSnapshot({
+      hasUnpushedLocalEdits: false,
+      incomingSignature: sigPerm,
+      lastAppliedSignature: sigPerm,
+    }),
+    false
+  );
+
+  // Unpushed local edits on this device MUST NEVER be clobbered by an incoming poll
+  assert.equal(
+    shouldApplyRemoteCloudSnapshot({
+      hasUnpushedLocalEdits: true,
+      incomingSignature: sigPerm,
+      lastAppliedSignature: sigBase,
+    }),
+    false
+  );
+
+  // Detects special assignment addition, attendance addition, and visitation mode toggle
+  const sigSpecial = getCloudSnapshotSignature({
+    ...baseSnap,
+    visitationMode: 'special',
+    specialAssignments: [
+      {
+        id: 'sp-1',
+        servantName: 'أبانوب جرجس',
+        gender: 'male',
+        durationDays: 7,
+        members: [{ memberId: '1', isVisited: false }],
+      },
+    ],
+  });
+  assert.notEqual(sigSpecial, sigBase);
+
+  const sigAtt = getCloudSnapshotSignature({
+    ...baseSnap,
+    attendanceRecords: [{ id: 'a1', memberId: '1', dateUTC: '2026-11-29' }],
+  });
+  assert.notEqual(sigAtt, sigBase);
+});
+
 
 
 

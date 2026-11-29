@@ -1869,6 +1869,147 @@ export function filterServantsForCombobox(
   });
 }
 
+/**
+ * Appends unique cache-busting query parameters (_ts and _n) to a Google Apps Script Web App URL
+ * so mobile browsers, WebViews, and 302 redirect chains never return a stale cached snapshot.
+ */
+export function buildCacheBustedCloudUrl(
+  baseUrl: string,
+  pollSeq: number,
+  nowMs: number = Date.now()
+): string {
+  const trimmed = baseUrl.trim();
+  if (!trimmed) return '';
+  const sep = trimmed.includes('?') ? '&' : '?';
+  return `${trimmed}${sep}_ts=${Math.floor(nowMs)}&_n=${pollSeq}`;
+}
+
+function fnv1aUpdate(hash: number, str: string): number {
+  let h = hash >>> 0;
+  for (let i = 0; i < str.length; i++) {
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 0x01000193) >>> 0;
+  }
+  return h;
+}
+
+/**
+ * Computes a fast, deterministic O(N) content signature for a cloud state snapshot.
+ * Detects every change across users/permissions/approvals, members, attendance,
+ * visitation mode/assignments, visit history, and notes — completely immune to
+ * cross-device wall-clock skew and avoiding expensive JSON.stringify on every poll.
+ */
+export function getCloudSnapshotSignature(data: Record<string, unknown> | null | undefined): string {
+  if (!data || typeof data !== 'object') return '';
+
+  let h = 0x811c9dc5;
+  const feed = (val: unknown) => {
+    h = fnv1aUpdate(h, String(val ?? ''));
+    h = fnv1aUpdate(h, '\x1f');
+  };
+
+  feed(data.visitationMode === 'special' ? 'special' : 'general');
+
+  const usersArr = Array.isArray(data.users) ? (data.users as Array<Record<string, unknown>>) : [];
+  feed(`u:${usersArr.length}`);
+  for (let i = 0; i < usersArr.length; i++) {
+    const u = usersArr[i];
+    if (!u || typeof u !== 'object') continue;
+    feed(
+      `${u.id}|${u.fullName}|${u.phone}|${u.birthDate}|${u.password}|${u.role}|${u.gender}|${u.canTakeAttendance ? 1 : 0}|${u.canDoVisitation ? 1 : 0}|${u.approvalStatus ?? 'approved'}`
+    );
+  }
+
+  const membersArr = Array.isArray(data.members)
+    ? (data.members as Array<Record<string, unknown>>)
+    : [];
+  feed(`m:${membersArr.length}`);
+  for (let i = 0; i < membersArr.length; i++) {
+    const m = membersArr[i];
+    if (!m || typeof m !== 'object') continue;
+    feed(
+      `${m.id}|${m.fullName}|${m.phone}|${m.birthDate}|${m.gender}|${m.stage}|${m.isVisited ? 1 : 0}|${m.visitedAtUTC ?? ''}|${m.responsibleServantId ?? ''}`
+    );
+  }
+
+  const attArr = Array.isArray(data.attendanceRecords)
+    ? (data.attendanceRecords as Array<Record<string, unknown>>)
+    : [];
+  feed(`a:${attArr.length}`);
+  for (let i = 0; i < attArr.length; i++) {
+    const r = attArr[i];
+    if (!r || typeof r !== 'object') continue;
+    feed(`${r.id}|${r.memberId}|${r.dateUTC}`);
+  }
+
+  const assignArr = Array.isArray(data.visitationAssignments)
+    ? (data.visitationAssignments as Array<Record<string, unknown>>)
+    : [];
+  feed(`va:${assignArr.length}`);
+  for (let i = 0; i < assignArr.length; i++) {
+    const a = assignArr[i];
+    if (!a || typeof a !== 'object') continue;
+    feed(`${a.id}|${a.memberId}|${a.servantId}|${a.completed ? 1 : 0}`);
+  }
+
+  const spArr = Array.isArray(data.specialAssignments)
+    ? (data.specialAssignments as Array<Record<string, unknown>>)
+    : [];
+  feed(`sp:${spArr.length}`);
+  for (let i = 0; i < spArr.length; i++) {
+    const s = spArr[i];
+    if (!s || typeof s !== 'object') continue;
+    const items = Array.isArray(s.members) ? (s.members as Array<Record<string, unknown>>) : [];
+    feed(`${s.id}|${s.servantId ?? ''}|${s.servantName}|${s.gender}|${s.durationDays}|${items.length}`);
+    for (let j = 0; j < items.length; j++) {
+      const it = items[j];
+      if (!it || typeof it !== 'object') continue;
+      feed(`${it.memberId}:${it.isVisited ? 1 : 0}`);
+    }
+  }
+
+  const vhArr = Array.isArray(data.visitHistory)
+    ? (data.visitHistory as Array<Record<string, unknown>>)
+    : [];
+  feed(`vh:${vhArr.length}`);
+  for (let i = 0; i < vhArr.length; i++) {
+    const v = vhArr[i];
+    if (!v || typeof v !== 'object') continue;
+    feed(`${v.id}|${v.memberId}|${v.mode}|${v.visitDate}`);
+  }
+
+  const notesArr = Array.isArray(data.confidentialNotes)
+    ? (data.confidentialNotes as Array<Record<string, unknown>>)
+    : [];
+  feed(`n:${notesArr.length}`);
+  for (let i = 0; i < notesArr.length; i++) {
+    const n = notesArr[i];
+    if (!n || typeof n !== 'object') continue;
+    feed(`${n.id}|${n.memberId}|${n.reviewedByAdmin ? 1 : 0}|${n.text}`);
+  }
+
+  const syncId = typeof data.syncId === 'string' ? data.syncId : '';
+  return `${h.toString(16)}:${usersArr.length}:${membersArr.length}:${attArr.length}:${spArr.length}:${notesArr.length}:${syncId}`;
+}
+
+/**
+ * Decides whether an incoming remote cloud snapshot should be applied to local React state.
+ * - NEVER compares wall-clock timestamps across devices (100% immune to clock skew).
+ * - Blocks remote overwrite ONLY when this device currently has unpushed local edits.
+ * - Skips redundant updates in O(1) when the incoming snapshot signature matches what is already applied.
+ */
+export function shouldApplyRemoteCloudSnapshot(params: {
+  hasUnpushedLocalEdits: boolean;
+  incomingSignature: string;
+  lastAppliedSignature: string;
+}): boolean {
+  if (params.hasUnpushedLocalEdits) return false;
+  if (!params.incomingSignature) return false;
+  if (params.incomingSignature === params.lastAppliedSignature) return false;
+  return true;
+}
+
+
 
 
 

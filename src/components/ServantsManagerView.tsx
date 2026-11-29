@@ -20,13 +20,58 @@ import { getApprovedUsers, getPendingServantRegistrations } from '../utils/augus
 
 export const APPS_SCRIPT_SNIPPET = `/**
  * قاعدة بيانات أسرة القديس أغسطينوس للشباب الجامعي والخريجين
- * Google Sheets + Apps Script (حفظ واسترجاع ثنائي الاتجاه بدون حدود حجم)
+ * Google Sheets + Apps Script (مزامنة لحظية فائقة السرعة أقل من ثانية عبر CacheService + _AppStateJSON)
  */
 var STATE_SHEET = '_AppStateJSON';
 var CHUNK_SIZE = 40000;
+var CACHE_CHUNK_SIZE = 85000;
+var CACHE_TTL_SEC = 21600; // 6 ساعات
+var CACHE_PREFIX = 'st_aug_rt_v2_';
 
 function getOrCreateSheet_(ss, name) {
   return ss.getSheetByName(name) || ss.insertSheet(name);
+}
+
+function saveFastCache_(rawJson) {
+  try {
+    var cache = CacheService.getScriptCache();
+    var count = Math.ceil(rawJson.length / CACHE_CHUNK_SIZE);
+    var map = {};
+    map[CACHE_PREFIX + 'count'] = String(count);
+    for (var i = 0; i < count; i++) {
+      map[CACHE_PREFIX + 'c_' + i] = rawJson.substring(
+        i * CACHE_CHUNK_SIZE,
+        (i + 1) * CACHE_CHUNK_SIZE
+      );
+    }
+    cache.putAll(map, CACHE_TTL_SEC);
+  } catch (e) {
+    // في حال تجاوز حجم الكاش نستمر بالحفظ المباشر في الشيت
+  }
+}
+
+function readFastCache_() {
+  try {
+    var cache = CacheService.getScriptCache();
+    var countStr = cache.get(CACHE_PREFIX + 'count');
+    if (!countStr) return null;
+    var count = Number(countStr);
+    if (!count || count < 1) return null;
+    var keys = [];
+    for (var i = 0; i < count; i++) {
+      keys.push(CACHE_PREFIX + 'c_' + i);
+    }
+    var map = cache.getAll(keys);
+    var out = '';
+    for (var j = 0; j < count; j++) {
+      var part = map[CACHE_PREFIX + 'c_' + j];
+      if (part === undefined || part === null) return null;
+      out += part;
+    }
+    return out || null;
+  } catch (e) {
+    return null;
+  }
 }
 
 function writeTable_(ss, sheetName, headers, rows) {
@@ -39,10 +84,10 @@ function writeTable_(ss, sheetName, headers, rows) {
   sheet.setFrozenRows(1);
 }
 
-function saveChunkedState_(ss, data) {
+function saveChunkedState_(ss, data, rawJson) {
   var sheet = getOrCreateSheet_(ss, STATE_SHEET);
   sheet.clearContents();
-  var raw = JSON.stringify(data);
+  var raw = rawJson || JSON.stringify(data);
   var rows = [['ChunkIndex', 'SyncedAtEgypt', 'PayloadChunk']];
   for (var i = 0; i < raw.length; i += CHUNK_SIZE) {
     rows.push([
@@ -59,15 +104,29 @@ function readChunkedState_(ss) {
   if (!sheet || sheet.getLastRow() < 2) return null;
   var values = sheet.getRange(2, 3, sheet.getLastRow() - 1, 1).getValues();
   var raw = values.map(function (r) { return r[0] || ''; }).join('');
-  return raw ? JSON.parse(raw) : null;
+  return raw ? raw : null;
 }
 
 function doPost(e) {
+  var rawBody = e && e.postData && e.postData.contents ? e.postData.contents : '';
+  if (!rawBody) {
+    return ContentService.createTextOutput(
+      JSON.stringify({ ok: false, error: 'Empty payload' })
+    ).setMimeType(ContentService.MimeType.JSON);
+  }
+
+  // 1. تحديث الكاش اللحظي فوراً (<30ms) قبل أي انتظار لقفل الشيت حتى ترى الأجهزة الأخرى التعديل في نفس الثانية
+  saveFastCache_(rawBody);
+
   var lock = LockService.getScriptLock();
   lock.waitLock(20000);
   try {
-    var data = JSON.parse(e.postData.contents);
+    var data = JSON.parse(rawBody);
     var ss = SpreadsheetApp.getActiveSpreadsheet();
+
+    // 2. حفظ النسخة الكاملة المقسّمة في _AppStateJSON أولاً قبل تنسيق الجداول المرئية
+    saveChunkedState_(ss, data, rawBody);
+
     var members = data.members || [];
     var attendance = data.attendanceRecords || [];
     var users = data.users || [];
@@ -78,7 +137,7 @@ function doPost(e) {
     var memberNameById = {};
     members.forEach(function (m) { memberNameById[m.id] = m.fullName; });
 
-    // 1. جدول قاعدة البيانات (المخدومين)
+    // 3. جدول قاعدة البيانات (المخدومين)
     writeTable_(
       ss,
       'قاعدة البيانات',
@@ -98,7 +157,7 @@ function doPost(e) {
       })
     );
 
-    // 2. جدول سجل الحضور
+    // 4. جدول سجل الحضور
     writeTable_(
       ss,
       'سجل الحضور',
@@ -114,11 +173,11 @@ function doPost(e) {
       })
     );
 
-    // 3. جدول الخدام والصلاحيات
+    // 5. جدول الخدام والصلاحيات
     writeTable_(
       ss,
       'الخدام والصلاحيات',
-      ['المعرف', 'الاسم', 'رقم التليفون', 'الدور', 'القطاع', 'صلاحية الحضور', 'صلاحية الافتقاد'],
+      ['المعرف', 'الاسم', 'رقم التليفون', 'الدور', 'القطاع', 'صلاحية الحضور', 'صلاحية الافتقاد', 'حالة الموافقة'],
       users.map(function (u) {
         return [
           u.id || '',
@@ -127,12 +186,13 @@ function doPost(e) {
           u.role === 'admin' ? 'مسؤول' : 'خادم',
           u.gender === 'female' ? 'شابات' : 'شباب',
           u.canTakeAttendance ? 'مفعّلة' : 'ملغاة',
-          u.canDoVisitation ? 'مفعّلة' : 'ملغاة'
+          u.canDoVisitation ? 'مفعّلة' : 'ملغاة',
+          u.approvalStatus === 'pending' ? 'بانتظار الموافقة' : 'معتمد'
         ];
       })
     );
 
-    // 4. جدول التكليفات الخاصة
+    // 6. جدول التكليفات الخاصة
     var specialRows = [];
     specialAssignments.forEach(function (a) {
       (a.members || []).forEach(function (item) {
@@ -155,7 +215,7 @@ function doPost(e) {
       specialRows
     );
 
-    // 5. جدول سجل حركة الافتقاد
+    // 7. جدول سجل حركة الافتقاد
     writeTable_(
       ss,
       'سجل حركة الافتقاد',
@@ -171,7 +231,7 @@ function doPost(e) {
       })
     );
 
-    // 6. جدول الملاحظات
+    // 8. جدول الملاحظات
     writeTable_(
       ss,
       'الملاحظات',
@@ -188,9 +248,6 @@ function doPost(e) {
       })
     );
 
-    // 7. حفظ النسخة الكاملة المقسّمة للاسترجاع السريع على أي جهاز
-    saveChunkedState_(ss, data);
-
     return ContentService.createTextOutput(
       JSON.stringify({ ok: true, syncedAt: data.syncedAtEgypt || data.syncedAtUTC || '' })
     ).setMimeType(ContentService.MimeType.JSON);
@@ -205,10 +262,25 @@ function doPost(e) {
 
 function doGet() {
   try {
+    // قراءة فورية من الكاش السريع (أقل من 300ms بدون فتح الشيت)
+    var cachedRaw = readFastCache_();
+    if (cachedRaw) {
+      return ContentService.createTextOutput(
+        '{"ok":true,"data":' + cachedRaw + '}'
+      ).setMimeType(ContentService.MimeType.JSON);
+    }
+
     var ss = SpreadsheetApp.getActiveSpreadsheet();
-    var data = readChunkedState_(ss);
+    var sheetRaw = readChunkedState_(ss);
+    if (sheetRaw) {
+      saveFastCache_(sheetRaw);
+      return ContentService.createTextOutput(
+        '{"ok":true,"data":' + sheetRaw + '}'
+      ).setMimeType(ContentService.MimeType.JSON);
+    }
+
     return ContentService.createTextOutput(
-      JSON.stringify({ ok: true, data: data })
+      JSON.stringify({ ok: true, data: null })
     ).setMimeType(ContentService.MimeType.JSON);
   } catch (err) {
     return ContentService.createTextOutput(

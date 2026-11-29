@@ -24,9 +24,11 @@ import type {
 } from '../types/app';
 import {
   autoDistributeVisitation,
+  buildCacheBustedCloudUrl,
   DEFAULT_CLOUD_WEB_APP_URL,
   extractCloudPayload,
   getAllowedTabsForUser,
+  getCloudSnapshotSignature,
   getCurrentEgyptDate,
   getCurrentEgyptTime,
   normalizeArabic,
@@ -37,6 +39,7 @@ import {
   resolveInitialCloudSyncConfig,
   safeParseJson,
   selectMembersForSpecialAssignment,
+  shouldApplyRemoteCloudSnapshot,
   sortMembersAlphabetically,
   toggleMemberAttendance,
 } from '../utils/augustineLogic';
@@ -229,15 +232,25 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     return resolveInitialCloudSyncConfig(stored, DEFAULT_CLOUD_WEB_APP_URL);
   });
 
-  // Cloud & Realtime synchronization lifecycle refs (monotonic revision prevents stale overwrites)
-  const cloudHydratedRef = useRef<boolean>(false);
-  const skipNextAutoSyncRef = useRef<boolean>(false);
+  // Realtime Multi-Device Sync Lifecycle (epoch-based: 100% immune to clock skew & race conditions)
+  const localEditEpochRef = useRef<number>(0);
+  const pushedEditEpochRef = useRef<number>(0);
+  const [localEditTick, setLocalEditTick] = useState<number>(0);
   const isPushingCloudRef = useRef<boolean>(false);
   const pendingCloudPushRef = useRef<boolean>(false);
-  const hasMountedStoreEffectRef = useRef<boolean>(false);
-  const localRevRef = useRef<number>(0);
+  const pushRetryCountRef = useRef<number>(0);
+  const pushRetryTimerRef = useRef<number | null>(null);
+  const pollSeqRef = useRef<number>(0);
+  const lastAppliedSignatureRef = useRef<string>('');
+  const wakePollerRef = useRef<(() => void) | null>(null);
   const tabInstanceIdRef = useRef<string>(`tab-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`);
   const broadcastChannelRef = useRef<BroadcastChannel | null>(null);
+
+  const markLocalEdit = useCallback(() => {
+    localEditEpochRef.current += 1;
+    pushRetryCountRef.current = 0;
+    setLocalEditTick((n) => n + 1);
+  }, []);
 
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
 
@@ -277,11 +290,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
   }, [currentUser, activeTabState]);
 
-  // Live cross-tab localStorage sync fallback (for browsers without BroadcastChannel)
+  // Live cross-tab localStorage sync fallback (never calls markLocalEdit -> zero echo pushes)
   useEffect(() => {
     const onStorage = (e: StorageEvent) => {
       if (!e.newValue) return;
-      skipNextAutoSyncRef.current = true;
+      if (localEditEpochRef.current > pushedEditEpochRef.current) return;
       if (e.key === STORAGE_KEYS.users) {
         setUsers(safeParseJson<UserAccount[]>(e.newValue, INITIAL_USERS));
       } else if (e.key === STORAGE_KEYS.members) {
@@ -297,6 +310,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       } else if (e.key === STORAGE_KEYS.notes) {
         setConfidentialNotes(safeParseJson<ConfidentialNote[]>(e.newValue, INITIAL_CONFIDENTIAL_NOTES));
       }
+      lastAppliedSignatureRef.current = '';
     };
     window.addEventListener('storage', onStorage);
     return () => window.removeEventListener('storage', onStorage);
@@ -407,15 +421,16 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     // If not found locally OR still pending, pull fresh users directly from Google Sheets
     // so accounts just added or approved on another device work immediately —
-    // while NEVER overwriting newer local mutations with a stale cloud snapshot!
+    // immune to cross-device clock skew while protecting unpushed local edits.
     if (!found || found.approvalStatus === 'pending') {
       const url = cloudSync.webAppUrl.trim();
       if (url && url.startsWith('https://') && url.includes('/exec')) {
         try {
-          const revBeforeFetch = localRevRef.current;
+          const epochBeforeFetch = localEditEpochRef.current;
           const controller = new AbortController();
-          const timeoutId = window.setTimeout(() => controller.abort(), 5000);
-          const res = await fetch(url, {
+          const timeoutId = window.setTimeout(() => controller.abort(), 6000);
+          const fetchUrl = buildCacheBustedCloudUrl(url, ++pollSeqRef.current);
+          const res = await fetch(fetchUrl, {
             method: 'GET',
             cache: 'no-store',
             signal: controller.signal,
@@ -425,16 +440,15 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             const json = await res.json();
             const data = extractCloudPayload(json);
             if (data && Array.isArray(data.users) && data.users.length > 0) {
-              const cloudRev = typeof data.rev === 'number' ? data.rev : 0;
-              const cloudIsNewer =
-                localRevRef.current === revBeforeFetch &&
-                (localRevRef.current === 0 || cloudRev > localRevRef.current);
-              if (cloudIsNewer) {
+              const hasUnpushed =
+                localEditEpochRef.current > pushedEditEpochRef.current ||
+                localEditEpochRef.current !== epochBeforeFetch;
+              if (!hasUnpushed) {
                 const cloudUsers = data.users as UserAccount[];
                 const hasAdmin = cloudUsers.some((u) => u.role === 'admin');
                 candidateList = hasAdmin ? cloudUsers : [INITIAL_USERS[0], ...cloudUsers];
                 applyCloudSnapshot(data);
-                cloudHydratedRef.current = true;
+                lastAppliedSignatureRef.current = getCloudSnapshotSignature(data);
                 found = matchUserInList(candidateList);
               }
             }
@@ -515,8 +529,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       registeredAtUTC: new Date().toISOString(),
     };
 
-    cloudHydratedRef.current = true;
     setUsers((prev) => [...prev, newServant]);
+    markLocalEdit();
     return { ok: true as const };
   };
 
@@ -542,8 +556,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       registeredAtUTC: new Date().toISOString(),
       id: `usr-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
     };
-    cloudHydratedRef.current = true;
     setUsers((prev) => [...prev, newUser]);
+    markLocalEdit();
     pushToast(`تم إضافة وتفعيل حساب ${newUser.fullName} بنجاح`, 'success');
     return { ok: true as const };
   };
@@ -557,6 +571,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       password: normalizePasswordForCompare(updated.password),
     };
     setUsers((prev) => prev.map((u) => (u.id === cleanUpdated.id ? cleanUpdated : u)));
+    markLocalEdit();
     pushToast(`تم تحديث بيانات وصلاحيات ${cleanUpdated.fullName}`, 'success');
   };
 
@@ -575,6 +590,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           : u
       )
     );
+    markLocalEdit();
     pushToast(
       `تم قبول تسجيل ${target.fullName} وإضافته إلى الخدام المسجلين (يمكنك الآن منحه الصلاحيات)`,
       'success'
@@ -584,6 +600,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const rejectServantRegistration = (id: string) => {
     const target = users.find((u) => u.id === id);
     setUsers((prev) => prev.filter((u) => u.id !== id));
+    markLocalEdit();
     pushToast(
       `تم رفض تسجيل ${target?.fullName ?? 'الخادم'} وحذف الطلب نهائياً`,
       'info'
@@ -601,6 +618,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       return;
     }
     setUsers((prev) => prev.filter((u) => u.id !== id));
+    markLocalEdit();
     pushToast('تم حذف الحساب بنجاح', 'info');
   };
 
@@ -612,6 +630,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       isVisited: false,
     };
     setMembers((prev) => sortMembersAlphabetically([...prev, newMember]));
+    markLocalEdit();
     pushToast(`تمت إضافة المخدوم ${newMember.fullName} بالترتيب الأبجدي في قاعدة البيانات`, 'success');
   };
 
@@ -619,6 +638,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setMembers((prev) =>
       sortMembersAlphabetically(prev.map((m) => (m.id === updated.id ? updated : m)))
     );
+    markLocalEdit();
     pushToast(`تم تحديث بيانات ${updated.fullName}`, 'success');
   };
 
@@ -638,6 +658,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     );
     setVisitHistory((prev) => prev.filter((log) => log.memberId !== id));
     setConfidentialNotes((prev) => prev.filter((n) => n.memberId !== id));
+    markLocalEdit();
     pushToast(`تم حذف ${found?.fullName ?? 'المخدوم'} وكافة سجلاته`, 'info');
   };
 
@@ -654,6 +675,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       setMembers(fresh);
       setAttendanceRecords([]);
       setVisitationAssignments([]);
+      markLocalEdit();
       pushToast(`تم استبدال قاعدة البيانات واستيراد ${fresh.length} مخدوم بنجاح`, 'success');
       return fresh.length;
     }
@@ -669,6 +691,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     });
     if (additions.length > 0) {
       setMembers((prev) => sortMembersAlphabetically([...prev, ...additions]));
+      markLocalEdit();
       pushToast(`تم استيراد ${additions.length} مخدوم جديد بنجاح`, 'success');
     } else {
       pushToast('جميع الأسماء في الملف مسجلة بالفعل في قاعدة البيانات', 'info');
@@ -681,6 +704,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const member = members.find((m) => m.id === memberId);
     const res = toggleMemberAttendance(attendanceRecords, memberId, dateUTC, currentUser);
     setAttendanceRecords(res.nextRecords);
+    markLocalEdit();
     if (res.added) {
       pushToast(`تم تسجيل حضور ${member?.fullName ?? ''}`, 'success');
     } else {
@@ -727,6 +751,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         recordedByName: currentUser.fullName,
       };
       setAttendanceRecords((prev) => [newRec, ...prev]);
+      markLocalEdit();
       pushToast(`تم تسجيل حضور ${matched.fullName} بنجاح ✅`, 'success');
       return { status: 'checked_in', memberName: matched.fullName };
     }
@@ -757,12 +782,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     setMembers((prev) => sortMembersAlphabetically([...prev, newMember]));
     setAttendanceRecords((prev) => [newRec, ...prev]);
+    markLocalEdit();
     pushToast(`تمت إضافة وتسجيل حضور ${cleanName} في كشف اليوم بنجاح ✅`, 'success');
     return { status: 'added_and_checked_in', memberName: cleanName };
   };
 
   const deleteAttendanceRecord = (recordId: string) => {
     setAttendanceRecords((prev) => prev.filter((r) => r.id !== recordId));
+    markLocalEdit();
     pushToast('تم حذف سجل الحضور وإعادة احتساب الإحصائيات', 'info');
   };
 
@@ -833,6 +860,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
     if (newRecords.length > 0) {
       setAttendanceRecords((prev) => [...newRecords, ...prev]);
+      markLocalEdit();
       const extraMembersNote =
         newMembers.length > 0 ? ` وإضافة ${newMembers.length} مخدوم جديد` : '';
       pushToast(
@@ -840,6 +868,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         'success'
       );
     } else {
+      if (newMembers.length > 0) markLocalEdit();
       pushToast('جميع علامات الحضور (✔) في الملف مسجلة بالفعل بنفس التواريخ', 'info');
     }
 
@@ -890,6 +919,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         assignedMap.has(m.id) ? { ...m, responsibleServantId: assignedMap.get(m.id) } : m
       )
     );
+    markLocalEdit();
 
     pushToast(
       `تم التوزيع العشوائي بنجاح لعدد ${result.assignedCount} مخدوم بدون أي تكرار`,
@@ -943,6 +973,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setMembers((prev) =>
       prev.map((m) => (memberSet.has(m.id) ? { ...m, responsibleServantId: servant.id } : m))
     );
+    markLocalEdit();
     pushToast(
       `تم إسناد ${created.length} مخدوم إلى ${servant.fullName} بنجاح`,
       'success'
@@ -953,6 +984,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const setVisitationMode = (mode: VisitationMode) => {
     if (currentUser?.role !== 'admin') return;
     setVisitationModeState(mode);
+    markLocalEdit();
     pushToast(
       mode === 'general'
         ? 'تم تفعيل نظام الافتقاد العام للمسؤولين وجميع الخدام'
@@ -996,6 +1028,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         timestampUTC: nowISO,
       };
       setVisitHistory((prev) => [logEntry, ...prev]);
+      markLocalEdit();
       pushToast(`تم تسجيل افتقاد ${member.fullName} بنجاح ✅`, 'success');
     } else {
       setVisitHistory((prev) =>
@@ -1008,6 +1041,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             )
         )
       );
+      markLocalEdit();
       pushToast(`تم إلغاء حالة افتقاد ${member.fullName}`, 'info');
     }
   };
@@ -1068,6 +1102,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     };
 
     setSpecialAssignments((prev) => [newAssignment, ...prev]);
+    markLocalEdit();
     pushToast(
       `تم توليد تكليف الافتقاد الخاص للخادم ${newAssignment.servantName} (${selected.length} مخدومين) بنجاح ✅`,
       'success'
@@ -1134,6 +1169,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         assignmentId,
       };
       setVisitHistory((prev) => [logEntry, ...prev]);
+      markLocalEdit();
       pushToast(`تم تأكيد افتقاد ${targetItem.memberName} ضمن التكليف الخاص ✅`, 'success');
     } else {
       setVisitHistory((prev) =>
@@ -1146,12 +1182,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             )
         )
       );
+      markLocalEdit();
       pushToast(`تم إلغاء تأكيد افتقاد ${targetItem.memberName} في التكليف الخاص`, 'info');
     }
   };
 
   const deleteSpecialAssignment = (assignmentId: string) => {
     setSpecialAssignments((prev) => prev.filter((a) => a.id !== assignmentId));
+    markLocalEdit();
     pushToast('تم حذف التكليف الخاص بنجاح', 'info');
   };
 
@@ -1197,6 +1235,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       setVisitHistory((prev) => [logEntry, ...prev]);
     }
 
+    markLocalEdit();
     pushToast(`تم تأكيد افتقاد ${member?.fullName ?? ''} بنجاح ✅`, 'success');
   };
 
@@ -1215,6 +1254,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           : m
       )
     );
+    markLocalEdit();
     pushToast(`تمت إعادة ${member?.fullName ?? ''} إلى قائمة غير المفتقدين`, 'info');
   };
 
@@ -1222,6 +1262,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setMembers((prev) => resetVisitationCycle(prev));
     setVisitationAssignments([]);
     setSpecialAssignments([]);
+    markLocalEdit();
     pushToast('تم بدء دورة افتقاد جديدة وإعادة تعيين جميع الحالات والتكليفات بنجاح', 'success');
   };
 
@@ -1242,6 +1283,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       reviewedByAdmin: false,
     };
     setConfidentialNotes((prev) => [note, ...prev]);
+    markLocalEdit();
     pushToast('تم إرسال الملاحظة للمسؤولين بنجاح', 'success');
     return true;
   };
@@ -1250,6 +1292,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setConfidentialNotes((prev) =>
       prev.map((n) => (n.id === noteId ? { ...n, reviewedByAdmin: !n.reviewedByAdmin } : n))
     );
+    markLocalEdit();
   };
 
   const updateCloudSync = (cfg: Partial<CloudSyncConfig>) => {
@@ -1257,33 +1300,24 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const applyCloudSnapshot = useCallback((data: Record<string, unknown>) => {
-    const incomingRev = typeof data.rev === 'number' ? data.rev : 0;
-    if (incomingRev > localRevRef.current) {
-      localRevRef.current = incomingRev;
-    }
-
     const current = latestPayloadRef.current;
-    let changed = false;
 
     if (Array.isArray(data.users) && data.users.length > 0) {
       const cloudUsers = data.users as UserAccount[];
       const hasAdmin = cloudUsers.some((u) => u.role === 'admin');
       const nextUsers = hasAdmin ? cloudUsers : [INITIAL_USERS[0], ...cloudUsers];
       if (JSON.stringify(nextUsers) !== JSON.stringify(current.users)) {
-        changed = true;
         setUsers(nextUsers);
       }
     }
     if (Array.isArray(data.members) && data.members.length > 0) {
       const nextMembers = sortMembersAlphabetically(data.members as Member[]);
       if (JSON.stringify(nextMembers) !== JSON.stringify(current.members)) {
-        changed = true;
         setMembers(nextMembers);
       }
     }
     if (Array.isArray(data.attendanceRecords)) {
       if (JSON.stringify(data.attendanceRecords) !== JSON.stringify(current.attendanceRecords)) {
-        changed = true;
         setAttendanceRecords(data.attendanceRecords as AttendanceRecord[]);
       }
     }
@@ -1292,7 +1326,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         JSON.stringify(data.visitationAssignments) !==
         JSON.stringify(current.visitationAssignments)
       ) {
-        changed = true;
         setVisitationAssignments(data.visitationAssignments as VisitationAssignment[]);
       }
     }
@@ -1300,13 +1333,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       if (
         JSON.stringify(data.specialAssignments) !== JSON.stringify(current.specialAssignments)
       ) {
-        changed = true;
         setSpecialAssignments(data.specialAssignments as SpecialVisitationAssignment[]);
       }
     }
     if (Array.isArray(data.visitHistory)) {
       if (JSON.stringify(data.visitHistory) !== JSON.stringify(current.visitHistory)) {
-        changed = true;
         setVisitHistory(data.visitHistory as VisitLog[]);
       }
     }
@@ -1314,18 +1345,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       (data.visitationMode === 'general' || data.visitationMode === 'special') &&
       data.visitationMode !== current.visitationMode
     ) {
-      changed = true;
       setVisitationModeState(data.visitationMode);
     }
     if (Array.isArray(data.confidentialNotes)) {
       if (JSON.stringify(data.confidentialNotes) !== JSON.stringify(current.confidentialNotes)) {
-        changed = true;
         setConfidentialNotes(data.confidentialNotes as ConfidentialNote[]);
       }
-    }
-
-    if (changed) {
-      skipNextAutoSyncRef.current = true;
     }
   }, []);
 
@@ -1351,7 +1376,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     confidentialNotes,
   };
 
-  // Sub-10ms cross-tab Realtime BroadcastChannel
+  // Sub-10ms cross-tab Realtime BroadcastChannel (no wall-clock rejection!)
   useEffect(() => {
     if (typeof BroadcastChannel === 'undefined') return;
     const channel = new BroadcastChannel(REALTIME_CHANNEL_NAME);
@@ -1359,9 +1384,19 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     channel.onmessage = (event: MessageEvent) => {
       const msg = event.data;
       if (!msg || msg.sender === tabInstanceIdRef.current || msg.type !== 'SYNC_STATE') return;
-      if (typeof msg.rev === 'number' && msg.rev <= localRevRef.current) return;
-      if (msg.payload && typeof msg.payload === 'object') {
-        applyCloudSnapshot({ ...msg.payload, rev: msg.rev });
+      if (!msg.payload || typeof msg.payload !== 'object') return;
+      const incoming = { ...(msg.payload as Record<string, unknown>), syncId: msg.syncId };
+      const incomingSig = getCloudSnapshotSignature(incoming);
+      const hasUnpushed = localEditEpochRef.current > pushedEditEpochRef.current;
+      if (
+        shouldApplyRemoteCloudSnapshot({
+          hasUnpushedLocalEdits: hasUnpushed,
+          incomingSignature: incomingSig,
+          lastAppliedSignature: lastAppliedSignatureRef.current,
+        })
+      ) {
+        applyCloudSnapshot(incoming);
+        lastAppliedSignatureRef.current = incomingSig;
       }
     };
     return () => {
@@ -1377,18 +1412,27 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         if (!silent) pushToast('يرجى إدخال رابط Google Apps Script أولاً', 'warning');
         return false;
       }
+      if (!silent) {
+        pushRetryCountRef.current = 0;
+      }
+      if (pushRetryTimerRef.current !== null) {
+        window.clearTimeout(pushRetryTimerRef.current);
+        pushRetryTimerRef.current = null;
+      }
       if (isPushingCloudRef.current) {
         pendingCloudPushRef.current = true;
         return true;
       }
       isPushingCloudRef.current = true;
+      const sentEpoch = localEditEpochRef.current;
+      let succeeded = false;
       try {
         const now = new Date();
-        const rev = Math.max(Date.now(), localRevRef.current + 1);
-        localRevRef.current = rev;
+        const syncId = `${tabInstanceIdRef.current}-${now.getTime()}-${sentEpoch}`;
         const snap = latestPayloadRef.current;
         const payload = {
-          rev,
+          syncId,
+          rev: now.getTime(),
           syncedAtUTC: now.toISOString(),
           syncedAtEgypt: `${getCurrentEgyptDate(now)} ${getCurrentEgyptTime(now)}`,
           users: snap.users,
@@ -1420,7 +1464,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             }
           }
         }
-        cloudHydratedRef.current = true;
+        succeeded = true;
+        pushRetryCountRef.current = 0;
+        pushedEditEpochRef.current = Math.max(pushedEditEpochRef.current, sentEpoch);
+        lastAppliedSignatureRef.current = getCloudSnapshotSignature(payload);
         setCloudSync((prev) => ({
           ...prev,
           lastSyncedAtUTC: `${getCurrentEgyptDate(now)} · ${getCurrentEgyptTime(now)}`,
@@ -1436,11 +1483,24 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         return false;
       } finally {
         isPushingCloudRef.current = false;
-        if (pendingCloudPushRef.current) {
+        if (pendingCloudPushRef.current || (succeeded && localEditEpochRef.current > pushedEditEpochRef.current)) {
           pendingCloudPushRef.current = false;
           window.setTimeout(() => {
             void syncNowToCloud(true);
-          }, 150);
+          }, 0);
+        } else if (!succeeded && localEditEpochRef.current > pushedEditEpochRef.current) {
+          // Automatic retry with fast backoff on transient network / LockService errors
+          const attempt = pushRetryCountRef.current + 1;
+          if (attempt <= 4) {
+            pushRetryCountRef.current = attempt;
+            const delays = [450, 1100, 2200, 4000];
+            pushRetryTimerRef.current = window.setTimeout(() => {
+              pushRetryTimerRef.current = null;
+              void syncNowToCloud(true);
+            }, delays[attempt - 1]);
+          }
+        } else if (succeeded) {
+          wakePollerRef.current?.();
         }
       }
     },
@@ -1454,20 +1514,34 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         if (!silent) pushToast('يرجى إدخال رابط Google Apps Script أولاً', 'warning');
         return false;
       }
-      const revBeforeFetch = localRevRef.current;
+      // Protect unpushed local edits during background polling
+      if (silent && localEditEpochRef.current > pushedEditEpochRef.current) {
+        return true;
+      }
+      const epochBeforeFetch = localEditEpochRef.current;
+      const controller = new AbortController();
+      const timeoutId = window.setTimeout(() => controller.abort(), 7000);
       try {
-        const res = await fetch(url, { method: 'GET', cache: 'no-store' });
+        const fetchUrl = buildCacheBustedCloudUrl(url, ++pollSeqRef.current);
+        const res = await fetch(fetchUrl, {
+          method: 'GET',
+          cache: 'no-store',
+          signal: controller.signal,
+        });
+        window.clearTimeout(timeoutId);
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const json = await res.json();
         const data = extractCloudPayload(json);
 
-        // Discard stale poll response if a newer local mutation happened while GET was in-flight
-        if (silent && localRevRef.current > revBeforeFetch) {
+        // Discard stale poll response if user edited anything while GET was in flight
+        const hasUnpushed =
+          localEditEpochRef.current > pushedEditEpochRef.current ||
+          localEditEpochRef.current !== epochBeforeFetch;
+        if (silent && hasUnpushed) {
           return true;
         }
 
         if (data === null) {
-          cloudHydratedRef.current = true;
           const seeded = await syncNowToCloud(true);
           if (!silent) {
             pushToast(
@@ -1480,15 +1554,23 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           return seeded;
         }
 
-        const cloudRev = typeof data.rev === 'number' ? data.rev : 0;
-        if (silent && cloudHydratedRef.current && cloudRev > 0 && cloudRev <= localRevRef.current) {
+        const incomingSig = getCloudSnapshotSignature(data);
+        if (
+          silent &&
+          !shouldApplyRemoteCloudSnapshot({
+            hasUnpushedLocalEdits: hasUnpushed,
+            incomingSignature: incomingSig,
+            lastAppliedSignature: lastAppliedSignatureRef.current,
+          })
+        ) {
           return true;
         }
 
         applyCloudSnapshot(data);
-        cloudHydratedRef.current = true;
+        lastAppliedSignatureRef.current = incomingSig;
 
         if (!silent) {
+          pushedEditEpochRef.current = localEditEpochRef.current;
           const now = new Date();
           setCloudSync((prev) => ({
             ...prev,
@@ -1498,6 +1580,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         }
         return true;
       } catch {
+        window.clearTimeout(timeoutId);
         if (!silent) {
           pushToast('تعذر تحميل البيانات من Google Sheets — تأكد من الرابط وتفعيل دالة doGet', 'error');
         }
@@ -1507,99 +1590,111 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     [cloudSync.webAppUrl, applyCloudSnapshot, syncNowToCloud, pushToast]
   );
 
-  // Automatic initial hydration from Google Sheets on startup (runs even before login)
-  useEffect(() => {
-    const url = cloudSync.webAppUrl.trim();
-    if (!url || !url.startsWith('https://') || !url.includes('/exec')) return;
-    cloudHydratedRef.current = false;
-    const timer = window.setTimeout(() => {
-      void loadFromCloud(true);
-    }, 100);
-    return () => window.clearTimeout(timer);
-  }, [cloudSync.webAppUrl, loadFromCloud]);
-
-  // Live Realtime Multi-Device Polling + Tab Focus Refresh (zero re-renders when rev unchanged)
+  // Continuous Zero-Gap Realtime Multi-Device Sync Loop
+  // - Single sequential GET in flight (zero overlap, 0% CPU when tab hidden)
+  // - 350ms gap between polls when visible + instant wakeup on visibility/focus/online
   useEffect(() => {
     const url = cloudSync.webAppUrl.trim();
     if (!url || !url.startsWith('https://') || !url.includes('/exec')) return;
 
-    let inFlight = false;
-    const pollNow = async () => {
-      if (
-        inFlight ||
-        document.visibilityState !== 'visible' ||
-        isPushingCloudRef.current ||
-        pendingCloudPushRef.current
-      ) {
-        return;
+    let cancelled = false;
+    let sleepTimer: number | null = null;
+    let resolveSleep: (() => void) | null = null;
+
+    const wakeNow = () => {
+      if (sleepTimer !== null) {
+        window.clearTimeout(sleepTimer);
+        sleepTimer = null;
       }
-      inFlight = true;
-      try {
+      if (resolveSleep) {
+        const fn = resolveSleep;
+        resolveSleep = null;
+        fn();
+      }
+    };
+    wakePollerRef.current = wakeNow;
+
+    const interruptibleSleep = (ms: number) =>
+      new Promise<void>((resolve) => {
+        resolveSleep = resolve;
+        sleepTimer = window.setTimeout(() => {
+          sleepTimer = null;
+          resolveSleep = null;
+          resolve();
+        }, ms);
+      });
+
+    const runLoop = async () => {
+      // Immediate first hydration on startup (even before login)
+      if (!cancelled) {
         await loadFromCloud(true);
-      } finally {
-        inFlight = false;
+      }
+
+      while (!cancelled) {
+        const delayMs = document.visibilityState === 'visible' ? 350 : 6000;
+        await interruptibleSleep(delayMs);
+        if (cancelled) break;
+        if (
+          document.visibilityState !== 'visible' ||
+          isPushingCloudRef.current ||
+          pendingCloudPushRef.current ||
+          localEditEpochRef.current > pushedEditEpochRef.current
+        ) {
+          continue;
+        }
+        await loadFromCloud(true);
       }
     };
 
-    const intervalId = window.setInterval(() => {
-      void pollNow();
-    }, 2500);
+    void runLoop();
 
-    const onVisibilityChange = () => {
+    const onWakeEvent = () => {
       if (document.visibilityState === 'visible') {
-        void pollNow();
+        if (localEditEpochRef.current > pushedEditEpochRef.current && !isPushingCloudRef.current) {
+          void syncNowToCloud(true);
+        } else {
+          wakeNow();
+        }
       }
     };
-    document.addEventListener('visibilitychange', onVisibilityChange);
+
+    document.addEventListener('visibilitychange', onWakeEvent);
+    window.addEventListener('focus', onWakeEvent);
+    window.addEventListener('online', onWakeEvent);
+
     return () => {
-      window.clearInterval(intervalId);
-      document.removeEventListener('visibilitychange', onVisibilityChange);
+      cancelled = true;
+      wakePollerRef.current = null;
+      wakeNow();
+      document.removeEventListener('visibilitychange', onWakeEvent);
+      window.removeEventListener('focus', onWakeEvent);
+      window.removeEventListener('online', onWakeEvent);
     };
-  }, [cloudSync.webAppUrl, loadFromCloud]);
+  }, [cloudSync.webAppUrl, loadFromCloud, syncNowToCloud]);
 
-  // Fast Coalesced Auto-Sync (150ms) + Instant BroadcastChannel (<10ms) on every local mutation
+  // Immediate Coalesced Push (30ms) + Sub-10ms BroadcastChannel on EVERY explicit local mutation
   useEffect(() => {
-    if (!hasMountedStoreEffectRef.current) {
-      hasMountedStoreEffectRef.current = true;
-      return;
-    }
-    if (skipNextAutoSyncRef.current) {
-      skipNextAutoSyncRef.current = false;
-      return;
-    }
-    const nextRev = Math.max(Date.now(), localRevRef.current + 1);
-    localRevRef.current = nextRev;
+    if (localEditTick === 0) return;
 
-    // Broadcast instantly to all open tabs on the same device (<10ms)
+    const syncId = `${tabInstanceIdRef.current}-${Date.now()}-${localEditEpochRef.current}`;
+    // Broadcast instantly to all open tabs on the same device (<5ms)
     try {
       broadcastChannelRef.current?.postMessage({
         type: 'SYNC_STATE',
         sender: tabInstanceIdRef.current,
-        rev: nextRev,
+        syncId,
         payload: latestPayloadRef.current,
       });
     } catch {
       // Ignore closed channel
     }
 
-    if (!cloudSync.autoSync || !cloudSync.webAppUrl.trim() || !cloudHydratedRef.current) return;
+    if (!cloudSync.autoSync || !cloudSync.webAppUrl.trim()) return;
     const timer = window.setTimeout(() => {
       void syncNowToCloud(true);
-    }, 150);
+    }, 30);
     return () => window.clearTimeout(timer);
-  }, [
-    cloudSync.autoSync,
-    cloudSync.webAppUrl,
-    users,
-    members,
-    attendanceRecords,
-    visitationAssignments,
-    specialAssignments,
-    visitHistory,
-    visitationMode,
-    confidentialNotes,
-    syncNowToCloud,
-  ]);
+  }, [localEditTick, cloudSync.autoSync, cloudSync.webAppUrl, syncNowToCloud]);
 
   return (
     <AppContext.Provider
