@@ -4,8 +4,11 @@ import {
   autoDistributeVisitation,
   buildAttendanceSummaryMap,
   buildCacheBustedCloudUrl,
+  buildNewMemberWhatsAppMessage,
+  buildNewMemberWhatsAppNotification,
   buildOrderedAttendanceForDate,
   buildPingCloudUrl,
+  calculateMemberAge,
   canonicalizePhoneForDuplicate,
   computeAbsenceBucketCounts,
   computeAdaptivePollDelayMs,
@@ -13,6 +16,9 @@ import {
   convertAbsenceDurationToDays,
   countActiveServantPermissions,
   DEFAULT_CLOUD_WEB_APP_URL,
+  evaluateAutoNotificationResponse,
+  NEW_MEMBER_WHATSAPP_RECIPIENTS,
+  TELEGRAM_BOT_URL,
   extractCloudPayload,
   extractCloudPingLastUpdated,
   filterMembersByAbsenceDuration,
@@ -39,6 +45,7 @@ import {
   getUpcomingBirthdays,
   getVisibleMembersForUser,
   groupAttendanceDatesHierarchy,
+  isAutoWhatsAppDeliveredAll,
   matchesArabicSearch,
   matchesMemberSearch,
   normalizeArabic,
@@ -58,6 +65,8 @@ import {
   toggleMemberAttendance,
   toggleUserAdminRoleWithPermissions,
   validateCountryPhone,
+  validateMemberBirthDate,
+  validateMemberGender,
   validateTripartiteName,
 } from './augustineLogic';
 import type { AttendanceRecord, Member, UserAccount, VisitationAssignment } from '../types/app';
@@ -1185,6 +1194,140 @@ test('Zero-stringify collection signatures detect individual field changes deter
     getAttendanceCollectionSignature(att1 as unknown as Array<Record<string, unknown>>),
     getAttendanceCollectionSignature(att2 as unknown as Array<Record<string, unknown>>)
   );
+});
+
+test('calculateMemberAge computes exact age across before/on/after birthday and handles missing/invalid dates', () => {
+  assert.equal(calculateMemberAge('2002-05-10', '2026-12-01'), 24);
+  assert.equal(calculateMemberAge('2002-12-01', '2026-12-01'), 24);
+  assert.equal(calculateMemberAge('2002-12-02', '2026-12-01'), 23);
+  assert.equal(calculateMemberAge('', '2026-12-01'), null);
+  assert.equal(calculateMemberAge('invalid', '2026-12-01'), null);
+  assert.equal(calculateMemberAge('2030-01-01', '2026-12-01'), null);
+});
+
+test('buildNewMemberWhatsAppNotification builds exact message & wa.me links for both +249911382966 and +201288651567', () => {
+  assert.deepEqual(
+    NEW_MEMBER_WHATSAPP_RECIPIENTS.map((r) => r.phone),
+    ['+249911382966', '+201288651567']
+  );
+
+  // Admin adding male member from attendance dashboard
+  const notifAdmin = buildNewMemberWhatsAppNotification({
+    member: {
+      id: 'mem-101',
+      fullName: 'بيتر مجدي فؤاد',
+      phone: '+201012345678',
+      birthDate: '2002-05-10',
+      gender: 'male',
+    },
+    actor: {
+      fullName: 'admin',
+      role: 'admin',
+      gender: 'male',
+    },
+    source: 'attendance',
+    referenceDateYYYYMMDD: '2026-12-01',
+  });
+
+  assert.equal(notifAdmin.ageYears, 24);
+  assert.equal(notifAdmin.targets.length, 2);
+  assert.ok(notifAdmin.targets[0].url.startsWith('https://wa.me/249911382966?text='));
+  assert.ok(notifAdmin.targets[1].url.startsWith('https://wa.me/201288651567?text='));
+
+  const decodedFirst = decodeURIComponent(notifAdmin.targets[0].url.split('?text=')[1]);
+  assert.equal(decodedFirst, notifAdmin.message);
+  assert.match(notifAdmin.message, /بيتر مجدي فؤاد/);
+  assert.match(notifAdmin.message, /\+201012345678/);
+  assert.match(notifAdmin.message, /24 سنة/);
+  assert.match(notifAdmin.message, /ذكر \(شباب\)/);
+  assert.match(notifAdmin.message, /admin \(مسؤول\)/);
+  assert.match(notifAdmin.message, /تسجيل الحضور/);
+
+  // Female servant adding female member directly from master database without birthDate
+  const msgServant = buildNewMemberWhatsAppMessage({
+    memberName: 'مريم عادل بطرس',
+    phone: '+249912345678',
+    birthDate: '',
+    ageYears: null,
+    gender: 'female',
+    addedByName: 'دميانة سمير',
+    addedByRole: 'servant',
+    addedByGender: 'female',
+    source: 'database',
+  });
+  assert.match(msgServant, /مريم عادل بطرس/);
+  assert.match(msgServant, /\+249912345678/);
+  assert.match(msgServant, /غير مسجل/);
+  assert.match(msgServant, /أنثى \(شابات\)/);
+  assert.match(msgServant, /دميانة سمير \(خادمة\)/);
+  assert.match(msgServant, /قاعدة البيانات/);
+});
+
+test('validateMemberBirthDate and validateMemberGender strictly require valid birthDate and explicit gender for new members', () => {
+  const emptyBirth = validateMemberBirthDate('', '2026-12-01');
+  assert.equal(emptyBirth.ok, false);
+  if (!emptyBirth.ok) assert.match(emptyBirth.error, /تاريخ الميلاد/);
+
+  const futureBirth = validateMemberBirthDate('2030-05-01', '2026-12-01');
+  assert.equal(futureBirth.ok, false);
+
+  const okBirth = validateMemberBirthDate('2003-04-12', '2026-12-01');
+  assert.equal(okBirth.ok, true);
+  if (okBirth.ok) assert.equal(okBirth.cleanBirthDate, '2003-04-12');
+
+  const emptyGender = validateMemberGender('');
+  assert.equal(emptyGender.ok, false);
+  if (!emptyGender.ok) assert.match(emptyGender.error, /الجنس/);
+
+  const maleGender = validateMemberGender('male');
+  assert.equal(maleGender.ok, true);
+  if (maleGender.ok) assert.equal(maleGender.gender, 'male');
+
+  const femaleGender = validateMemberGender('female');
+  assert.equal(femaleGender.ok, true);
+  if (femaleGender.ok) assert.equal(femaleGender.gender, 'female');
+});
+
+test('evaluateAutoNotificationResponse handles Telegram, WhatsApp, and combined auto-delivery accurately', () => {
+  assert.equal(TELEGRAM_BOT_URL, 'https://t.me/staugustinos_bot');
+
+  assert.deepEqual(
+    evaluateAutoNotificationResponse({
+      ok: true,
+      provider: 'telegram',
+      autoSent: true,
+      telegramSent: 1,
+      sentCount: 1,
+    }),
+    { delivered: true, channel: 'telegram' }
+  );
+
+  assert.deepEqual(
+    evaluateAutoNotificationResponse({
+      ok: true,
+      provider: 'telegram+callmebot',
+      autoSent: true,
+      telegramSent: 1,
+      whatsappSent: 2,
+      sentCount: 3,
+    }),
+    { delivered: true, channel: 'both' }
+  );
+
+  assert.equal(
+    isAutoWhatsAppDeliveredAll({ ok: true, autoSent: true, sentCount: 2, totalTargets: 2 }),
+    true
+  );
+  assert.equal(
+    isAutoWhatsAppDeliveredAll({ ok: true, autoSent: true, sentCount: 1, totalTargets: 2 }),
+    false
+  );
+  assert.equal(
+    isAutoWhatsAppDeliveredAll({ ok: true, autoSent: false, sentCount: 0, totalTargets: 2 }),
+    false
+  );
+  assert.equal(isAutoWhatsAppDeliveredAll({ ok: true, lastUpdated: '1700000000' }), false);
+  assert.equal(isAutoWhatsAppDeliveredAll(null), false);
 });
 
 

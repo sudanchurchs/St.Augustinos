@@ -2627,6 +2627,36 @@ export function validateCountryPhone(
 }
 
 /**
+ * Validates that a required birth date (YYYY-MM-DD) is provided and realistic (not in the future).
+ */
+export function validateMemberBirthDate(
+  rawBirthDate: string,
+  referenceDateYYYYMMDD: string = getCurrentEgyptDate()
+): { ok: true; cleanBirthDate: string } | { ok: false; error: string } {
+  const cleanBirthDate = (rawBirthDate || '').trim();
+  if (!cleanBirthDate) {
+    return { ok: false, error: 'يرجى اختيار تاريخ الميلاد (حقل إجباري)' };
+  }
+  const age = calculateMemberAge(cleanBirthDate, referenceDateYYYYMMDD);
+  if (age === null) {
+    return { ok: false, error: 'يرجى إدخال تاريخ ميلاد صحيح' };
+  }
+  return { ok: true, cleanBirthDate };
+}
+
+/**
+ * Validates that a required gender ('male' | 'female') has been explicitly selected.
+ */
+export function validateMemberGender(
+  rawGender: string
+): { ok: true; gender: Gender } | { ok: false; error: string } {
+  if (rawGender === 'male' || rawGender === 'female') {
+    return { ok: true, gender: rawGender };
+  }
+  return { ok: false, error: 'يرجى اختيار الجنس (شباب أو شابات)' };
+}
+
+/**
  * Parses an existing stored phone string into its country code ('EG' or 'SD') and local digits
  * for pre-filling Edit Member forms seamlessly.
  */
@@ -2705,6 +2735,199 @@ export function findDuplicateMember(
     }
   }
   return null;
+}
+
+export type NewMemberAddSource = 'database' | 'attendance';
+
+export const NEW_MEMBER_WHATSAPP_RECIPIENTS = [
+  { phone: '+249911382966', label: 'السودان (+249911382966)' },
+  { phone: '+201288651567', label: 'مصر (+201288651567)' },
+] as const;
+
+export interface NewMemberWhatsAppTarget {
+  phone: string;
+  label: string;
+  url: string;
+}
+
+export interface NewMemberWhatsAppNotification {
+  id: string;
+  memberName: string;
+  phone: string;
+  birthDate: string;
+  ageYears: number | null;
+  gender: Gender;
+  addedByName: string;
+  addedByRole: 'admin' | 'servant';
+  addedByGender: Gender;
+  source: NewMemberAddSource;
+  message: string;
+  targets: NewMemberWhatsAppTarget[];
+}
+
+/**
+ * Computes exact whole-year age from an ISO birth date (YYYY-MM-DD) relative to a reference date.
+ * Returns null if birthDate is empty, malformed, in the future, or implausible (> 120 years).
+ */
+export function calculateMemberAge(
+  birthDate: string,
+  referenceDateYYYYMMDD: string = getCurrentEgyptDate()
+): number | null {
+  const cleanBirth = (birthDate || '').trim();
+  const cleanRef = (referenceDateYYYYMMDD || '').trim();
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(cleanBirth) || !/^\d{4}-\d{2}-\d{2}$/.test(cleanRef)) {
+    return null;
+  }
+  const [by, bm, bd] = cleanBirth.split('-').map(Number);
+  const [ry, rm, rd] = cleanRef.split('-').map(Number);
+  if (
+    !Number.isFinite(by) ||
+    !Number.isFinite(bm) ||
+    !Number.isFinite(bd) ||
+    by < 1900 ||
+    bm < 1 ||
+    bm > 12 ||
+    bd < 1 ||
+    bd > 31
+  ) {
+    return null;
+  }
+  let age = ry - by;
+  if (rm < bm || (rm === bm && rd < bd)) {
+    age -= 1;
+  }
+  if (age < 0 || age > 120) return null;
+  return age;
+}
+
+export function buildNewMemberWhatsAppMessage(params: {
+  memberName: string;
+  phone: string;
+  birthDate: string;
+  ageYears: number | null;
+  gender: Gender;
+  addedByName: string;
+  addedByRole: 'admin' | 'servant';
+  addedByGender: Gender;
+  source: NewMemberAddSource;
+}): string {
+  const {
+    memberName,
+    phone,
+    birthDate,
+    ageYears,
+    gender,
+    addedByName,
+    addedByRole,
+    addedByGender,
+    source,
+  } = params;
+
+  const genderLabel = gender === 'male' ? 'ذكر (شباب)' : 'أنثى (شابات)';
+  const ageText =
+    ageYears !== null
+      ? `${ageYears} سنة${birthDate ? ` (${birthDate})` : ''}`
+      : birthDate
+      ? birthDate
+      : 'غير مسجل';
+  const roleLabel =
+    addedByRole === 'admin' ? 'مسؤول' : addedByGender === 'female' ? 'خادمة' : 'خادم';
+  const sourceLabel = source === 'database' ? 'قاعدة البيانات' : 'تسجيل الحضور';
+
+  return [
+    '🆕 تم إضافة مخدوم جديد - أسرة القديس أغسطينوس',
+    '━━━━━━━━━━━━━━',
+    `👤 الاسم: ${memberName}`,
+    `📞 رقم التليفون: ${phone || 'غير مسجل'}`,
+    `🎂 العمر: ${ageText}`,
+    `⚧ الجنس: ${genderLabel}`,
+    `✍️ تمت الإضافة بواسطة: ${addedByName} (${roleLabel})`,
+    `📍 مصدر الإضافة: ${sourceLabel}`,
+  ].join('\n');
+}
+
+export function buildNewMemberWhatsAppNotification(params: {
+  member: Pick<Member, 'id' | 'fullName' | 'phone' | 'birthDate' | 'gender'>;
+  actor: Pick<UserAccount, 'fullName' | 'role' | 'gender'>;
+  source: NewMemberAddSource;
+  referenceDateYYYYMMDD?: string;
+}): NewMemberWhatsAppNotification {
+  const ageYears = calculateMemberAge(
+    params.member.birthDate || '',
+    params.referenceDateYYYYMMDD ?? getCurrentEgyptDate()
+  );
+  const message = buildNewMemberWhatsAppMessage({
+    memberName: params.member.fullName,
+    phone: params.member.phone,
+    birthDate: params.member.birthDate || '',
+    ageYears,
+    gender: params.member.gender,
+    addedByName: params.actor.fullName,
+    addedByRole: params.actor.role,
+    addedByGender: params.actor.gender,
+    source: params.source,
+  });
+
+  return {
+    id: `wa-new-${params.member.id}-${Date.now()}`,
+    memberName: params.member.fullName,
+    phone: params.member.phone,
+    birthDate: params.member.birthDate || '',
+    ageYears,
+    gender: params.member.gender,
+    addedByName: params.actor.fullName,
+    addedByRole: params.actor.role,
+    addedByGender: params.actor.gender,
+    source: params.source,
+    message,
+    targets: NEW_MEMBER_WHATSAPP_RECIPIENTS.map((recipient) => ({
+      phone: recipient.phone,
+      label: recipient.label,
+      url: buildWhatsAppUrl(recipient.phone, message),
+    })),
+  };
+}
+
+export const TELEGRAM_BOT_USERNAME = '@staugustinos_bot';
+export const TELEGRAM_BOT_URL = 'https://t.me/staugustinos_bot';
+
+/**
+ * Evaluates a Google Apps Script `notify_new_member` response to verify whether
+ * automatic server-side notification delivery (Telegram and/or WhatsApp) succeeded.
+ */
+export function evaluateAutoNotificationResponse(
+  responseJson: unknown,
+  expectedWhatsAppTargets: number = NEW_MEMBER_WHATSAPP_RECIPIENTS.length
+): { delivered: boolean; channel: 'telegram' | 'whatsapp' | 'both' | 'none' } {
+  if (!responseJson || typeof responseJson !== 'object') {
+    return { delivered: false, channel: 'none' };
+  }
+  const obj = responseJson as Record<string, unknown>;
+  if (obj.ok !== true || obj.autoSent !== true) {
+    return { delivered: false, channel: 'none' };
+  }
+  const provider = String(obj.provider ?? '');
+  const telegramSent = Number(obj.telegramSent ?? (provider === 'telegram' ? obj.sentCount ?? 0 : 0));
+  const whatsappSent = Number(
+    obj.whatsappSent ?? (provider !== 'telegram' ? obj.sentCount ?? 0 : 0)
+  );
+  const tgOk = Number.isFinite(telegramSent) && telegramSent >= 1;
+  const waOk = Number.isFinite(whatsappSent) && whatsappSent >= expectedWhatsAppTargets;
+
+  if (tgOk && waOk) return { delivered: true, channel: 'both' };
+  if (tgOk) return { delivered: true, channel: 'telegram' };
+  if (waOk) return { delivered: true, channel: 'whatsapp' };
+  return { delivered: false, channel: 'none' };
+}
+
+/**
+ * Backward-compatible helper checking whether all expected targets received automatic delivery.
+ */
+export function isAutoWhatsAppDeliveredAll(
+  responseJson: unknown,
+  expectedTargets: number = NEW_MEMBER_WHATSAPP_RECIPIENTS.length
+): boolean {
+  return evaluateAutoNotificationResponse(responseJson, expectedTargets).delivered;
 }
 
 

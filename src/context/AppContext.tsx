@@ -25,10 +25,14 @@ import type {
 import {
   autoDistributeVisitation,
   buildCacheBustedCloudUrl,
+  buildNewMemberWhatsAppNotification,
   buildPingCloudUrl,
   canonicalizePhoneForDuplicate,
   computeAdaptivePollDelayMs,
   DEFAULT_CLOUD_WEB_APP_URL,
+  evaluateAutoNotificationResponse,
+  type NewMemberAddSource,
+  type NewMemberWhatsAppNotification,
   extractCloudPayload,
   extractCloudPingLastUpdated,
   findDuplicateMember,
@@ -51,7 +55,10 @@ import {
   shouldApplyRemoteCloudSnapshot,
   shouldFetchFullCloudSnapshot,
   sortMembersAlphabetically,
+  TELEGRAM_BOT_USERNAME,
   toggleMemberAttendance,
+  validateMemberBirthDate,
+  validateMemberGender,
 } from '../utils/augustineLogic';
 
 const REALTIME_CHANNEL_NAME = 'st_aug_realtime_sync_v1';
@@ -113,7 +120,8 @@ interface AppContextValue {
   // Members
   members: Member[];
   addMember: (
-    member: Omit<Member, 'id' | 'isVisited'>
+    member: Omit<Member, 'id' | 'isVisited'>,
+    source?: NewMemberAddSource
   ) => { ok: true } | { ok: false; error: string };
   updateMember: (member: Member) => { ok: true } | { ok: false; error: string };
   deleteMember: (id: string) => void;
@@ -178,6 +186,8 @@ interface AppContextValue {
 interface ToastContextValue {
   toasts: ToastMessage[];
   dismissToast: (id: string) => void;
+  pendingWhatsAppNotification: NewMemberWhatsAppNotification | null;
+  dismissWhatsAppNotification: () => void;
 }
 
 interface CloudSyncContextValue {
@@ -314,6 +324,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   }, []);
 
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
+  const [pendingWhatsAppNotification, setPendingWhatsAppNotification] =
+    useState<NewMemberWhatsAppNotification | null>(null);
+  const dismissWhatsAppNotification = useCallback(() => {
+    setPendingWhatsAppNotification(null);
+  }, []);
 
   const currentUser = useMemo(() => {
     const found = users.find((u) => u.id === currentUserId) ?? null;
@@ -786,6 +801,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const logout = useCallback(() => {
     setCurrentUserId(null);
+    setPendingWhatsAppNotification(null);
     pushToast('تم تسجيل الخروج بنجاح', 'info');
   }, [pushToast]);
 
@@ -894,7 +910,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   );
 
   const addMember = useCallback(
-    (memberData: Omit<Member, 'id' | 'isVisited'>): { ok: true } | { ok: false; error: string } => {
+    (
+      memberData: Omit<Member, 'id' | 'isVisited'>,
+      source: NewMemberAddSource = 'database'
+    ): { ok: true } | { ok: false; error: string } => {
       const { currentUser: cu, members: currentMembers } = latestStateRef.current;
       if (cu && cu.role !== 'admin' && !cu.canAddMembers) {
         const error = 'ليس لديك صلاحية إضافة مخدوم جديد حالياً';
@@ -903,8 +922,18 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       }
       const cleanName = memberData.fullName.replace(/\s+/g, ' ').trim();
       const cleanPhone = memberData.phone.trim();
-      const enforcedGender: Gender =
-        cu && cu.role !== 'admin' ? cu.gender : memberData.gender;
+      const birthCheck = validateMemberBirthDate(memberData.birthDate ?? '');
+      if (!birthCheck.ok) {
+        pushToast(birthCheck.error, 'warning');
+        return { ok: false, error: birthCheck.error };
+      }
+      const rawGender = cu && cu.role !== 'admin' ? cu.gender : memberData.gender;
+      const genderCheck = validateMemberGender(rawGender);
+      if (!genderCheck.ok) {
+        pushToast(genderCheck.error, 'warning');
+        return { ok: false, error: genderCheck.error };
+      }
+      const enforcedGender: Gender = genderCheck.gender;
       const dup = findDuplicateMember(currentMembers, cleanName, cleanPhone);
       if (dup) {
         const error =
@@ -920,7 +949,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         gender: enforcedGender,
         fullName: cleanName,
         phone: cleanPhone,
-        birthDate: memberData.birthDate?.trim() ?? '',
+        birthDate: birthCheck.cleanBirthDate,
         stage: memberData.stage?.trim() ?? '',
         id: `mem-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
         isVisited: false,
@@ -928,6 +957,59 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       setMembers((prev) => sortMembersAlphabetically([...prev, newMember]));
       markLocalEdit();
       pushToast(`تمت إضافة المخدوم ${newMember.fullName} بالترتيب الأبجدي في قاعدة البيانات`, 'success');
+      if (cu) {
+        const notification = buildNewMemberWhatsAppNotification({
+          member: newMember,
+          actor: cu,
+          source,
+        });
+        const scriptUrl = latestStateRef.current.cloudSync.webAppUrl.trim();
+        if (scriptUrl) {
+          void (async () => {
+            try {
+              const controller = new AbortController();
+              const timer = window.setTimeout(() => controller.abort(), 8000);
+              const res = await fetch(scriptUrl, {
+                method: 'POST',
+                headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+                body: JSON.stringify({
+                  action: 'notify_new_member',
+                  message: notification.message,
+                  memberName: notification.memberName,
+                  phone: notification.phone,
+                  birthDate: notification.birthDate,
+                  ageYears: notification.ageYears,
+                  gender: notification.gender,
+                  addedByName: notification.addedByName,
+                  addedByRole: notification.addedByRole,
+                  source: notification.source,
+                }),
+                signal: controller.signal,
+              });
+              window.clearTimeout(timer);
+              if (res.ok) {
+                const json = await res.json().catch(() => null);
+                const delivery = evaluateAutoNotificationResponse(json);
+                if (delivery.delivered) {
+                  const channelMsg =
+                    delivery.channel === 'both'
+                      ? `تم إرسال إشعار المخدوم الجديد تلقائياً إلى بوت التليجرام (\u2066${TELEGRAM_BOT_USERNAME}\u2069) وواتساب بنجاح ✅`
+                      : delivery.channel === 'telegram'
+                      ? `تم إرسال إشعار المخدوم الجديد تلقائياً إلى بوت التليجرام (\u2066${TELEGRAM_BOT_USERNAME}\u2069) بنجاح ✅`
+                      : 'تم إرسال بيانات المخدوم الجديد تلقائياً عبر واتساب للرقمين بنجاح ✅';
+                  pushToast(channelMsg, 'success');
+                  return;
+                }
+              }
+            } catch {
+              // Network/timeout error -> fall back below so notification is never lost
+            }
+            setPendingWhatsAppNotification(notification);
+          })();
+        } else {
+          setPendingWhatsAppNotification(notification);
+        }
+      }
       return { ok: true };
     },
     [markLocalEdit, pushToast]
@@ -2301,8 +2383,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     () => ({
       toasts,
       dismissToast,
+      pendingWhatsAppNotification,
+      dismissWhatsAppNotification,
     }),
-    [toasts, dismissToast]
+    [toasts, dismissToast, pendingWhatsAppNotification, dismissWhatsAppNotification]
   );
 
   return (

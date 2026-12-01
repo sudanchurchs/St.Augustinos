@@ -2,11 +2,14 @@ import React, { useEffect, useState } from 'react';
 import { AlertCircle, Calendar, CheckCircle2, Phone, UserPlus, X } from 'lucide-react';
 import type { Gender, Member } from '../types/app';
 import {
+  calculateMemberAge,
   normalizePhoneDigits,
   parsePhoneToCountryAndLocal,
   PHONE_COUNTRY_CONFIG,
   type PhoneCountryCode,
   validateCountryPhone,
+  validateMemberBirthDate,
+  validateMemberGender,
   validateTripartiteName,
 } from '../utils/augustineLogic';
 
@@ -41,7 +44,7 @@ export const MemberFormModal: React.FC<MemberFormModalProps> = ({
   const [country, setCountry] = useState<PhoneCountryCode>('EG');
   const [localDigits, setLocalDigits] = useState('');
   const [birthDate, setBirthDate] = useState('');
-  const [gender, setGender] = useState<Gender>(lockGender ?? 'male');
+  const [gender, setGender] = useState<Gender | ''>(lockGender ?? '');
   const [stage, setStage] = useState('');
   const [formError, setFormError] = useState('');
 
@@ -60,7 +63,7 @@ export const MemberFormModal: React.FC<MemberFormModalProps> = ({
       setCountry('EG');
       setLocalDigits('');
       setBirthDate('');
-      setGender(lockGender ?? 'male');
+      setGender(lockGender ?? '');
       setStage('');
     }
     setFormError('');
@@ -71,6 +74,7 @@ export const MemberFormModal: React.FC<MemberFormModalProps> = ({
   const countryCfg = PHONE_COUNTRY_CONFIG[country];
   const cleanDigits = normalizePhoneDigits(localDigits);
   const digitCount = cleanDigits.length;
+  const computedAge = calculateMemberAge(birthDate);
 
   let livePhoneHint: { tone: 'neutral' | 'error' | 'ok'; text: string } = {
     tone: 'neutral',
@@ -111,11 +115,27 @@ export const MemberFormModal: React.FC<MemberFormModalProps> = ({
       return;
     }
 
+    let finalBirthDate = birthDate.trim();
+    if (!editingMember || finalBirthDate) {
+      const birthCheck = validateMemberBirthDate(finalBirthDate);
+      if (!birthCheck.ok) {
+        setFormError(birthCheck.error);
+        return;
+      }
+      finalBirthDate = birthCheck.cleanBirthDate;
+    }
+
+    const genderCheck = validateMemberGender(lockGender ?? gender);
+    if (!genderCheck.ok) {
+      setFormError(genderCheck.error);
+      return;
+    }
+
     const res = onSubmit({
       fullName: nameCheck.cleanName,
       phone: phoneCheck.formatted,
-      birthDate: birthDate.trim(),
-      gender: lockGender ?? gender,
+      birthDate: finalBirthDate,
+      gender: genderCheck.gender,
       stage: stage.trim(),
     });
 
@@ -285,21 +305,37 @@ export const MemberFormModal: React.FC<MemberFormModalProps> = ({
             </div>
           </div>
 
-          {/* Birth Date & Sector */}
+          {/* Birth Date & Gender */}
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div>
               <label
                 htmlFor="member-form-bday"
-                className="text-xs font-bold text-slate-700 dark:text-slate-300 mb-1.5 flex items-center gap-1"
+                className="text-xs font-bold text-slate-700 dark:text-slate-300 mb-1.5 flex items-center justify-between gap-1"
               >
-                <Calendar className="w-3.5 h-3.5 text-[#C99B3B]" aria-hidden="true" />
-                <span>تاريخ الميلاد</span>
+                <span className="flex items-center gap-1">
+                  <Calendar className="w-3.5 h-3.5 text-[#C99B3B]" aria-hidden="true" />
+                  <span>
+                    تاريخ الميلاد {!editingMember && <span className="text-red-600">*</span>}
+                  </span>
+                </span>
+                {computedAge !== null && (
+                  <span
+                    data-testid="member-form-live-age"
+                    className="font-mono text-[11px] font-bold text-emerald-700 dark:text-emerald-400"
+                  >
+                    العمر: {computedAge} سنة
+                  </span>
+                )}
               </label>
               <input
                 id="member-form-bday"
                 type="date"
+                required={!editingMember}
                 value={birthDate}
-                onChange={(e) => setBirthDate(e.target.value)}
+                onChange={(e) => {
+                  setBirthDate(e.target.value);
+                  if (formError) setFormError('');
+                }}
                 className="w-full px-3.5 py-2.5 text-sm font-mono bg-[#FCF9F2]/70 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-xl text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-[#1E3A8A]"
               />
             </div>
@@ -309,7 +345,7 @@ export const MemberFormModal: React.FC<MemberFormModalProps> = ({
                 htmlFor="member-form-gender"
                 className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1.5"
               >
-                النوع / القطاع
+                الجنس <span className="text-red-600">*</span>
               </label>
               {lockGender ? (
                 <div
@@ -325,10 +361,15 @@ export const MemberFormModal: React.FC<MemberFormModalProps> = ({
               ) : (
                 <select
                   id="member-form-gender"
+                  required
                   value={gender}
-                  onChange={(e) => setGender(e.target.value as Gender)}
+                  onChange={(e) => {
+                    setGender(e.target.value as Gender | '');
+                    if (formError) setFormError('');
+                  }}
                   className="w-full px-3.5 py-2.5 text-sm bg-[#FCF9F2]/70 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-xl text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-[#1E3A8A]"
                 >
+                  <option value="">-- اختر الجنس --</option>
                   <option value="male">شباب (ذكر)</option>
                   <option value="female">شابات (أنثى)</option>
                 </select>

@@ -124,13 +124,16 @@ export const MasterDatabaseView: React.FC = () => {
         stage: payload.stage,
       });
     }
-    return addMember({
-      fullName: payload.fullName,
-      phone: payload.phone,
-      birthDate: payload.birthDate,
-      gender: payload.gender,
-      stage: payload.stage,
-    });
+    return addMember(
+      {
+        fullName: payload.fullName,
+        phone: payload.phone,
+        birthDate: payload.birthDate,
+        gender: payload.gender,
+        stage: payload.stage,
+      },
+      'database'
+    );
   };
 
   const handleFileImport = async (e: React.ChangeEvent<HTMLInputElement>) => {

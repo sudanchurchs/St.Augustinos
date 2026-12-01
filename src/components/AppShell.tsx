@@ -21,6 +21,7 @@ import { useApp, useToasts } from '../context/AppContext';
 import { FAMILY_BRAND_NAME, FAMILY_LOGO_PATH, FAMILY_SHORT_NAME } from '../data/seedData';
 import type { TabId } from '../types/app';
 import { getCurrentEgyptTime, getPendingServantRegistrations } from '../utils/augustineLogic';
+import { NewMemberWhatsAppModal } from './NewMemberWhatsAppModal';
 
 interface AppShellProps {
   children: React.ReactNode;
@@ -449,8 +450,9 @@ export const AppShell: React.FC<AppShellProps> = ({ children }) => {
         </main>
       </div>
 
-      {/* Isolated Toast Notifications (zero AppShell re-renders on toast changes) */}
+      {/* Isolated Toast Notifications & New-Member WhatsApp Modal (zero AppShell re-renders) */}
       <ToastStack />
+      <NewMemberWhatsAppModal />
     </div>
   );
 };

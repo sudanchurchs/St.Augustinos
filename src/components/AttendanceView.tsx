@@ -847,7 +847,7 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({ mode }) => {
               gender: isAdmin ? payload.gender : editingMember.gender,
             });
           }
-          return addMember(payload);
+          return addMember(payload, 'attendance');
         }}
       />
     </div>
