@@ -78,6 +78,14 @@ function setupTelegramWebhook() {
   if (!token) {
     throw new Error('يرجى وضع TELEGRAM_BOT_TOKEN من @BotFather في أعلى الكود أو في Script Properties أولاً');
   }
+  // التحقق من صحة التوكن قبل أي خطوة
+  var meRes = UrlFetchApp.fetch('https://api.telegram.org/bot' + token + '/getMe', { muteHttpExceptions: true });
+  var meJson = null;
+  try { meJson = JSON.parse(meRes.getContentText()); } catch (eMe) {}
+  if (!meJson || !meJson.ok) {
+    throw new Error('رمز البوت TELEGRAM_BOT_TOKEN غير صحيح أو تم إلغاؤه من BotFather: ' + meRes.getContentText());
+  }
+
   var targetUrl =
     String(WEB_APP_URL || '').trim() ||
     String(PropertiesService.getScriptProperties().getProperty('WEB_APP_URL') || '').trim() ||
@@ -104,9 +112,9 @@ function setupTelegramWebhook() {
   tgApi_('setMyCommands', {
     commands: [
       { command: 'start', description: 'القائمة الرئيسية وتفعيل الإشعارات' },
-      { command: 'list', description: 'عرض جميع أسماء قاعدة البيانات' },
-      { command: 'boys', description: 'عرض قطاع الشباب' },
-      { command: 'girls', description: 'عرض قطاع الشابات' },
+      { command: 'list', description: 'عرض جميع أسماء قاعدة البيانات دفعة واحدة' },
+      { command: 'boys', description: 'عرض قطاع الشباب دفعة واحدة' },
+      { command: 'girls', description: 'عرض قطاع الشابات دفعة واحدة' },
       { command: 'stats', description: 'إحصائيات قاعدة البيانات' },
       { command: 'notify', description: 'تفعيل الإشعارات التلقائية' },
       { command: 'stop', description: 'إيقاف الإشعارات التلقائية' }
@@ -116,7 +124,10 @@ function setupTelegramWebhook() {
   try {
     loadLiveMembersForBot_(true);
   } catch (eWarm) {}
-  Logger.log('Webhook setup result: ' + res.getContentText());
+  var infoRes = UrlFetchApp.fetch('https://api.telegram.org/bot' + token + '/getWebhookInfo', { muteHttpExceptions: true });
+  Logger.log('Bot: @' + (meJson.result && meJson.result.username));
+  Logger.log('setWebhook: ' + res.getContentText());
+  Logger.log('getWebhookInfo: ' + infoRes.getContentText());
   return res.getContentText();
 }
 
@@ -353,7 +364,8 @@ function buildBotMainKeyboard_() {
   };
 }
 
-function formatMembersPageMessage_(allMembers, filterGender, pageIndex) {
+// إرسال جميع الأسماء (مقسّمة تلقائياً لأجزاء <= 3700 حرف) دفعة واحدة مرتبة بدون الحاجة للضغط على «التالي» وبدون تكرار
+function sendAllMembersInOneBurst_(chatId, allMembers, filterGender) {
   var filtered = [];
   for (var i = 0; i < allMembers.length; i++) {
     var m = allMembers[i];
@@ -373,39 +385,53 @@ function formatMembersPageMessage_(allMembers, filterGender, pageIndex) {
       : '📋 جميع أسماء قاعدة البيانات';
 
   if (filtered.length === 0) {
-    return { text: title + '\\n\\nلا توجد أسماء مسجلة حالياً.', inlineKeyboard: null };
+    tgApi_('sendMessage', {
+      chat_id: chatId,
+      text: title + '\\n\\nلا توجد أسماء مسجلة حالياً.',
+      reply_markup: buildBotMainKeyboard_()
+    });
+    return;
   }
 
-  var totalPages = Math.max(1, Math.ceil(filtered.length / TELEGRAM_PAGE_SIZE));
-  var safePage = Math.max(1, Math.min(totalPages, Number(pageIndex) || 1));
-  var start = (safePage - 1) * TELEGRAM_PAGE_SIZE;
-  var end = Math.min(filtered.length, start + TELEGRAM_PAGE_SIZE);
+  var MAX_CHUNK_CHARS = 3650;
+  var chunks = [];
+  var currentLines = [];
+  var currentLen = 0;
 
-  var lines = [
-    title + ' (' + filtered.length + ' مخدوم)',
-    '📄 صفحة ' + safePage + ' من ' + totalPages,
-    '━━━━━━━━━━━━━━'
-  ];
-  for (var idx = start; idx < end; idx++) {
+  for (var idx = 0; idx < filtered.length; idx++) {
     var item = filtered[idx];
     var phoneStr = item.phone && item.phone !== '—' ? ' · ' + item.phone : '';
-    lines.push((idx + 1) + '. ' + item.fullName + phoneStr);
+    var line = (idx + 1) + '. ' + item.fullName + phoneStr;
+    if (currentLines.length > 0 && currentLen + line.length + 1 > MAX_CHUNK_CHARS) {
+      chunks.push(currentLines);
+      currentLines = [];
+      currentLen = 0;
+    }
+    currentLines.push(line);
+    currentLen += line.length + 1;
   }
-  lines.push('━━━━━━━━━━━━━━');
-  lines.push('🔍 للبحث عن مخدوم معين اكتب اسمه أو رقم تليفونه مباشرة.');
+  if (currentLines.length > 0) chunks.push(currentLines);
 
-  var navRow = [];
-  if (safePage > 1) {
-    navRow.push({ text: '➡️ السابق', callback_data: 'page:' + filterGender + ':' + (safePage - 1) });
+  var totalParts = chunks.length;
+  for (var p = 0; p < totalParts; p++) {
+    var header =
+      totalParts === 1
+        ? title + ' (' + filtered.length + ' مخدوم)'
+        : title + ' (' + filtered.length + ' مخدوم) — جزء ' + (p + 1) + ' من ' + totalParts;
+    var bodyLines = [header, '━━━━━━━━━━━━━━'].concat(chunks[p]);
+    if (p === totalParts - 1) {
+      bodyLines.push('━━━━━━━━━━━━━━');
+      bodyLines.push('🔍 للبحث عن مخدوم معين اكتب اسمه أو رقم تليفونه مباشرة.');
+    }
+    var payload = {
+      chat_id: chatId,
+      text: bodyLines.join('\\n')
+    };
+    if (p === totalParts - 1) {
+      payload.reply_markup = buildBotMainKeyboard_();
+    }
+    tgApi_('sendMessage', payload);
   }
-  if (totalPages > 1) {
-    navRow.push({ text: '📄 ' + safePage + '/' + totalPages, callback_data: 'noop' });
-  }
-  if (safePage < totalPages) {
-    navRow.push({ text: 'التالي ⬅️', callback_data: 'page:' + filterGender + ':' + (safePage + 1) });
-  }
-  var inlineKeyboard = navRow.length > 0 ? { inline_keyboard: [navRow] } : null;
-  return { text: lines.join('\\n'), inlineKeyboard: inlineKeyboard };
 }
 
 function sendStatsMessage_(chatId, live) {
@@ -458,6 +484,19 @@ function claimTelegramUpdateOnce_(update) {
   }
 }
 
+// حماية إضافية 4 ثوانٍ لمنع تكرار نفس الزر عند الضغط المزدوج السريع
+function claimActionCooldown_(chatId, actionKey) {
+  try {
+    var cache = CacheService.getScriptCache();
+    var key = 'tg_cd_' + String(chatId) + '_' + String(actionKey);
+    if (cache.get(key)) return false;
+    cache.put(key, '1', 4);
+    return true;
+  } catch (e) {
+    return true;
+  }
+}
+
 function handleTelegramUpdate_(update) {
   if (!getTelegramToken_()) return { ok: true, skipped: 'no_token' };
 
@@ -466,40 +505,48 @@ function handleTelegramUpdate_(update) {
     return { ok: true, deduped: true };
   }
 
-  // 1) أزرار التنقل بين الصفحات (Inline Callback)
+  // 1) الأزرار المدمجة (Inline Callback — تدعم كل الأزرار الحالية والقديمة cmd:* و page:*)
   if (update.callback_query) {
     var cb = update.callback_query;
-    // إغلاق مؤشر التحميل على الزر فوراً لمنع التعليق
     try {
       tgApi_('answerCallbackQuery', { callback_query_id: cb.id });
     } catch (eCb) {}
 
     var cbChatId = cb.message && cb.message.chat ? cb.message.chat.id : null;
-    var cbMsgId = cb.message ? cb.message.message_id : null;
     var cbData = String(cb.data || '');
     if (!cbChatId || cbData === 'noop') return { ok: true };
 
-    if (cbMsgId && cbData.indexOf('page:') === 0) {
-      var parts = cbData.split(':');
-      var filterG = parts[1] || 'all';
-      var pageNum = Number(parts[2] || 1);
-      var loaded = loadLiveMembersForBot_(false);
-      var pageObj = formatMembersPageMessage_(loaded.members, filterG, pageNum);
-      var editPayload = {
+    var cbFromName = ((cb.from && cb.from.first_name) || '') + ' ' + ((cb.from && cb.from.last_name) || '');
+    cbFromName = cbFromName.trim();
+    var cbUsername = (cb.from && cb.from.username) ? '@' + cb.from.username : '';
+
+    if (!claimActionCooldown_(cbChatId, cbData)) {
+      return { ok: true, cooldown: true };
+    }
+
+    var liveCb = loadLiveMembersForBot_(false);
+    if (cbData === 'cmd:stats') {
+      sendStatsMessage_(cbChatId, liveCb);
+    } else if (cbData === 'cmd:toggle_notify') {
+      var idsCb = getAllTelegramChatIds_(false);
+      var isOnCb = idsCb.indexOf(String(cbChatId)) >= 0;
+      var nextCbStatus = isOnCb ? 'موقوف' : 'مفعّل';
+      upsertTelegramSubscriber_(cbChatId, cbFromName, cbUsername, nextCbStatus, false);
+      tgApi_('sendMessage', {
         chat_id: cbChatId,
-        message_id: cbMsgId,
-        text: pageObj.text
-      };
-      if (pageObj.inlineKeyboard) editPayload.reply_markup = pageObj.inlineKeyboard;
-      var editRes = tgApi_('editMessageText', editPayload);
-      if (editRes && editRes.ok === false) {
-        var desc = String(editRes.description || '');
-        if (desc.indexOf('not modified') < 0) {
-          var fallbackSend = { chat_id: cbChatId, text: pageObj.text };
-          if (pageObj.inlineKeyboard) fallbackSend.reply_markup = pageObj.inlineKeyboard;
-          tgApi_('sendMessage', fallbackSend);
-        }
-      }
+        text:
+          nextCbStatus === 'مفعّل'
+            ? '🔔 تم تفعيل إشعارات المخدومين الجدد لهذا الحساب بنجاح.'
+            : '🔕 تم إيقاف إشعارات المخدومين الجدد لهذا الحساب (يمكنك إعادة تفعيلها في أي وقت).',
+        reply_markup: buildBotMainKeyboard_()
+      });
+    } else if (cbData.indexOf('cmd:') === 0) {
+      var gCmd = cbData === 'cmd:male' ? 'male' : cbData === 'cmd:female' ? 'female' : 'all';
+      sendAllMembersInOneBurst_(cbChatId, liveCb.members, gCmd);
+    } else if (cbData.indexOf('page:') === 0) {
+      var pParts = cbData.split(':');
+      var gLegacy = pParts[1] === 'male' ? 'male' : pParts[1] === 'female' ? 'female' : 'all';
+      sendAllMembersInOneBurst_(cbChatId, liveCb.members, gLegacy);
     }
     return { ok: true };
   }
@@ -507,11 +554,6 @@ function handleTelegramUpdate_(update) {
   // 2) الرسائل النصية والأوامر وأزرار لوحة المفاتيح
   var msg = update.message;
   if (!msg || !msg.chat) return { ok: true };
-
-  // تجاهل الرسائل القديمة العالقة من إعادة محاولات سابقة (>120 ثانية)
-  if (msg.date && Math.floor(Date.now() / 1000) - Number(msg.date) > 120) {
-    return { ok: true, skipped: 'stale' };
-  }
 
   var chatId = msg.chat.id;
   var text = String(msg.text || '').trim();
@@ -538,7 +580,13 @@ function handleTelegramUpdate_(update) {
     normBtn === 'القائمه الرئيسيه' ||
     normBtn === 'الرئيسيه';
 
+  // تجاهل الرسائل القديمة العالقة (>5 دقائق) باستثناء /start
+  if (!isStartOrMenu && msg.date && Math.floor(Date.now() / 1000) - Number(msg.date) > 300) {
+    return { ok: true, skipped: 'stale' };
+  }
+
   if (isStartOrMenu) {
+    if (!claimActionCooldown_(chatId, 'start')) return { ok: true, cooldown: true };
     upsertTelegramSubscriber_(chatId, fromName, username, 'مفعّل', true);
     var loadedStart = loadLiveMembersForBot_(false);
     tgApi_('sendMessage', {
@@ -549,7 +597,7 @@ function handleTelegramUpdate_(update) {
         '✅ تم تفعيل الإشعارات التلقائية لحسابك بنجاح.\\n' +
         'سيصلك إشعار فوري ببيانات أي مخدوم جديد يُضاف من الموقع.\\n\\n' +
         '📋 إجمالي المخدومين حالياً: ' + loadedStart.members.length + '\\n' +
-        'اختر من الأزرار بالأسفل أو اكتب أي اسم أو رقم تليفون للبحث الفوري:',
+        'اضغط على أي زر بالأسفل (سيتم عرض كل الأسماء دفعة واحدة بدون تكرار) أو اكتب أي اسم أو رقم تليفون للبحث:',
       reply_markup: buildBotMainKeyboard_()
     });
     return { ok: true };
@@ -565,6 +613,7 @@ function handleTelegramUpdate_(update) {
     normBtn === 'تفعيل الاشعارات';
 
   if (isNotifyCmd) {
+    if (!claimActionCooldown_(chatId, 'notify')) return { ok: true, cooldown: true };
     var idsNow = getAllTelegramChatIds_(false);
     var currentlyOn = idsNow.indexOf(String(chatId)) >= 0;
     var targetStatus =
@@ -593,6 +642,7 @@ function handleTelegramUpdate_(update) {
     cleanCmd === '/stats' ||
     normBtn.indexOf('احصائيات') >= 0
   ) {
+    if (!claimActionCooldown_(chatId, 'stats')) return { ok: true, cooldown: true };
     sendStatsMessage_(chatId, live);
     return { ok: true };
   }
@@ -604,10 +654,8 @@ function handleTelegramUpdate_(update) {
     normBtn.indexOf('كل الاسماء') >= 0 ||
     normBtn === 'الاسماء'
   ) {
-    var pAll = formatMembersPageMessage_(live.members, 'all', 1);
-    var payloadAll = { chat_id: chatId, text: pAll.text };
-    if (pAll.inlineKeyboard) payloadAll.reply_markup = pAll.inlineKeyboard;
-    tgApi_('sendMessage', payloadAll);
+    if (!claimActionCooldown_(chatId, 'list_all')) return { ok: true, cooldown: true };
+    sendAllMembersInOneBurst_(chatId, live.members, 'all');
     return { ok: true };
   }
 
@@ -617,10 +665,8 @@ function handleTelegramUpdate_(update) {
     normBtn.indexOf('قطاع الشباب') >= 0 ||
     normBtn === 'الشباب'
   ) {
-    var pMale = formatMembersPageMessage_(live.members, 'male', 1);
-    var payloadMale = { chat_id: chatId, text: pMale.text };
-    if (pMale.inlineKeyboard) payloadMale.reply_markup = pMale.inlineKeyboard;
-    tgApi_('sendMessage', payloadMale);
+    if (!claimActionCooldown_(chatId, 'list_male')) return { ok: true, cooldown: true };
+    sendAllMembersInOneBurst_(chatId, live.members, 'male');
     return { ok: true };
   }
 
@@ -630,10 +676,8 @@ function handleTelegramUpdate_(update) {
     normBtn.indexOf('قطاع الشابات') >= 0 ||
     normBtn === 'الشابات'
   ) {
-    var pFemale = formatMembersPageMessage_(live.members, 'female', 1);
-    var payloadFemale = { chat_id: chatId, text: pFemale.text };
-    if (pFemale.inlineKeyboard) payloadFemale.reply_markup = pFemale.inlineKeyboard;
-    tgApi_('sendMessage', payloadFemale);
+    if (!claimActionCooldown_(chatId, 'list_female')) return { ok: true, cooldown: true };
+    sendAllMembersInOneBurst_(chatId, live.members, 'female');
     return { ok: true };
   }
 
