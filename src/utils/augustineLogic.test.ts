@@ -1205,10 +1205,10 @@ test('calculateMemberAge computes exact age across before/on/after birthday and 
   assert.equal(calculateMemberAge('2030-01-01', '2026-12-01'), null);
 });
 
-test('buildNewMemberWhatsAppNotification builds exact message & wa.me links for both +249911382966 and +201288651567', () => {
+test('buildNewMemberWhatsAppNotification builds exact message & wa.me link for +249911382966 only', () => {
   assert.deepEqual(
     NEW_MEMBER_WHATSAPP_RECIPIENTS.map((r) => r.phone),
-    ['+249911382966', '+201288651567']
+    ['+249911382966']
   );
 
   // Admin adding male member from attendance dashboard
@@ -1230,9 +1230,8 @@ test('buildNewMemberWhatsAppNotification builds exact message & wa.me links for 
   });
 
   assert.equal(notifAdmin.ageYears, 24);
-  assert.equal(notifAdmin.targets.length, 2);
+  assert.equal(notifAdmin.targets.length, 1);
   assert.ok(notifAdmin.targets[0].url.startsWith('https://wa.me/249911382966?text='));
-  assert.ok(notifAdmin.targets[1].url.startsWith('https://wa.me/201288651567?text='));
 
   const decodedFirst = decodeURIComponent(notifAdmin.targets[0].url.split('?text=')[1]);
   assert.equal(decodedFirst, notifAdmin.message);
@@ -1315,15 +1314,15 @@ test('evaluateAutoNotificationResponse handles Telegram, WhatsApp, and combined 
   );
 
   assert.equal(
-    isAutoWhatsAppDeliveredAll({ ok: true, autoSent: true, sentCount: 2, totalTargets: 2 }),
+    isAutoWhatsAppDeliveredAll({ ok: true, autoSent: true, sentCount: 1, totalTargets: 1 }),
     true
   );
   assert.equal(
-    isAutoWhatsAppDeliveredAll({ ok: true, autoSent: true, sentCount: 1, totalTargets: 2 }),
+    isAutoWhatsAppDeliveredAll({ ok: true, autoSent: true, sentCount: 1, totalTargets: 2 }, 2),
     false
   );
   assert.equal(
-    isAutoWhatsAppDeliveredAll({ ok: true, autoSent: false, sentCount: 0, totalTargets: 2 }),
+    isAutoWhatsAppDeliveredAll({ ok: true, autoSent: false, sentCount: 0, totalTargets: 1 }),
     false
   );
   assert.equal(isAutoWhatsAppDeliveredAll({ ok: true, lastUpdated: '1700000000' }), false);

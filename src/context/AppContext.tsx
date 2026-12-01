@@ -963,46 +963,55 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           actor: cu,
           source,
         });
-        const scriptUrl = latestStateRef.current.cloudSync.webAppUrl.trim();
+        const scriptUrl =
+          latestStateRef.current.cloudSync.webAppUrl.trim() || DEFAULT_CLOUD_WEB_APP_URL;
         if (scriptUrl) {
           void (async () => {
-            try {
-              const controller = new AbortController();
-              const timer = window.setTimeout(() => controller.abort(), 8000);
-              const res = await fetch(scriptUrl, {
-                method: 'POST',
-                headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-                body: JSON.stringify({
-                  action: 'notify_new_member',
-                  message: notification.message,
-                  memberName: notification.memberName,
-                  phone: notification.phone,
-                  birthDate: notification.birthDate,
-                  ageYears: notification.ageYears,
-                  gender: notification.gender,
-                  addedByName: notification.addedByName,
-                  addedByRole: notification.addedByRole,
-                  source: notification.source,
-                }),
-                signal: controller.signal,
-              });
-              window.clearTimeout(timer);
-              if (res.ok) {
-                const json = await res.json().catch(() => null);
-                const delivery = evaluateAutoNotificationResponse(json);
-                if (delivery.delivered) {
-                  const channelMsg =
-                    delivery.channel === 'both'
-                      ? `تم إرسال إشعار المخدوم الجديد تلقائياً إلى بوت التليجرام (\u2066${TELEGRAM_BOT_USERNAME}\u2069) وواتساب بنجاح ✅`
-                      : delivery.channel === 'telegram'
-                      ? `تم إرسال إشعار المخدوم الجديد تلقائياً إلى بوت التليجرام (\u2066${TELEGRAM_BOT_USERNAME}\u2069) بنجاح ✅`
-                      : 'تم إرسال بيانات المخدوم الجديد تلقائياً عبر واتساب للرقمين بنجاح ✅';
-                  pushToast(channelMsg, 'success');
-                  return;
+            const requestBody = JSON.stringify({
+              action: 'notify_new_member',
+              message: notification.message,
+              memberName: notification.memberName,
+              phone: notification.phone,
+              birthDate: notification.birthDate,
+              ageYears: notification.ageYears,
+              gender: notification.gender,
+              addedByName: notification.addedByName,
+              addedByRole: notification.addedByRole,
+              source: notification.source,
+            });
+            for (let attempt = 0; attempt < 2; attempt++) {
+              try {
+                const controller = new AbortController();
+                const timer = window.setTimeout(() => controller.abort(), 15000);
+                const res = await fetch(scriptUrl, {
+                  method: 'POST',
+                  redirect: 'follow',
+                  cache: 'no-store',
+                  headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+                  body: requestBody,
+                  signal: controller.signal,
+                });
+                window.clearTimeout(timer);
+                if (res.ok) {
+                  const json = await res.json().catch(() => null);
+                  const delivery = evaluateAutoNotificationResponse(json);
+                  if (delivery.delivered) {
+                    const channelMsg =
+                      delivery.channel === 'both'
+                        ? `تم إرسال إشعار المخدوم الجديد تلقائياً إلى بوت التليجرام (\u2066${TELEGRAM_BOT_USERNAME}\u2069) وواتساب بنجاح ✅`
+                        : delivery.channel === 'telegram'
+                        ? `تم إرسال إشعار المخدوم الجديد تلقائياً إلى بوت التليجرام (\u2066${TELEGRAM_BOT_USERNAME}\u2069) بنجاح ✅`
+                        : 'تم إرسال بيانات المخدوم الجديد تلقائياً عبر واتساب بنجاح ✅';
+                    pushToast(channelMsg, 'success');
+                    return;
+                  }
                 }
+              } catch {
+                // Retry once on transient timeout/network error before falling back
               }
-            } catch {
-              // Network/timeout error -> fall back below so notification is never lost
+              if (attempt === 0) {
+                await new Promise((r) => window.setTimeout(r, 900));
+              }
             }
             setPendingWhatsAppNotification(notification);
           })();

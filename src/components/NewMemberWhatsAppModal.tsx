@@ -75,7 +75,7 @@ export const NewMemberWhatsAppModal: React.FC = React.memo(() => {
                 إرسال بيانات المخدوم الجديد عبر واتساب
               </h3>
               <p className="text-[11px] text-emerald-100/90 mt-0.5">
-                تم الحفظ بنجاح · اضغط على كل رقم لإرسال الرسالة الجاهزة فوراً
+                تم الحفظ بنجاح · اضغط لإرسال الرسالة الجاهزة عبر واتساب فوراً
               </p>
             </div>
           </div>
@@ -147,7 +147,7 @@ export const NewMemberWhatsAppModal: React.FC = React.memo(() => {
           <div className="space-y-2.5">
             <div className="flex items-center justify-between gap-2">
               <p className="text-xs font-bold text-[#0E2A47] dark:text-slate-200">
-                أرقام الواتساب المستقبِلة ({sentCount} / {targets.length})
+                رقم الواتساب المستقبِل
               </p>
               <button
                 type="button"
@@ -193,7 +193,7 @@ export const NewMemberWhatsAppModal: React.FC = React.memo(() => {
                     <WhatsAppIcon className="w-6 h-6 shrink-0" />
                     <span className="min-w-0">
                       <span className="block text-xs font-bold">
-                        إرسال رسالة واتساب إلى الرقم {index + 1}
+                        إرسال رسالة واتساب
                       </span>
                       <span
                         dir="ltr"
@@ -276,7 +276,7 @@ export const NewMemberWhatsAppModal: React.FC = React.memo(() => {
                 : 'bg-[#0E2A47] hover:bg-[#1E3A8A] text-white'
             }`}
           >
-            {allSent ? 'تم الإرسال للرقمين · إغلاق' : 'إغلاق'}
+            {allSent ? 'تم الإرسال · إغلاق' : 'إغلاق'}
           </button>
         </div>
       </div>

@@ -2741,7 +2741,6 @@ export type NewMemberAddSource = 'database' | 'attendance';
 
 export const NEW_MEMBER_WHATSAPP_RECIPIENTS = [
   { phone: '+249911382966', label: 'السودان (+249911382966)' },
-  { phone: '+201288651567', label: 'مصر (+201288651567)' },
 ] as const;
 
 export interface NewMemberWhatsAppTarget {

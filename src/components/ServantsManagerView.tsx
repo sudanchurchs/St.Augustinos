@@ -47,7 +47,7 @@ var TELEGRAM_CHAT_IDS = [];
 // رابط Web App الخاص بمشروعك (محفوظ مسبقاً):
 var WEB_APP_URL = 'https://script.google.com/macros/s/AKfycbwa52cb5kJIOhtEI2Us07KZYuT7JCK00jU5xUSkBATMt6pbTUPIq3j4qN3Un0Ujtm7A/exec';
 var TELEGRAM_SUBS_SHEET = 'مشتركي التليجرام';
-var BOT_SCRIPT_VERSION = 'v5-verified';
+var BOT_SCRIPT_VERSION = 'v6-http200';
 var BOT_LITE_CACHE_KEY = 'tg_bot_lite_v2';
 var BOT_SUBS_CACHE_KEY = 'tg_subs_v2';
 var BOT_TRACE_CACHE_KEY = 'tg_trace_v5';
@@ -56,12 +56,11 @@ var BOT_TRACE_CACHE_KEY = 'tg_trace_v5';
 // 2) إعدادات إشعارات واتساب التلقائية (اختياري إضافي بجانب التليجرام)
 // =========================================================================
 var CALLMEBOT_TARGETS = [
-  { phone: '249911382966', apikey: '' }, // مفتاح CallMeBot للرقم +249911382966
-  { phone: '201288651567', apikey: '' }  // مفتاح CallMeBot للرقم +201288651567
+  { phone: '249911382966', apikey: '' } // مفتاح CallMeBot للرقم +249911382966
 ];
 var ULTRAMSG_INSTANCE_ID = '';
 var ULTRAMSG_TOKEN = '';
-var AUTO_WHATSAPP_RECIPIENTS = ['249911382966', '201288651567'];
+var AUTO_WHATSAPP_RECIPIENTS = ['249911382966'];
 
 function getTelegramToken_() {
   var inlineToken = String(TELEGRAM_BOT_TOKEN || '').trim();
@@ -100,6 +99,13 @@ function setupTelegramWebhook() {
       WEB_APP_URL: targetUrl
     });
   } catch (e) {}
+  // مسح أي Webhook قديم أو خطأ 302 عالق ثم إعادة الربط النظيف فوراً
+  try {
+    UrlFetchApp.fetch(
+      'https://api.telegram.org/bot' + token + '/deleteWebhook?drop_pending_updates=true',
+      { muteHttpExceptions: true }
+    );
+  } catch (eDel) {}
   // drop_pending_updates=true يمسح فوراً أي رسائل متراكمة أو معلّقة في تليجرام
   var res = UrlFetchApp.fetch(
     'https://api.telegram.org/bot' +
@@ -190,7 +196,7 @@ function getAllTelegramChatIds_(forceRefresh) {
       var cached = CacheService.getScriptCache().get(BOT_SUBS_CACHE_KEY);
       if (cached) {
         var parsedIds = JSON.parse(cached);
-        if (Array.isArray(parsedIds)) return parsedIds;
+        if (Array.isArray(parsedIds) && parsedIds.length > 0) return parsedIds;
       }
     } catch (e0) {}
   }
@@ -781,8 +787,12 @@ function handleTelegramUpdate_(update) {
 }
 
 function sendAutoTelegram_(message) {
-  if (!getTelegramToken_()) return { sent: 0, errors: [] };
-  var chatIds = getAllTelegramChatIds_();
+  if (!getTelegramToken_()) return { sent: 0, errors: ['missing_token'] };
+  var chatIds = getAllTelegramChatIds_(false);
+  if (chatIds.length === 0) {
+    chatIds = getAllTelegramChatIds_(true);
+  }
+  if (chatIds.length === 0) return { sent: 0, errors: ['no_subscribers'] };
   var sent = 0;
   var errors = [];
   for (var i = 0; i < chatIds.length; i++) {
@@ -1001,31 +1011,51 @@ function doPost(e) {
     ).setMimeType(ContentService.MimeType.JSON);
   }
 
-  // 0) رسائل وأزرار بوت التليجرام (@staugustinos_bot) — معزولة تماماً وتعيد ok:true دائماً لمنع تكرار Webhook
-  if (quickParse && (quickParse.update_id !== undefined || quickParse.message || quickParse.callback_query)) {
-    try {
-      handleTelegramUpdate_(quickParse);
-    } catch (tgErr) {
-      Logger.log('Telegram handler error: ' + String(tgErr));
-      recordBotTrace_({ kind: 'crash', input: '', matched: 'exception', ok: false, err: String(tgErr) });
-    }
-    return ContentService.createTextOutput(
-      JSON.stringify({ ok: true })
-    ).setMimeType(ContentService.MimeType.JSON);
-  }
-
-  // 0.5) إرسال إشعار تلقائي إجباري عند إضافة مخدوم جديد (تليجرام + واتساب) بدون المساس بالكاش أو الشيت
+  // 0) إرسال إشعار تلقائي إجباري عند إضافة مخدوم جديد (تليجرام + واتساب) — يجب فحصه أولاً لأن به حقل message نصي!
   if (quickParse && quickParse.action === 'notify_new_member') {
     try {
       var notifyRes = sendAutoNotifications_(quickParse.message || '');
+      recordBotTrace_({
+        kind: 'notify',
+        input: String(quickParse.memberName || 'new_member'),
+        matched: 'notify_new_member',
+        ok: !!(notifyRes && notifyRes.telegramSent > 0),
+        err: notifyRes && notifyRes.errors && notifyRes.errors.length ? notifyRes.errors.join('; ') : ''
+      });
       return ContentService.createTextOutput(
         JSON.stringify(notifyRes)
       ).setMimeType(ContentService.MimeType.JSON);
     } catch (nErr) {
+      recordBotTrace_({
+        kind: 'notify',
+        input: String(quickParse.memberName || 'new_member'),
+        matched: 'notify_error',
+        ok: false,
+        err: String(nErr)
+      });
       return ContentService.createTextOutput(
         JSON.stringify({ ok: false, autoSent: false, error: String(nErr) })
       ).setMimeType(ContentService.MimeType.JSON);
     }
+  }
+
+  // 0.5) رسائل وأزرار بوت التليجرام (@staugustinos_bot)
+  // الحل الجذري النهائي: HtmlService.createHtmlOutput('OK') يعيد HTTP 200 OK مباشرة بدون 302 Found الذي كان يجمّد طابور أزرار تليجرام!
+  var isTelegramUpdate =
+    quickParse &&
+    (quickParse.update_id !== undefined ||
+      (quickParse.message && typeof quickParse.message === 'object') ||
+      (quickParse.callback_query && typeof quickParse.callback_query === 'object'));
+  if (isTelegramUpdate) {
+    if (!quickParse.health_probe) {
+      try {
+        handleTelegramUpdate_(quickParse);
+      } catch (tgErr) {
+        Logger.log('Telegram handler error: ' + String(tgErr));
+        recordBotTrace_({ kind: 'crash', input: '', matched: 'exception', ok: false, err: String(tgErr) });
+      }
+    }
+    return HtmlService.createHtmlOutput('OK');
   }
 
   if (quickParse && quickParse.lastUpdated) {
