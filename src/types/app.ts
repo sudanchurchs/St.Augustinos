@@ -32,7 +32,10 @@ export interface UserAccount {
   canViewAttendanceArchive?: boolean; // صلاحية بيانات سجل الحضور
   canViewMasterDatabase?: boolean; // صلاحية قاعدة البيانات
   canAddMembers?: boolean; // صلاحية إضافة مخدوم جديد في تسجيل الحضور
-  canEditMembers?: boolean; // صلاحية تعديل بيانات المخدومين من نفس الجنس في تسجيل الحضور
+  canEditMembers?: boolean; // صلاحية تعديل وحذف بيانات المخدومين من نفس الجنس في تسجيل الحضور
+  canEditMembersInDatabase?: boolean; // صلاحية تعديل وحذف بيانات المخدومين من نفس الجنس في قاعدة البيانات
+  canReviewIssuesInAttendance?: boolean; // صلاحية إظهار ومراجعة أخطاء البيانات (أسماء مكررة / أرقام ناقصة) في تسجيل الحضور
+  canReviewIssuesInDatabase?: boolean; // صلاحية إظهار ومراجعة أخطاء البيانات (أسماء مكررة / أرقام ناقصة) في قاعدة البيانات
   phone?: string;
   birthDate?: string; // تاريخ الميلاد YYYY-MM-DD
   approvalStatus?: 'approved' | 'pending'; // حالة موافقة المسؤولين على التسجيل الذاتي

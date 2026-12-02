@@ -1,11 +1,14 @@
 import React, { useCallback, useDeferredValue, useEffect, useMemo, useState } from 'react';
 import {
+  AlertTriangle,
   Calendar,
   Check,
   CheckCircle2,
   Clock,
   Pencil,
+  PhoneOff,
   Search,
+  Trash2,
   UserCheck,
   UserPlus,
   X,
@@ -15,14 +18,18 @@ import { useProgressiveSlice } from '../hooks/useProgressiveSlice';
 import type { Gender, Member } from '../types/app';
 import {
   buildAttendanceSummaryMap,
+  buildMembersDataIssuesMap,
   buildOrderedAttendanceForDate,
   computeTodayAttendanceStats,
   formatTimeWithSecondsFromUTC,
   getVisibleMembersForUser,
   matchesMemberSearch,
+  summarizeMembersDataIssues,
+  type MemberDataIssue,
 } from '../utils/augustineLogic';
 import { InteractiveCalendarPopover } from './InteractiveCalendarPopover';
 import { MemberFormModal } from './MemberFormModal';
+import { DataIssuesReviewBar, MemberIssuesBadges } from './MemberIssuesBadge';
 import { PhoneCell } from './PhoneCell';
 
 interface AttendanceViewProps {
@@ -36,6 +43,7 @@ interface AttendanceRegisterRowProps {
   totalCount: number;
   canTakeAttendanceNow: boolean;
   canEditMemberData: boolean;
+  issues?: MemberDataIssue[];
   isEditingBirth: boolean;
   draftBirthDate: string;
   activeDate: string;
@@ -45,6 +53,7 @@ interface AttendanceRegisterRowProps {
   onSaveBirthDate: (member: Member) => void;
   onCancelEditBirthDate: () => void;
   onOpenEditMember: (member: Member) => void;
+  onRequestDeleteMember: (member: Member) => void;
 }
 
 const AttendanceRegisterRow: React.FC<AttendanceRegisterRowProps> = React.memo(
@@ -55,6 +64,7 @@ const AttendanceRegisterRow: React.FC<AttendanceRegisterRowProps> = React.memo(
     totalCount,
     canTakeAttendanceNow,
     canEditMemberData,
+    issues,
     isEditingBirth,
     draftBirthDate,
     activeDate,
@@ -64,11 +74,24 @@ const AttendanceRegisterRow: React.FC<AttendanceRegisterRowProps> = React.memo(
     onSaveBirthDate,
     onCancelEditBirthDate,
     onOpenEditMember,
+    onRequestDeleteMember,
   }) => {
+    const hasIssues = Boolean(issues && issues.length > 0);
+    const hasMissingPhone = Boolean(issues?.some((i) => i.type === 'missing_phone'));
+    const hasInvalidPhone = Boolean(
+      issues?.some((i) => i.type !== 'duplicate_name' && i.type !== 'missing_phone')
+    );
+
     return (
       <tr
+        data-testid={`attendance-row-${m.id}`}
+        data-has-issues={hasIssues ? 'true' : 'false'}
         className={`transition-colors ${
-          isPresent
+          hasIssues
+            ? isPresent
+              ? 'bg-emerald-50/45 dark:bg-emerald-950/20 border-s-4 border-s-red-500'
+              : 'bg-red-50/45 dark:bg-red-950/15 hover:bg-red-50/75 dark:hover:bg-red-950/25 border-s-4 border-s-red-500'
+            : isPresent
             ? 'bg-emerald-50/50 dark:bg-emerald-950/20'
             : 'hover:bg-amber-50/30 dark:hover:bg-slate-800/40'
         }`}
@@ -93,15 +116,39 @@ const AttendanceRegisterRow: React.FC<AttendanceRegisterRowProps> = React.memo(
         )}
 
         <td className="py-3 px-4">
-          <p className="font-bold text-[#0E2A47] dark:text-slate-100">{m.fullName}</p>
+          <div className="flex items-center gap-1.5">
+            {hasIssues && (
+              <AlertTriangle
+                className="w-4 h-4 text-red-600 dark:text-red-400 shrink-0"
+                aria-hidden="true"
+              />
+            )}
+            <p className="font-bold text-[#0E2A47] dark:text-slate-100">{m.fullName}</p>
+          </div>
           <p className="text-xs text-slate-500 dark:text-slate-400">
             {m.gender === 'male' ? 'شباب' : 'شابات'}
             {m.stage ? ` · ${m.stage}` : ''}
           </p>
+          <MemberIssuesBadges issues={issues} />
         </td>
 
         <td className="py-3 px-4 w-[224px] whitespace-nowrap">
-          <PhoneCell phone={m.phone} memberName={m.fullName} />
+          {hasMissingPhone ? (
+            <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-red-100/80 dark:bg-red-950/50 border border-red-300/90 dark:border-red-800 text-xs font-bold text-red-700 dark:text-red-300">
+              <PhoneOff className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+              <span>بدون رقم هاتف</span>
+            </span>
+          ) : (
+            <div
+              className={
+                hasInvalidPhone
+                  ? 'inline-flex items-center gap-1.5 px-2 py-1 rounded-lg bg-red-100/70 dark:bg-red-950/50 border border-red-300/90 dark:border-red-800'
+                  : ''
+              }
+            >
+              <PhoneCell phone={m.phone} memberName={m.fullName} />
+            </div>
+          )}
         </td>
 
         <td className="py-3 px-4 whitespace-nowrap">
@@ -170,15 +217,26 @@ const AttendanceRegisterRow: React.FC<AttendanceRegisterRowProps> = React.memo(
 
         {canEditMemberData && (
           <td className="py-3 px-4 text-center whitespace-nowrap">
-            <button
-              type="button"
-              onClick={() => onOpenEditMember(m)}
-              aria-label={`تعديل بيانات ${m.fullName}`}
-              className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-bold text-[#0E2A47] dark:text-amber-200 bg-amber-50 dark:bg-slate-800 hover:bg-amber-100 dark:hover:bg-slate-700 border border-amber-200/80 dark:border-slate-700 rounded-lg transition-colors cursor-pointer"
-            >
-              <Pencil className="w-3.5 h-3.5 text-[#C99B3B]" aria-hidden="true" />
-              <span>تعديل</span>
-            </button>
+            <div className="inline-flex items-center justify-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => onOpenEditMember(m)}
+                aria-label={`تعديل بيانات ${m.fullName}`}
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-bold text-[#0E2A47] dark:text-amber-200 bg-amber-50 dark:bg-slate-800 hover:bg-amber-100 dark:hover:bg-slate-700 border border-amber-200/80 dark:border-slate-700 rounded-lg transition-colors cursor-pointer"
+              >
+                <Pencil className="w-3.5 h-3.5 text-[#C99B3B]" aria-hidden="true" />
+                <span>تعديل</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => onRequestDeleteMember(m)}
+                aria-label={`حذف بيانات ${m.fullName}`}
+                className="inline-flex items-center gap-1 px-2 py-1.5 text-xs font-bold text-red-700 dark:text-red-300 bg-red-50 dark:bg-red-950/40 hover:bg-red-100 dark:hover:bg-red-950/70 border border-red-200/80 dark:border-red-900/70 rounded-lg transition-colors cursor-pointer"
+              >
+                <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>حذف</span>
+              </button>
+            </div>
           </td>
         )}
       </tr>
@@ -195,6 +253,7 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({ mode }) => {
     todayUTC,
     addMember,
     updateMember,
+    deleteMember,
     toggleAttendance,
     quickManualCheckIn,
   } = useApp();
@@ -204,10 +263,12 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({ mode }) => {
   const deferredSearch = useDeferredValue(search);
   const [manualMemberName, setManualMemberName] = useState('');
   const [adminGenderFilter, setAdminGenderFilter] = useState<'all' | Gender>('all');
+  const [showIssuesOnly, setShowIssuesOnly] = useState(false);
 
-  // Add / Edit Member Modal state (inside تسجيل الحضور, permission-gated)
+  // Add / Edit / Delete Member Modal state (inside تسجيل الحضور, permission-gated)
   const [addModalOpen, setAddModalOpen] = useState(false);
   const [editingMember, setEditingMember] = useState<Member | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<Member | null>(null);
 
   // Inline Birth Date editing state inside تسجيل الحضور
   const [editingBirthMemberId, setEditingBirthMemberId] = useState<string | null>(null);
@@ -222,8 +283,9 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({ mode }) => {
   const canTakeAttendanceNow = Boolean(isAdmin || currentUser?.canTakeAttendance);
   const canAddNewMember = Boolean(isAdmin || currentUser?.canAddMembers);
   const canEditMemberData = Boolean(isAdmin || currentUser?.canEditMembers);
+  const canReviewIssues = Boolean(isAdmin || currentUser?.canReviewIssuesInAttendance);
 
-  // Realtime permission revocation safety: immediately close open Add/Edit modals if Admin revokes permission
+  // Realtime permission revocation safety: immediately close open Add/Edit/Delete modals and reset issues filter if Admin revokes permission
   useEffect(() => {
     if (!canAddNewMember && addModalOpen && !editingMember) {
       setAddModalOpen(false);
@@ -232,7 +294,21 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({ mode }) => {
       setEditingMember(null);
       setAddModalOpen(false);
     }
-  }, [canAddNewMember, canEditMemberData, addModalOpen, editingMember]);
+    if (!canEditMemberData && deleteTarget) {
+      setDeleteTarget(null);
+    }
+    if (!canReviewIssues && showIssuesOnly) {
+      setShowIssuesOnly(false);
+    }
+  }, [
+    canAddNewMember,
+    canEditMemberData,
+    canReviewIssues,
+    addModalOpen,
+    editingMember,
+    deleteTarget,
+    showIssuesOnly,
+  ]);
 
   const activeDate = mode === 'today' ? todayUTC : selectedDate;
 
@@ -264,11 +340,26 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({ mode }) => {
     [kpiScopedMembers, attendanceRecords, activeDate]
   );
 
+  // Audit against full database (when permission enabled) so cross-list duplicate names are caught accurately
+  const dataIssuesMap = useMemo(
+    () => (canReviewIssues ? buildMembersDataIssuesMap(members) : new Map<string, MemberDataIssue[]>()),
+    [canReviewIssues, members]
+  );
+
+  const issuesSummary = useMemo(
+    () => (canReviewIssues ? summarizeMembersDataIssues(visibleMembers, dataIssuesMap) : null),
+    [canReviewIssues, visibleMembers, dataIssuesMap]
+  );
+
   // `members` is already maintained in alphabetical order by AppContext, so avoid O(N log N) re-sort
   const filteredMembers = useMemo(() => {
-    if (!deferredSearch.trim()) return visibleMembers;
-    return visibleMembers.filter((m) => matchesMemberSearch(m, deferredSearch));
-  }, [visibleMembers, deferredSearch]);
+    const base =
+      canReviewIssues && showIssuesOnly
+        ? visibleMembers.filter((m) => dataIssuesMap.has(m.id))
+        : visibleMembers;
+    if (!deferredSearch.trim()) return base;
+    return base.filter((m) => matchesMemberSearch(m, deferredSearch));
+  }, [visibleMembers, deferredSearch, canReviewIssues, showIssuesOnly, dataIssuesMap]);
 
   const todayRecordsByMember = useMemo(() => {
     const map = new Map<string, { timestampUTC: string; recordedByName: string }>();
@@ -309,7 +400,7 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({ mode }) => {
   const registerSlice = useProgressiveSlice(filteredMembers, {
     initialCount: 50,
     step: 50,
-    resetKey: `${mode}|${adminGenderFilter}|${deferredSearch}`,
+    resetKey: `${mode}|${adminGenderFilter}|${deferredSearch}|${showIssuesOnly}`,
   });
 
   const todaySlice = useProgressiveSlice(orderedPresentEntries, {
@@ -356,6 +447,10 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({ mode }) => {
   const handleOpenEditMember = useCallback((m: Member) => {
     setEditingMember(m);
     setAddModalOpen(true);
+  }, []);
+
+  const handleRequestDeleteMember = useCallback((m: Member) => {
+    setDeleteTarget(m);
   }, []);
 
   if (!currentUser) return null;
@@ -598,12 +693,35 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({ mode }) => {
         </div>
       </div>
 
+      {/* Permission-gated Data Quality Issues Review Bar (Attendance Dashboard) */}
+      {mode === 'register' && canReviewIssues && issuesSummary && (
+        <DataIssuesReviewBar
+          summary={issuesSummary}
+          showIssuesOnly={showIssuesOnly}
+          onToggleShowIssuesOnly={() => setShowIssuesOnly((prev) => !prev)}
+          contextLabel="تسجيل الحضور"
+        />
+      )}
+
       {/* Attendance List / Table */}
       {mode === 'register' ? (
         <div className="bg-white dark:bg-slate-900 border border-amber-200/70 dark:border-slate-800 rounded-2xl shadow-sm overflow-hidden">
           {filteredMembers.length === 0 ? (
-            <div className="py-12 px-6 text-center text-sm text-slate-500 dark:text-slate-400">
-              لا يوجد مخدومون مطابقون لعبارة البحث الحالية.
+            <div className="py-12 px-6 text-center text-sm text-slate-500 dark:text-slate-400 space-y-2">
+              <p>
+                {showIssuesOnly
+                  ? 'لا يوجد مخدومون لديهم مشاكل أو أخطاء مطابقة لعبارة البحث الحالية.'
+                  : 'لا يوجد مخدومون مطابقون لعبارة البحث الحالية.'}
+              </p>
+              {showIssuesOnly && (
+                <button
+                  type="button"
+                  onClick={() => setShowIssuesOnly(false)}
+                  className="text-xs font-bold text-[#1E3A8A] dark:text-amber-300 hover:underline cursor-pointer"
+                >
+                  عرض جميع المخدومين
+                </button>
+              )}
             </div>
           ) : (
             <div className="overflow-x-auto">
@@ -619,7 +737,7 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({ mode }) => {
                     <th className="py-3.5 px-4 text-start hidden md:table-cell">آخر تاريخ حضور</th>
                     <th className="py-3.5 px-4 text-center">إجمالي الحضور</th>
                     {canEditMemberData && (
-                      <th className="py-3.5 px-4 text-center w-28 whitespace-nowrap">تعديل البيانات</th>
+                      <th className="py-3.5 px-4 text-center w-40 whitespace-nowrap">تعديل / حذف</th>
                     )}
                   </tr>
                 </thead>
@@ -628,6 +746,7 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({ mode }) => {
                     const isPresent = todayRecordsByMember.has(m.id);
                     const summary = attendanceSummaryMap.get(m.id);
                     const isEditingBirth = editingBirthMemberId === m.id;
+                    const rowIssues = canReviewIssues ? dataIssuesMap.get(m.id) : undefined;
 
                     return (
                       <AttendanceRegisterRow
@@ -638,6 +757,7 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({ mode }) => {
                         totalCount={summary?.totalCount ?? 0}
                         canTakeAttendanceNow={canTakeAttendanceNow}
                         canEditMemberData={canEditMemberData}
+                        issues={rowIssues}
                         isEditingBirth={isEditingBirth}
                         draftBirthDate={isEditingBirth ? draftBirthDate : ''}
                         activeDate={activeDate}
@@ -647,6 +767,7 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({ mode }) => {
                         onSaveBirthDate={handleSaveBirthDate}
                         onCancelEditBirthDate={handleCancelEditBirthDate}
                         onOpenEditMember={handleOpenEditMember}
+                        onRequestDeleteMember={handleRequestDeleteMember}
                       />
                     );
                   })}
@@ -850,6 +971,48 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({ mode }) => {
           return addMember(payload, 'attendance');
         }}
       />
+
+      {/* Safe Delete Confirmation Modal inside تسجيل الحضور */}
+      {deleteTarget && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/65"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="attendance-delete-confirm-title"
+        >
+          <div className="w-full max-w-sm bg-white dark:bg-slate-900 border border-red-200 dark:border-slate-700 rounded-2xl shadow-2xl p-6 space-y-4">
+            <h3
+              id="attendance-delete-confirm-title"
+              className="text-base font-bold text-red-800 dark:text-red-300"
+            >
+              تأكيد حذف المخدوم
+            </h3>
+            <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
+              هل أنت متأكد من حذف <strong>{deleteTarget.fullName}</strong>؟ سيتم حذفه فوراً من
+              قاعدة البيانات ومزامنة الحذف لحظياً عند جميع الخدام.
+            </p>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setDeleteTarget(null)}
+                className="px-4 py-2 text-xs font-semibold border border-slate-300 dark:border-slate-700 rounded-xl cursor-pointer"
+              >
+                إلغاء
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  deleteMember(deleteTarget.id);
+                  setDeleteTarget(null);
+                }}
+                className="px-4 py-2 text-xs font-bold bg-red-600 hover:bg-red-700 text-white rounded-xl cursor-pointer"
+              >
+                تأكيد الحذف
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

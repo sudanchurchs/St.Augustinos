@@ -201,7 +201,12 @@ export function getAllowedTabsForUser(user: UserAccount): TabId[] {
     ];
   }
   const tabs: TabId[] = [];
-  if (user.canTakeAttendance || user.canAddMembers || user.canEditMembers) {
+  if (
+    user.canTakeAttendance ||
+    user.canAddMembers ||
+    user.canEditMembers ||
+    user.canReviewIssuesInAttendance
+  ) {
     tabs.push('attendance');
   }
   if (user.canViewTodayAttendance) {
@@ -222,7 +227,11 @@ export function getAllowedTabsForUser(user: UserAccount): TabId[] {
   if (user.canViewAttendanceArchive) {
     tabs.push('attendance_archive');
   }
-  if (user.canViewMasterDatabase) {
+  if (
+    user.canViewMasterDatabase ||
+    user.canEditMembersInDatabase ||
+    user.canReviewIssuesInDatabase
+  ) {
     tabs.push('master_database');
   }
   return tabs;
@@ -2239,7 +2248,7 @@ export function getUsersCollectionSignature(usersList: Array<Record<string, unkn
     if (!u || typeof u !== 'object') continue;
     h = fnv1aUpdate(
       h,
-      `${u.id}|${u.fullName}|${u.phone}|${u.birthDate}|${u.password}|${u.role}|${u.gender}|${u.canTakeAttendance ? 1 : 0}|${u.canViewTodayAttendance ? 1 : 0}|${u.canDoVisitation ? 1 : 0}|${u.canViewAbsenceTracking ? 1 : 0}|${u.canViewBirthdays ? 1 : 0}|${u.canViewAttendanceByDate ? 1 : 0}|${u.canViewAttendanceArchive ? 1 : 0}|${u.canViewMasterDatabase ? 1 : 0}|${u.canAddMembers ? 1 : 0}|${u.canEditMembers ? 1 : 0}|${u.approvalStatus ?? 'approved'}\x1f`
+      `${u.id}|${u.fullName}|${u.phone}|${u.birthDate}|${u.password}|${u.role}|${u.gender}|${u.canTakeAttendance ? 1 : 0}|${u.canViewTodayAttendance ? 1 : 0}|${u.canDoVisitation ? 1 : 0}|${u.canViewAbsenceTracking ? 1 : 0}|${u.canViewBirthdays ? 1 : 0}|${u.canViewAttendanceByDate ? 1 : 0}|${u.canViewAttendanceArchive ? 1 : 0}|${u.canViewMasterDatabase ? 1 : 0}|${u.canAddMembers ? 1 : 0}|${u.canEditMembers ? 1 : 0}|${u.canEditMembersInDatabase ? 1 : 0}|${u.canReviewIssuesInAttendance ? 1 : 0}|${u.canReviewIssuesInDatabase ? 1 : 0}|${u.approvalStatus ?? 'approved'}\x1f`
     );
   }
   return `${usersList.length}:${h.toString(16)}`;
@@ -2287,8 +2296,8 @@ export function getSimpleCollectionSignature(
 
 /**
  * Toggles a user's Admin role cleanly:
- * - Promoting to Admin: enables ALL 10 permissions.
- * - Revoking Admin (demoting to Servant): revokes ALL 10 permissions so the account starts clean.
+ * - Promoting to Admin: enables ALL 13 permissions.
+ * - Revoking Admin (demoting to Servant): revokes ALL 13 permissions so the account starts clean.
  */
 export function toggleUserAdminRoleWithPermissions(user: UserAccount): UserAccount {
   const promoting = user.role !== 'admin';
@@ -2305,14 +2314,17 @@ export function toggleUserAdminRoleWithPermissions(user: UserAccount): UserAccou
     canViewMasterDatabase: promoting,
     canAddMembers: promoting,
     canEditMembers: promoting,
+    canEditMembersInDatabase: promoting,
+    canReviewIssuesInAttendance: promoting,
+    canReviewIssuesInDatabase: promoting,
   };
 }
 
 /**
- * Counts how many of the 10 granular servant permissions are currently enabled.
+ * Counts how many of the 13 granular servant permissions are currently enabled.
  */
 export function countActiveServantPermissions(user: UserAccount): number {
-  if (user.role === 'admin') return 10;
+  if (user.role === 'admin') return 13;
   const flags = [
     user.canTakeAttendance,
     user.canViewTodayAttendance,
@@ -2324,6 +2336,9 @@ export function countActiveServantPermissions(user: UserAccount): number {
     user.canViewMasterDatabase,
     user.canAddMembers,
     user.canEditMembers,
+    user.canEditMembersInDatabase,
+    user.canReviewIssuesInAttendance,
+    user.canReviewIssuesInDatabase,
   ];
   return flags.filter(Boolean).length;
 }
@@ -2360,7 +2375,7 @@ export function getCloudSnapshotSignature(data: Record<string, unknown> | null |
     const u = usersArr[i];
     if (!u || typeof u !== 'object') continue;
     feed(
-      `${u.id}|${u.fullName}|${u.phone}|${u.birthDate}|${u.password}|${u.role}|${u.gender}|${u.canTakeAttendance ? 1 : 0}|${u.canViewTodayAttendance ? 1 : 0}|${u.canDoVisitation ? 1 : 0}|${u.canViewAbsenceTracking ? 1 : 0}|${u.canViewBirthdays ? 1 : 0}|${u.canViewAttendanceByDate ? 1 : 0}|${u.canViewAttendanceArchive ? 1 : 0}|${u.canViewMasterDatabase ? 1 : 0}|${u.canAddMembers ? 1 : 0}|${u.canEditMembers ? 1 : 0}|${u.approvalStatus ?? 'approved'}`
+      `${u.id}|${u.fullName}|${u.phone}|${u.birthDate}|${u.password}|${u.role}|${u.gender}|${u.canTakeAttendance ? 1 : 0}|${u.canViewTodayAttendance ? 1 : 0}|${u.canDoVisitation ? 1 : 0}|${u.canViewAbsenceTracking ? 1 : 0}|${u.canViewBirthdays ? 1 : 0}|${u.canViewAttendanceByDate ? 1 : 0}|${u.canViewAttendanceArchive ? 1 : 0}|${u.canViewMasterDatabase ? 1 : 0}|${u.canAddMembers ? 1 : 0}|${u.canEditMembers ? 1 : 0}|${u.canEditMembersInDatabase ? 1 : 0}|${u.canReviewIssuesInAttendance ? 1 : 0}|${u.canReviewIssuesInDatabase ? 1 : 0}|${u.approvalStatus ?? 'approved'}`
     );
   }
 
@@ -2680,11 +2695,14 @@ export function parsePhoneToCountryAndLocal(phone: string): {
   if (digits.startsWith('0020')) {
     return { country: 'EG', localDigits: digits.slice(4).replace(/^0/, '') };
   }
-  if (digits.length === 11 && digits.startsWith('01')) {
+  if (digits.startsWith('01')) {
     return { country: 'EG', localDigits: digits.slice(1) };
   }
   if (digits.length === 10 && digits.startsWith('09')) {
     return { country: 'SD', localDigits: digits.slice(1) };
+  }
+  if (digits.startsWith('0') && !digits.startsWith('00')) {
+    return { country: 'EG', localDigits: digits.slice(1) };
   }
   if (digits.length === 9 && digits.startsWith('9')) {
     return { country: 'SD', localDigits: digits };
@@ -2928,6 +2946,214 @@ export function isAutoWhatsAppDeliveredAll(
 ): boolean {
   return evaluateAutoNotificationResponse(responseJson, expectedTargets).delivered;
 }
+
+export type MemberDataIssueType =
+  | 'duplicate_name'
+  | 'missing_phone'
+  | 'phone_short'
+  | 'phone_long'
+  | 'phone_invalid_format';
+
+export interface MemberDataIssue {
+  type: MemberDataIssueType;
+  shortLabel: string;
+  detail: string;
+}
+
+export interface MembersDataIssuesSummary {
+  totalMembersWithIssues: number;
+  duplicateNameCount: number;
+  missingPhoneCount: number;
+  invalidPhoneCount: number;
+}
+
+/**
+ * Audits an existing member's stored phone number against Sudan & Egypt formatting rules:
+ * - Missing / empty phone -> flagged ('missing_phone').
+ * - Sudan (+249 / 00249 / 249): must have EXACTLY 9 digits after the country code.
+ * - Egypt international (+20 / 0020 / 20): must have EXACTLY 10 digits after the country code.
+ * - Egypt local (starts with single '0'): must have EXACTLY 10 digits after the leading zero.
+ * - Any other unrecognized format -> flagged ('phone_invalid_format').
+ */
+export function validateExistingMemberPhone(rawPhone: string): MemberDataIssue | null {
+  const cleaned = String(rawPhone || '')
+    .replace(/[\u200B-\u200F\u202A-\u202E\u2066-\u2069]/g, '')
+    .trim()
+    .replace(/[٠-٩]/g, (d) => String(d.charCodeAt(0) - 0x0660))
+    .replace(/[۰-۹]/g, (d) => String(d.charCodeAt(0) - 0x06f0));
+
+  const digits = cleaned.replace(/\D/g, '');
+  if (!digits || cleaned === '—' || cleaned === '-') {
+    return {
+      type: 'missing_phone',
+      shortLabel: 'بدون رقم هاتف',
+      detail: 'لا يوجد رقم هاتف مسجل لهذا المخدوم',
+    };
+  }
+
+  // 1) Sudan country code (+249 / 00249 / 249) -> requires exactly 9 digits after country code
+  let sudanLocal: string | null = null;
+  if (cleaned.startsWith('+249')) {
+    sudanLocal = digits.slice(3);
+  } else if (digits.startsWith('00249')) {
+    sudanLocal = digits.slice(5);
+  } else if (digits.startsWith('249')) {
+    sudanLocal = digits.slice(3);
+  }
+
+  if (sudanLocal !== null) {
+    if (sudanLocal.length < 9) {
+      const missing = 9 - sudanLocal.length;
+      return {
+        type: 'phone_short',
+        shortLabel: 'رقم سوداني ناقص',
+        detail: `رقم سوداني ناقص (${sudanLocal.length} من 9 أرقام بعد +249 — ينقصه ${missing})`,
+      };
+    }
+    if (sudanLocal.length > 9) {
+      const extra = sudanLocal.length - 9;
+      return {
+        type: 'phone_long',
+        shortLabel: 'رقم سوداني زائد',
+        detail: `رقم سوداني زائد (${sudanLocal.length} بدلاً من 9 أرقام بعد +249 — زائد ${extra})`,
+      };
+    }
+    return null;
+  }
+
+  // 2) Egypt international (+20 / 0020 / 20) -> requires exactly 10 digits after country code
+  let egyptIntlLocal: string | null = null;
+  if (cleaned.startsWith('+20')) {
+    egyptIntlLocal = digits.slice(2);
+  } else if (digits.startsWith('0020')) {
+    egyptIntlLocal = digits.slice(4);
+  } else if (digits.startsWith('20')) {
+    egyptIntlLocal = digits.slice(2);
+  }
+
+  if (egyptIntlLocal !== null) {
+    if (egyptIntlLocal.length < 10) {
+      const missing = 10 - egyptIntlLocal.length;
+      return {
+        type: 'phone_short',
+        shortLabel: 'رقم مصري ناقص',
+        detail: `رقم مصري ناقص (${egyptIntlLocal.length} من 10 أرقام بعد +20 — ينقصه ${missing})`,
+      };
+    }
+    if (egyptIntlLocal.length > 10) {
+      const extra = egyptIntlLocal.length - 10;
+      return {
+        type: 'phone_long',
+        shortLabel: 'رقم مصري زائد',
+        detail: `رقم مصري زائد (${egyptIntlLocal.length} بدلاً من 10 أرقام بعد +20 — زائد ${extra})`,
+      };
+    }
+    return null;
+  }
+
+  // 3) Egypt local format starting with 0 (and not 00) -> requires exactly 10 digits after leading 0
+  if (digits.startsWith('0') && !digits.startsWith('00')) {
+    const afterZero = digits.slice(1);
+    if (afterZero.length < 10) {
+      const missing = 10 - afterZero.length;
+      return {
+        type: 'phone_short',
+        shortLabel: 'رقم مصري ناقص',
+        detail: `رقم مصري ناقص (${afterZero.length} من 10 أرقام بعد الصفر — ينقصه ${missing})`,
+      };
+    }
+    if (afterZero.length > 10) {
+      const extra = afterZero.length - 10;
+      return {
+        type: 'phone_long',
+        shortLabel: 'رقم مصري زائد',
+        detail: `رقم مصري زائد (${afterZero.length} بدلاً من 10 أرقام بعد الصفر — زائد ${extra})`,
+      };
+    }
+    return null;
+  }
+
+  // 4) Unrecognized / incomplete format without leading 0 or country code
+  return {
+    type: 'phone_invalid_format',
+    shortLabel: 'صيغة رقم غير صحيحة',
+    detail: `رقم غير مطابق لصيغة مصر أو السودان (${digits.length} أرقام بدون 0 أو رمز الدولة)`,
+  };
+}
+
+/**
+ * Audits the entire member database for:
+ * 1) Duplicate normalized Arabic names across all members
+ * 2) Missing phones or invalid/incomplete/excess Sudan (+249) & Egypt (+20 / 0...) phones
+ * Returns a Map from memberId -> non-empty array of issues.
+ */
+export function buildMembersDataIssuesMap(members: Member[]): Map<string, MemberDataIssue[]> {
+  const nameCounts = new Map<string, number>();
+  for (let i = 0; i < members.length; i++) {
+    const norm = normalizeArabic(members[i].fullName);
+    if (!norm) continue;
+    nameCounts.set(norm, (nameCounts.get(norm) ?? 0) + 1);
+  }
+
+  const map = new Map<string, MemberDataIssue[]>();
+  for (let i = 0; i < members.length; i++) {
+    const m = members[i];
+    const issues: MemberDataIssue[] = [];
+
+    const norm = normalizeArabic(m.fullName);
+    const dupCount = norm ? nameCounts.get(norm) ?? 0 : 0;
+    if (dupCount > 1) {
+      issues.push({
+        type: 'duplicate_name',
+        shortLabel: 'اسم مكرر',
+        detail: `الاسم مكرر في قاعدة البيانات (${dupCount} مرات)`,
+      });
+    }
+
+    const phoneIssue = validateExistingMemberPhone(m.phone);
+    if (phoneIssue) {
+      issues.push(phoneIssue);
+    }
+
+    if (issues.length > 0) {
+      map.set(m.id, issues);
+    }
+  }
+  return map;
+}
+
+/**
+ * Summarizes issue counts for a given visible subset of members (e.g. a servant's gender scope).
+ */
+export function summarizeMembersDataIssues(
+  members: Member[],
+  issuesMap: Map<string, MemberDataIssue[]>
+): MembersDataIssuesSummary {
+  let totalMembersWithIssues = 0;
+  let duplicateNameCount = 0;
+  let missingPhoneCount = 0;
+  let invalidPhoneCount = 0;
+
+  for (let i = 0; i < members.length; i++) {
+    const issues = issuesMap.get(members[i].id);
+    if (!issues || issues.length === 0) continue;
+    totalMembersWithIssues += 1;
+    for (let j = 0; j < issues.length; j++) {
+      const t = issues[j].type;
+      if (t === 'duplicate_name') duplicateNameCount += 1;
+      else if (t === 'missing_phone') missingPhoneCount += 1;
+      else invalidPhoneCount += 1;
+    }
+  }
+
+  return {
+    totalMembersWithIssues,
+    duplicateNameCount,
+    missingPhoneCount,
+    invalidPhoneCount,
+  };
+}
+
 
 
 

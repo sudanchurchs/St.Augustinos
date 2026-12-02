@@ -788,6 +788,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         canViewMasterDatabase: false,
         canAddMembers: false,
         canEditMembers: false,
+        canEditMembersInDatabase: false,
+        canReviewIssuesInAttendance: false,
+        canReviewIssuesInDatabase: false,
         approvalStatus: 'pending',
         registeredAtUTC: new Date().toISOString(),
       };
@@ -867,6 +870,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                 canViewMasterDatabase: false,
                 canAddMembers: false,
                 canEditMembers: false,
+                canEditMembersInDatabase: false,
+                canReviewIssuesInAttendance: false,
+                canReviewIssuesInDatabase: false,
               }
             : u
         )
@@ -1071,7 +1077,18 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const deleteMember = useCallback(
     (id: string) => {
-      const found = latestStateRef.current.members.find((m) => m.id === id);
+      const { currentUser: cu, members: currentMembers } = latestStateRef.current;
+      const found = currentMembers.find((m) => m.id === id);
+      if (cu && cu.role !== 'admin') {
+        if (!cu.canEditMembers && !cu.canEditMembersInDatabase) {
+          pushToast('ليس لديك صلاحية حذف بيانات المخدومين', 'warning');
+          return;
+        }
+        if (found && found.gender !== cu.gender) {
+          pushToast('يمكنك حذف بيانات المخدومين من نفس القطاع فقط', 'warning');
+          return;
+        }
+      }
       setMembers((prev) => prev.filter((m) => m.id !== id));
       setAttendanceRecords((prev) => prev.filter((r) => r.memberId !== id));
       setVisitationAssignments((prev) => prev.filter((a) => a.memberId !== id));
@@ -1087,7 +1104,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       setVisitHistory((prev) => prev.filter((log) => log.memberId !== id));
       setConfidentialNotes((prev) => prev.filter((n) => n.memberId !== id));
       markLocalEdit();
-      pushToast(`تم حذف ${found?.fullName ?? 'المخدوم'} وكافة سجلاته`, 'info');
+      pushToast(`تم حذف ${found?.fullName ?? 'المخدوم'} وكافة سجلاته ومزامنة التغيير فوراً`, 'info');
     },
     [markLocalEdit, pushToast]
   );

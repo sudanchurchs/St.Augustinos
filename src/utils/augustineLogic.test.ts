@@ -4,6 +4,7 @@ import {
   autoDistributeVisitation,
   buildAttendanceSummaryMap,
   buildCacheBustedCloudUrl,
+  buildMembersDataIssuesMap,
   buildNewMemberWhatsAppMessage,
   buildNewMemberWhatsAppNotification,
   buildOrderedAttendanceForDate,
@@ -62,9 +63,11 @@ import {
   shouldFetchFullCloudSnapshot,
   sortMembersAlphabetically,
   sortMembersUnvisitedFirst,
+  summarizeMembersDataIssues,
   toggleMemberAttendance,
   toggleUserAdminRoleWithPermissions,
   validateCountryPhone,
+  validateExistingMemberPhone,
   validateMemberBirthDate,
   validateMemberGender,
   validateTripartiteName,
@@ -918,7 +921,7 @@ test('canAddMembers and canEditMembers permissions update allowed tabs and realt
   assert.notEqual(sigBothOn, sigAddOn);
   assert.notEqual(sigBothOn, sigEditOn);
 
-  // Every single one of the 6 newly grantable dashboard permissions must mutate the realtime cloud signature
+  // Every single one of the newly grantable dashboard & audit permissions must mutate the realtime cloud signature
   const granularFlags = [
     'canViewTodayAttendance',
     'canViewAbsenceTracking',
@@ -926,6 +929,9 @@ test('canAddMembers and canEditMembers permissions update allowed tabs and realt
     'canViewAttendanceByDate',
     'canViewAttendanceArchive',
     'canViewMasterDatabase',
+    'canEditMembersInDatabase',
+    'canReviewIssuesInAttendance',
+    'canReviewIssuesInDatabase',
   ] as const;
 
   const seenSigs = new Set<string>([sig0]);
@@ -1042,7 +1048,7 @@ test('Fast lastUpdated ping helpers avoid wasted downloads when unchanged and tr
   );
 });
 
-test('toggleUserAdminRoleWithPermissions enables ALL 10 permissions when promoted to admin and revokes ALL 10 when demoted', () => {
+test('toggleUserAdminRoleWithPermissions enables ALL 13 permissions when promoted to admin and revokes ALL 13 when demoted', () => {
   const zeroServant: UserAccount = {
     id: 'srv-role-1',
     fullName: 'كيرلس فوزي نادر',
@@ -1059,15 +1065,18 @@ test('toggleUserAdminRoleWithPermissions enables ALL 10 permissions when promote
     canViewMasterDatabase: false,
     canAddMembers: false,
     canEditMembers: false,
+    canEditMembersInDatabase: false,
+    canReviewIssuesInAttendance: false,
+    canReviewIssuesInDatabase: false,
     approvalStatus: 'approved',
   };
 
   assert.equal(countActiveServantPermissions(zeroServant), 0);
 
-  // Promote to admin -> ALL 10 permissions true
+  // Promote to admin -> ALL 13 permissions true
   const promoted = toggleUserAdminRoleWithPermissions(zeroServant);
   assert.equal(promoted.role, 'admin');
-  assert.equal(countActiveServantPermissions(promoted), 10);
+  assert.equal(countActiveServantPermissions(promoted), 13);
   assert.equal(promoted.canTakeAttendance, true);
   assert.equal(promoted.canViewTodayAttendance, true);
   assert.equal(promoted.canDoVisitation, true);
@@ -1078,8 +1087,11 @@ test('toggleUserAdminRoleWithPermissions enables ALL 10 permissions when promote
   assert.equal(promoted.canViewMasterDatabase, true);
   assert.equal(promoted.canAddMembers, true);
   assert.equal(promoted.canEditMembers, true);
+  assert.equal(promoted.canEditMembersInDatabase, true);
+  assert.equal(promoted.canReviewIssuesInAttendance, true);
+  assert.equal(promoted.canReviewIssuesInDatabase, true);
 
-  // Revoke admin -> demoted to servant with ALL 10 permissions false & 0 tabs
+  // Revoke admin -> demoted to servant with ALL 13 permissions false & 0 tabs
   const demoted = toggleUserAdminRoleWithPermissions(promoted);
   assert.equal(demoted.role, 'servant');
   assert.equal(countActiveServantPermissions(demoted), 0);
@@ -1094,6 +1106,23 @@ test('toggleUserAdminRoleWithPermissions enables ALL 10 permissions when promote
   assert.equal(demoted.canViewMasterDatabase, false);
   assert.equal(demoted.canAddMembers, false);
   assert.equal(demoted.canEditMembers, false);
+  assert.equal(demoted.canEditMembersInDatabase, false);
+  assert.equal(demoted.canReviewIssuesInAttendance, false);
+  assert.equal(demoted.canReviewIssuesInDatabase, false);
+
+  // Granting issue review in attendance or database automatically opens the corresponding tab
+  assert.deepEqual(
+    getAllowedTabsForUser({ ...demoted, canReviewIssuesInAttendance: true }),
+    ['attendance']
+  );
+  assert.deepEqual(
+    getAllowedTabsForUser({ ...demoted, canReviewIssuesInDatabase: true }),
+    ['master_database']
+  );
+  assert.deepEqual(
+    getAllowedTabsForUser({ ...demoted, canEditMembersInDatabase: true }),
+    ['master_database']
+  );
 });
 
 test('O(M+R) buildAttendanceSummaryMap and computeAbsenceBucketCounts match exact bucket filters', () => {
@@ -1328,6 +1357,97 @@ test('evaluateAutoNotificationResponse handles Telegram, WhatsApp, and combined 
   assert.equal(isAutoWhatsAppDeliveredAll({ ok: true, lastUpdated: '1700000000' }), false);
   assert.equal(isAutoWhatsAppDeliveredAll(null), false);
 });
+
+test('validateExistingMemberPhone audits missing phones, Sudan (+249 -> 9 digits), Egypt (+20 -> 10 digits, 0 -> 10 digits), and invalid formats', () => {
+  // Missing phones
+  for (const emptyVal of ['', '   ', '—', '-']) {
+    const res = validateExistingMemberPhone(emptyVal);
+    assert.equal(res?.type, 'missing_phone');
+    assert.match(res?.detail ?? '', /لا يوجد رقم هاتف/);
+  }
+
+  // Sudan valid (exact 9 digits after +249 / 00249 / 249, including Arabic digits)
+  assert.equal(validateExistingMemberPhone('+249911382966'), null);
+  assert.equal(validateExistingMemberPhone('00249911382966'), null);
+  assert.equal(validateExistingMemberPhone('249911382966'), null);
+  assert.equal(validateExistingMemberPhone('+٢٤٩٩١١٣٨٢٩٦٦'), null);
+
+  // Sudan short & long
+  const sudanShort = validateExistingMemberPhone('+24991138296');
+  assert.equal(sudanShort?.type, 'phone_short');
+  assert.match(sudanShort?.detail ?? '', /8 من 9/);
+
+  const sudanLong = validateExistingMemberPhone('+2499113829661');
+  assert.equal(sudanLong?.type, 'phone_long');
+  assert.match(sudanLong?.detail ?? '', /10 بدلاً من 9/);
+
+  // Egypt international valid (exact 10 digits after +20 / 0020 / 20)
+  assert.equal(validateExistingMemberPhone('+201012345678'), null);
+  assert.equal(validateExistingMemberPhone('00201012345678'), null);
+  assert.equal(validateExistingMemberPhone('201012345678'), null);
+
+  // Egypt international short & long
+  const egIntlShort = validateExistingMemberPhone('+20101234567');
+  assert.equal(egIntlShort?.type, 'phone_short');
+  assert.match(egIntlShort?.detail ?? '', /9 من 10/);
+
+  const egIntlLong = validateExistingMemberPhone('+2010123456789');
+  assert.equal(egIntlLong?.type, 'phone_long');
+  assert.match(egIntlLong?.detail ?? '', /11 بدلاً من 10/);
+
+  // Egypt local starting with 0 (exact 10 digits after leading 0)
+  assert.equal(validateExistingMemberPhone('01288651567'), null);
+  assert.equal(validateExistingMemberPhone('٠١٠١٢٣٤٥٦٧٨'), null);
+
+  const egLocalShort = validateExistingMemberPhone('0128865156');
+  assert.equal(egLocalShort?.type, 'phone_short');
+  assert.match(egLocalShort?.detail ?? '', /9 من 10 أرقام بعد الصفر/);
+
+  const egLocalLong = validateExistingMemberPhone('012886515678');
+  assert.equal(egLocalLong?.type, 'phone_long');
+  assert.match(egLocalLong?.detail ?? '', /11 بدلاً من 10 أرقام بعد الصفر/);
+
+  // Unrecognized format without 0 or country code
+  const invalidFmt = validateExistingMemberPhone('12886515671');
+  assert.equal(invalidFmt?.type, 'phone_invalid_format');
+});
+
+test('buildMembersDataIssuesMap & summarizeMembersDataIssues detect duplicate normalized Arabic names and phone issues', () => {
+  const sample: Member[] = [
+    { id: 'ok-1', fullName: 'مينا عادل فوزي', phone: '01012345678', birthDate: '2001-01-01', gender: 'male', isVisited: false },
+    { id: 'dup-1', fullName: 'أحمد إبراهيم محمد', phone: '+249911382966', birthDate: '2000-02-02', gender: 'male', isVisited: false },
+    { id: 'dup-2', fullName: 'احمد ابراهيم محمد', phone: '', birthDate: '2000-03-03', gender: 'male', isVisited: false },
+    { id: 'sd-short', fullName: 'مارينا صبحي نادر', phone: '+24991138296', birthDate: '2002-04-04', gender: 'female', isVisited: false },
+    { id: 'eg-long', fullName: 'سارة هاني يوسف', phone: '012345678901', birthDate: '2002-05-05', gender: 'female', isVisited: false },
+  ];
+
+  const map = buildMembersDataIssuesMap(sample);
+  assert.equal(map.has('ok-1'), false);
+  assert.deepEqual(map.get('dup-1')?.map((i) => i.type), ['duplicate_name']);
+  assert.deepEqual(map.get('dup-2')?.map((i) => i.type), ['duplicate_name', 'missing_phone']);
+  assert.deepEqual(map.get('sd-short')?.map((i) => i.type), ['phone_short']);
+  assert.deepEqual(map.get('eg-long')?.map((i) => i.type), ['phone_long']);
+
+  const allSummary = summarizeMembersDataIssues(sample, map);
+  assert.deepEqual(allSummary, {
+    totalMembersWithIssues: 4,
+    duplicateNameCount: 2,
+    missingPhoneCount: 1,
+    invalidPhoneCount: 2,
+  });
+
+  const femaleOnlySummary = summarizeMembersDataIssues(
+    sample.filter((m) => m.gender === 'female'),
+    map
+  );
+  assert.deepEqual(femaleOnlySummary, {
+    totalMembersWithIssues: 2,
+    duplicateNameCount: 0,
+    missingPhoneCount: 0,
+    invalidPhoneCount: 2,
+  });
+});
+
 
 
 

@@ -1,8 +1,10 @@
-import React, { useDeferredValue, useMemo, useRef, useState } from 'react';
+import React, { useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   Download,
   FileSpreadsheet,
   Pencil,
+  PhoneOff,
   Plus,
   Search,
   Trash2,
@@ -13,14 +15,18 @@ import { useApp } from '../context/AppContext';
 import { useProgressiveSlice } from '../hooks/useProgressiveSlice';
 import type { Gender, Member } from '../types/app';
 import {
+  buildMembersDataIssuesMap,
   decodeSpreadsheetText,
   findDatabaseSheetName,
   formatTimeWithSecondsFromUTC,
   matchesArabicSearch,
   matchesMemberSearch,
   parseSheetMatrixToMembers,
+  summarizeMembersDataIssues,
+  type MemberDataIssue,
 } from '../utils/augustineLogic';
 import { MemberFormModal, type MemberFormSubmission } from './MemberFormModal';
+import { DataIssuesReviewBar, MemberIssuesBadges } from './MemberIssuesBadge';
 import { PhoneCell } from './PhoneCell';
 
 export const MasterDatabaseView: React.FC = () => {
@@ -38,12 +44,14 @@ export const MasterDatabaseView: React.FC = () => {
 
   const isAdmin = currentUser?.role === 'admin';
   const canAdd = isAdmin || Boolean(currentUser?.canAddMembers);
-  const canEdit = isAdmin;
+  const canEdit = isAdmin || Boolean(currentUser?.canEditMembersInDatabase);
+  const canReviewIssues = isAdmin || Boolean(currentUser?.canReviewIssuesInDatabase);
 
   const [subTab, setSubTab] = useState<'members' | 'logs'>('members');
   const [search, setSearch] = useState('');
   const deferredSearch = useDeferredValue(search);
   const [genderFilter, setGenderFilter] = useState<'all' | Gender>('all');
+  const [showIssuesOnly, setShowIssuesOnly] = useState(false);
   const [importMode, setImportMode] = useState<'merge' | 'replace'>('replace');
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -56,9 +64,47 @@ export const MasterDatabaseView: React.FC = () => {
     { type: 'member'; id: string; label: string } | { type: 'log'; id: string; label: string } | null
   >(null);
 
+  // Realtime permission revocation safety
+  useEffect(() => {
+    if (!canAdd && memberModalOpen && !editingMember) {
+      setMemberModalOpen(false);
+    }
+    if (!canEdit && editingMember) {
+      setEditingMember(null);
+      setMemberModalOpen(false);
+    }
+    if (!canEdit && deleteTarget?.type === 'member') {
+      setDeleteTarget(null);
+    }
+    if (!canReviewIssues && showIssuesOnly) {
+      setShowIssuesOnly(false);
+    }
+  }, [canAdd, canEdit, canReviewIssues, memberModalOpen, editingMember, deleteTarget, showIssuesOnly]);
+
   const scopedMembers = useMemo(
     () => (isAdmin || !currentUser ? members : members.filter((m) => m.gender === currentUser.gender)),
     [members, isAdmin, currentUser]
+  );
+
+  const genderFilteredScopeMembers = useMemo(
+    () =>
+      isAdmin && genderFilter !== 'all'
+        ? scopedMembers.filter((m) => m.gender === genderFilter)
+        : scopedMembers,
+    [scopedMembers, isAdmin, genderFilter]
+  );
+
+  const dataIssuesMap = useMemo(
+    () => (canReviewIssues ? buildMembersDataIssuesMap(members) : new Map<string, MemberDataIssue[]>()),
+    [canReviewIssues, members]
+  );
+
+  const issuesSummary = useMemo(
+    () =>
+      canReviewIssues
+        ? summarizeMembersDataIssues(genderFilteredScopeMembers, dataIssuesMap)
+        : null,
+    [canReviewIssues, genderFilteredScopeMembers, dataIssuesMap]
   );
 
   const memberMap = useMemo(() => new Map(scopedMembers.map((m) => [m.id, m])), [scopedMembers]);
@@ -70,11 +116,11 @@ export const MasterDatabaseView: React.FC = () => {
 
   // `members` is already sorted alphabetically in AppContext
   const filteredMembers = useMemo(() => {
-    return scopedMembers.filter((m) => {
-      if (isAdmin && genderFilter !== 'all' && m.gender !== genderFilter) return false;
+    return genderFilteredScopeMembers.filter((m) => {
+      if (canReviewIssues && showIssuesOnly && !dataIssuesMap.has(m.id)) return false;
       return matchesMemberSearch(m, deferredSearch);
     });
-  }, [scopedMembers, isAdmin, genderFilter, deferredSearch]);
+  }, [genderFilteredScopeMembers, deferredSearch, canReviewIssues, showIssuesOnly, dataIssuesMap]);
 
   const filteredLogs = useMemo(() => {
     return scopedAttendanceRecords.filter((r) => {
@@ -92,7 +138,7 @@ export const MasterDatabaseView: React.FC = () => {
   const membersSlice = useProgressiveSlice(filteredMembers, {
     initialCount: 50,
     step: 50,
-    resetKey: `${subTab}|${genderFilter}|${deferredSearch}`,
+    resetKey: `${subTab}|${genderFilter}|${deferredSearch}|${showIssuesOnly}`,
   });
 
   const logsSlice = useProgressiveSlice(filteredLogs, {
@@ -120,7 +166,7 @@ export const MasterDatabaseView: React.FC = () => {
         fullName: payload.fullName,
         phone: payload.phone,
         birthDate: payload.birthDate,
-        gender: payload.gender,
+        gender: isAdmin ? payload.gender : editingMember.gender,
         stage: payload.stage,
       });
     }
@@ -377,6 +423,16 @@ export const MasterDatabaseView: React.FC = () => {
         </div>
       </div>
 
+      {/* Permission-gated Data Quality Issues Review Bar (Master Database) */}
+      {subTab === 'members' && canReviewIssues && issuesSummary && (
+        <DataIssuesReviewBar
+          summary={issuesSummary}
+          showIssuesOnly={showIssuesOnly}
+          onToggleShowIssuesOnly={() => setShowIssuesOnly((prev) => !prev)}
+          contextLabel="قاعدة البيانات"
+        />
+      )}
+
       {/* Data Tables */}
       {subTab === 'members' ? (
         <div className="bg-white dark:bg-slate-900 border border-amber-200/70 dark:border-slate-800 rounded-2xl shadow-sm overflow-hidden">
@@ -429,13 +485,16 @@ export const MasterDatabaseView: React.FC = () => {
           ) : filteredMembers.length === 0 ? (
             <div className="p-10 text-center space-y-2">
               <p className="text-sm font-bold text-[#0E2A47] dark:text-slate-100">
-                لا توجد نتائج مطابقة للبحث «{search}»
+                {showIssuesOnly
+                  ? 'لا توجد أخطاء أو مشاكل مطابقة للبحث الحالي'
+                  : `لا توجد نتائج مطابقة للبحث «${search}»`}
               </p>
               <button
                 type="button"
                 onClick={() => {
                   setSearch('');
                   setGenderFilter('all');
+                  setShowIssuesOnly(false);
                 }}
                 className="text-xs font-semibold text-indigo-700 dark:text-amber-300 hover:underline cursor-pointer"
               >
@@ -452,39 +511,85 @@ export const MasterDatabaseView: React.FC = () => {
                     <th className="py-3 px-4 text-start w-[224px] whitespace-nowrap">رقم التليفون</th>
                     <th className="py-3 px-4 text-start hidden md:table-cell">تاريخ الميلاد</th>
                     <th className="py-3 px-4 text-start hidden lg:table-cell">المرحلة / الكلية</th>
-                    {(canEdit || isAdmin) && <th className="py-3 px-4 text-end">إدارة</th>}
+                    {canEdit && <th className="py-3 px-4 text-end">تعديل / حذف</th>}
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                  {membersSlice.visibleItems.map((m) => (
-                    <tr key={m.id} className="hover:bg-amber-50/30 dark:hover:bg-slate-800/40">
-                      <td className="py-3 px-4 font-bold text-[#0E2A47] dark:text-slate-100">
-                        {m.fullName}
-                      </td>
-                      <td className="py-3 px-4 text-xs font-semibold">
-                        <span
-                          className={
-                            m.gender === 'male'
-                              ? 'text-indigo-700 dark:text-indigo-300'
-                              : 'text-rose-700 dark:text-rose-300'
-                          }
-                        >
-                          {m.gender === 'male' ? 'ذكر (شباب)' : 'أنثى (شابات)'}
-                        </span>
-                      </td>
-                      <td className="py-3 px-4 w-[224px] whitespace-nowrap">
-                        <PhoneCell phone={m.phone} memberName={m.fullName} />
-                      </td>
-                      <td className="py-3 px-4 font-mono tabular-nums text-xs hidden md:table-cell">
-                        {m.birthDate || '—'}
-                      </td>
-                      <td className="py-3 px-4 text-xs text-slate-600 dark:text-slate-400 hidden lg:table-cell">
-                        {m.stage || '—'}
-                      </td>
-                      {(canEdit || isAdmin) && (
+                  {membersSlice.visibleItems.map((m) => {
+                    const rowIssues = canReviewIssues ? dataIssuesMap.get(m.id) : undefined;
+                    const hasIssues = Boolean(rowIssues && rowIssues.length > 0);
+                    const hasMissingPhone = Boolean(
+                      rowIssues?.some((i) => i.type === 'missing_phone')
+                    );
+                    const hasInvalidPhone = Boolean(
+                      rowIssues?.some(
+                        (i) => i.type !== 'duplicate_name' && i.type !== 'missing_phone'
+                      )
+                    );
+
+                    return (
+                      <tr
+                        key={m.id}
+                        data-testid={`database-row-${m.id}`}
+                        data-has-issues={hasIssues ? 'true' : 'false'}
+                        className={
+                          hasIssues
+                            ? 'bg-red-50/45 dark:bg-red-950/15 hover:bg-red-50/75 dark:hover:bg-red-950/25 border-s-4 border-s-red-500'
+                            : 'hover:bg-amber-50/30 dark:hover:bg-slate-800/40'
+                        }
+                      >
                         <td className="py-3 px-4">
-                          <div className="flex items-center justify-end gap-1.5">
-                            {canEdit && (
+                          <div className="flex items-center gap-1.5">
+                            {hasIssues && (
+                              <AlertTriangle
+                                className="w-4 h-4 text-red-600 dark:text-red-400 shrink-0"
+                                aria-hidden="true"
+                              />
+                            )}
+                            <span className="font-bold text-[#0E2A47] dark:text-slate-100">
+                              {m.fullName}
+                            </span>
+                          </div>
+                          <MemberIssuesBadges issues={rowIssues} />
+                        </td>
+                        <td className="py-3 px-4 text-xs font-semibold">
+                          <span
+                            className={
+                              m.gender === 'male'
+                                ? 'text-indigo-700 dark:text-indigo-300'
+                                : 'text-rose-700 dark:text-rose-300'
+                            }
+                          >
+                            {m.gender === 'male' ? 'ذكر (شباب)' : 'أنثى (شابات)'}
+                          </span>
+                        </td>
+                        <td className="py-3 px-4 w-[224px] whitespace-nowrap">
+                          {hasMissingPhone ? (
+                            <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-red-100/80 dark:bg-red-950/50 border border-red-300/90 dark:border-red-800 text-xs font-bold text-red-700 dark:text-red-300">
+                              <PhoneOff className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                              <span>بدون رقم هاتف</span>
+                            </span>
+                          ) : (
+                            <div
+                              className={
+                                hasInvalidPhone
+                                  ? 'inline-flex items-center gap-1.5 px-2 py-1 rounded-lg bg-red-100/70 dark:bg-red-950/50 border border-red-300/90 dark:border-red-800'
+                                  : ''
+                              }
+                            >
+                              <PhoneCell phone={m.phone} memberName={m.fullName} />
+                            </div>
+                          )}
+                        </td>
+                        <td className="py-3 px-4 font-mono tabular-nums text-xs hidden md:table-cell">
+                          {m.birthDate || '—'}
+                        </td>
+                        <td className="py-3 px-4 text-xs text-slate-600 dark:text-slate-400 hidden lg:table-cell">
+                          {m.stage || '—'}
+                        </td>
+                        {canEdit && (
+                          <td className="py-3 px-4">
+                            <div className="flex items-center justify-end gap-1.5">
                               <button
                                 type="button"
                                 onClick={() => openEditModal(m)}
@@ -493,8 +598,6 @@ export const MasterDatabaseView: React.FC = () => {
                               >
                                 <Pencil className="w-4 h-4" aria-hidden="true" />
                               </button>
-                            )}
-                            {isAdmin && (
                               <button
                                 type="button"
                                 onClick={() =>
@@ -505,12 +608,12 @@ export const MasterDatabaseView: React.FC = () => {
                               >
                                 <Trash2 className="w-4 h-4" aria-hidden="true" />
                               </button>
-                            )}
-                          </div>
-                        </td>
-                      )}
-                    </tr>
-                  ))}
+                            </div>
+                          </td>
+                        )}
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
               {membersSlice.hasMore && (

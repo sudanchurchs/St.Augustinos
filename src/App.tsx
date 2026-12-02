@@ -75,14 +75,19 @@ const MainRouter: React.FC = () => {
     isAdmin ||
     currentUser.canTakeAttendance ||
     Boolean(currentUser.canAddMembers) ||
-    Boolean(currentUser.canEditMembers);
+    Boolean(currentUser.canEditMembers) ||
+    Boolean(currentUser.canReviewIssuesInAttendance);
   const canAccessTodayAttendance = isAdmin || Boolean(currentUser.canViewTodayAttendance);
   const canAccessVisitation = isAdmin || currentUser.canDoVisitation;
   const canAccessAbsenceTracking = isAdmin || Boolean(currentUser.canViewAbsenceTracking);
   const canAccessBirthdays = isAdmin || Boolean(currentUser.canViewBirthdays);
   const canAccessAttendanceByDate = isAdmin || Boolean(currentUser.canViewAttendanceByDate);
   const canAccessAttendanceArchive = isAdmin || Boolean(currentUser.canViewAttendanceArchive);
-  const canAccessMasterDatabase = isAdmin || Boolean(currentUser.canViewMasterDatabase);
+  const canAccessMasterDatabase =
+    isAdmin ||
+    Boolean(currentUser.canViewMasterDatabase) ||
+    Boolean(currentUser.canEditMembersInDatabase) ||
+    Boolean(currentUser.canReviewIssuesInDatabase);
 
   return (
     <AppShell>

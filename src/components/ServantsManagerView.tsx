@@ -1157,7 +1157,10 @@ function doPost(e) {
         'بيانات سجل الحضور',
         'قاعدة البيانات',
         'إضافة مخدوم جديد',
-        'تعديل بيانات المخدومين',
+        'تعديل وحذف المخدومين (تسجيل الحضور)',
+        'تعديل وحذف المخدومين (قاعدة البيانات)',
+        'مراجعة الأخطاء (تسجيل الحضور)',
+        'مراجعة الأخطاء (قاعدة البيانات)',
         'حالة الموافقة'
       ],
       users.map(function (u) {
@@ -1178,6 +1181,9 @@ function doPost(e) {
           isAdm || u.canViewMasterDatabase ? 'مفعّلة' : 'ملغاة',
           isAdm || u.canAddMembers ? 'مفعّلة' : 'ملغاة',
           isAdm || u.canEditMembers ? 'مفعّلة' : 'ملغاة',
+          isAdm || u.canEditMembersInDatabase ? 'مفعّلة' : 'ملغاة',
+          isAdm || u.canReviewIssuesInAttendance ? 'مفعّلة' : 'ملغاة',
+          isAdm || u.canReviewIssuesInDatabase ? 'مفعّلة' : 'ملغاة',
           u.approvalStatus === 'pending' ? 'بانتظار الموافقة' : 'معتمد'
         ];
       })
@@ -1387,6 +1393,9 @@ export const ServantsManagerView: React.FC = () => {
   const [canViewMasterDatabase, setCanViewMasterDatabase] = useState(false);
   const [canAddMembers, setCanAddMembers] = useState(false);
   const [canEditMembers, setCanEditMembers] = useState(false);
+  const [canEditMembersInDatabase, setCanEditMembersInDatabase] = useState(false);
+  const [canReviewIssuesInAttendance, setCanReviewIssuesInAttendance] = useState(false);
+  const [canReviewIssuesInDatabase, setCanReviewIssuesInDatabase] = useState(false);
   const [formError, setFormError] = useState('');
 
   const [cloudModalOpen, setCloudModalOpen] = useState(false);
@@ -1420,6 +1429,9 @@ export const ServantsManagerView: React.FC = () => {
     setCanViewMasterDatabase(false);
     setCanAddMembers(false);
     setCanEditMembers(false);
+    setCanEditMembersInDatabase(false);
+    setCanReviewIssuesInAttendance(false);
+    setCanReviewIssuesInDatabase(false);
     setFormError('');
     setModalOpen(true);
   };
@@ -1442,6 +1454,9 @@ export const ServantsManagerView: React.FC = () => {
     setCanViewMasterDatabase(Boolean(u.canViewMasterDatabase));
     setCanAddMembers(Boolean(u.canAddMembers));
     setCanEditMembers(Boolean(u.canEditMembers));
+    setCanEditMembersInDatabase(Boolean(u.canEditMembersInDatabase));
+    setCanReviewIssuesInAttendance(Boolean(u.canReviewIssuesInAttendance));
+    setCanReviewIssuesInDatabase(Boolean(u.canReviewIssuesInDatabase));
     setFormError('');
     setModalOpen(true);
   };
@@ -1464,6 +1479,9 @@ export const ServantsManagerView: React.FC = () => {
       canViewMasterDatabase: role === 'admin' ? true : canViewMasterDatabase,
       canAddMembers: role === 'admin' ? true : canAddMembers,
       canEditMembers: role === 'admin' ? true : canEditMembers,
+      canEditMembersInDatabase: role === 'admin' ? true : canEditMembersInDatabase,
+      canReviewIssuesInAttendance: role === 'admin' ? true : canReviewIssuesInAttendance,
+      canReviewIssuesInDatabase: role === 'admin' ? true : canReviewIssuesInDatabase,
     };
 
     if (editingUser) {
@@ -1744,12 +1762,39 @@ export const ServantsManagerView: React.FC = () => {
             },
             {
               key: 'canEditMembers',
-              label: 'تعديل بيانات المخدومين',
-              sub: 'في داشبورد تسجيل الحضور فقط (من نفس الجنس وحفظها لحظياً)',
-              ariaLabel: `صلاحية تعديل بيانات المخدومين لـ ${u.fullName}`,
+              label: 'تعديل وحذف بيانات المخدومين (تسجيل الحضور)',
+              sub: 'التعديل والحذف من داشبورد تسجيل الحضور مع مزامنة فورية لقاعدة البيانات وكل الخدام',
+              ariaLabel: `صلاحية تعديل وحذف بيانات المخدومين في تسجيل الحضور لـ ${u.fullName}`,
               enabled: Boolean(u.canEditMembers),
               activeBg: 'bg-sky-600',
               activeText: 'text-sky-700 dark:text-sky-300',
+            },
+            {
+              key: 'canEditMembersInDatabase',
+              label: 'تعديل وحذف بيانات المخدومين (قاعدة البيانات)',
+              sub: 'تفعيل أزرار التعديل والحذف داخل داشبورد قاعدة البيانات لنفس القطاع',
+              ariaLabel: `صلاحية تعديل وحذف بيانات المخدومين في قاعدة البيانات لـ ${u.fullName}`,
+              enabled: Boolean(u.canEditMembersInDatabase),
+              activeBg: 'bg-cyan-700',
+              activeText: 'text-cyan-700 dark:text-cyan-300',
+            },
+            {
+              key: 'canReviewIssuesInAttendance',
+              label: 'إظهار الأخطاء والأسماء المكررة (تسجيل الحضور)',
+              sub: 'إظهار العلامات الحمراء وتصفية الأسماء المكررة والأرقام الناقصة أو المفقودة في تسجيل الحضور',
+              ariaLabel: `صلاحية إظهار الأخطاء والمشاكل في تسجيل الحضور لـ ${u.fullName}`,
+              enabled: Boolean(u.canReviewIssuesInAttendance),
+              activeBg: 'bg-red-600',
+              activeText: 'text-red-700 dark:text-red-300',
+            },
+            {
+              key: 'canReviewIssuesInDatabase',
+              label: 'إظهار الأخطاء والأسماء المكررة (قاعدة البيانات)',
+              sub: 'إظهار العلامات الحمراء وتصفية الأسماء المكررة والأرقام الناقصة أو المفقودة في قاعدة البيانات',
+              ariaLabel: `صلاحية إظهار الأخطاء والمشاكل في قاعدة البيانات لـ ${u.fullName}`,
+              enabled: Boolean(u.canReviewIssuesInDatabase),
+              activeBg: 'bg-rose-700',
+              activeText: 'text-rose-700 dark:text-rose-300',
             },
           ];
 
@@ -1805,7 +1850,7 @@ export const ServantsManagerView: React.FC = () => {
                             : 'bg-slate-200/80 text-slate-600 dark:bg-slate-800 dark:text-slate-400'
                         }`}
                       >
-                        {activePermCount} / 10 صلاحيات
+                        {activePermCount} / 13 صلاحية
                       </span>
                     </button>
                   )}
@@ -1982,10 +2027,10 @@ export const ServantsManagerView: React.FC = () => {
                     </div>
                   </div>
 
-                  {/* Group 2: Member Add / Edit Actions */}
+                  {/* Group 2: Member Add / Edit / Delete & Data Issues Review Actions */}
                   <div className="pt-3 border-t border-slate-100 dark:border-slate-800">
                     <p className="text-xs font-bold text-[#0E2A47] dark:text-amber-200 mb-2.5">
-                      صلاحيات إدارة بيانات المخدومين (في تسجيل الحضور · نفس الجنس):
+                      صلاحيات إدارة بيانات المخدومين ومراجعة الأخطاء (نفس الجنس · لحظياً):
                     </p>
                     <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
                       {memberActionPermissions.map((perm) => (
@@ -2252,7 +2297,7 @@ export const ServantsManagerView: React.FC = () => {
 
                   <div className="pt-2 border-t border-amber-200/70 dark:border-slate-800 space-y-2">
                     <p className="text-xs font-bold text-[#0E2A47] dark:text-amber-200">
-                      صلاحيات إدارة المخدومين (نفس الجنس):
+                      صلاحيات إدارة المخدومين ومراجعة الأخطاء (نفس الجنس):
                     </p>
                     <label className="flex items-center gap-2 text-xs font-semibold cursor-pointer">
                       <input
@@ -2268,7 +2313,31 @@ export const ServantsManagerView: React.FC = () => {
                         checked={canEditMembers}
                         onChange={(e) => setCanEditMembers(e.target.checked)}
                       />
-                      <span>تعديل بيانات المخدومين (في داشبورد تسجيل الحضور فقط)</span>
+                      <span>تعديل وحذف بيانات المخدومين (في تسجيل الحضور)</span>
+                    </label>
+                    <label className="flex items-center gap-2 text-xs font-semibold cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={canEditMembersInDatabase}
+                        onChange={(e) => setCanEditMembersInDatabase(e.target.checked)}
+                      />
+                      <span>تعديل وحذف بيانات المخدومين (في قاعدة البيانات)</span>
+                    </label>
+                    <label className="flex items-center gap-2 text-xs font-semibold cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={canReviewIssuesInAttendance}
+                        onChange={(e) => setCanReviewIssuesInAttendance(e.target.checked)}
+                      />
+                      <span>إظهار الأخطاء والأسماء المكررة (في تسجيل الحضور)</span>
+                    </label>
+                    <label className="flex items-center gap-2 text-xs font-semibold cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={canReviewIssuesInDatabase}
+                        onChange={(e) => setCanReviewIssuesInDatabase(e.target.checked)}
+                      />
+                      <span>إظهار الأخطاء والأسماء المكررة (في قاعدة البيانات)</span>
                     </label>
                   </div>
                 </div>

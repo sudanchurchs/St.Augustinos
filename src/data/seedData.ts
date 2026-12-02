@@ -38,6 +38,9 @@ export const INITIAL_USERS: UserAccount[] = [
     canViewMasterDatabase: true,
     canAddMembers: true,
     canEditMembers: true,
+    canEditMembersInDatabase: true,
+    canReviewIssuesInAttendance: true,
+    canReviewIssuesInDatabase: true,
     phone: '',
   },
 ];
