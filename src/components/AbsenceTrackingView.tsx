@@ -1,5 +1,5 @@
 import React, { useDeferredValue, useMemo, useState } from 'react';
-import { AlertTriangle, Check, Filter, Phone, Search, UserX } from 'lucide-react';
+import { AlertTriangle, CalendarOff, Check, Filter, Phone, Search, UserX } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import { useProgressiveSlice } from '../hooks/useProgressiveSlice';
 import type { AbsenceDurationUnit, Gender } from '../types/app';
@@ -22,6 +22,7 @@ export const AbsenceTrackingView: React.FC = () => {
     currentUser,
     members,
     attendanceRecords,
+    holidayDates,
     todayUTC,
     markMemberVisited,
     pushToast,
@@ -78,9 +79,10 @@ export const AbsenceTrackingView: React.FC = () => {
         filteredCandidates,
         attendanceRecords,
         referenceDateUTC,
-        attendanceSummaryMap
+        attendanceSummaryMap,
+        holidayDates
       ),
-    [filteredCandidates, attendanceRecords, referenceDateUTC, attendanceSummaryMap]
+    [filteredCandidates, attendanceRecords, referenceDateUTC, attendanceSummaryMap, holidayDates]
   );
 
   const absenteeRows = useMemo(() => {
@@ -90,7 +92,8 @@ export const AbsenceTrackingView: React.FC = () => {
         attendanceRecords,
         { mode: 'custom', amount: parsedCustomAmount, unit: customUnit },
         referenceDateUTC,
-        attendanceSummaryMap
+        attendanceSummaryMap,
+        holidayDates
       );
     }
     return filterMembersByExactAbsenceBucket(
@@ -98,7 +101,8 @@ export const AbsenceTrackingView: React.FC = () => {
       attendanceRecords,
       { mode: presetMode },
       referenceDateUTC,
-      attendanceSummaryMap
+      attendanceSummaryMap,
+      holidayDates
     );
   }, [
     filteredCandidates,
@@ -108,6 +112,7 @@ export const AbsenceTrackingView: React.FC = () => {
     customUnit,
     referenceDateUTC,
     attendanceSummaryMap,
+    holidayDates,
   ]);
 
   const rowsSlice = useProgressiveSlice(absenteeRows, {
@@ -181,12 +186,42 @@ export const AbsenceTrackingView: React.FC = () => {
       </section>
 
       {/* Pastoral Alert Strip */}
-      <div className="bg-amber-50 dark:bg-amber-950/30 border-s-4 border-[#C99B3B] p-4 rounded-2xl shadow-xs flex items-start gap-3">
-        <AlertTriangle className="w-5 h-5 text-[#C99B3B] shrink-0 mt-0.5" aria-hidden="true" />
-        <p className="text-xs text-slate-700 dark:text-amber-100/85 leading-relaxed">
-          كل مخدوم يظهر <strong>فقط</strong> في المدة المطابقة لغيابه الفعلي (مثلاً: الغائب أسبوعين يظهر في أسبوعين فقط، وعند إتمامه 3 أسابيع ينتقل تلقائياً إلى 3 أسابيع ثم إلى شهر)، بينما يظهر من لا يوجد له أي سجل حضور في فلتر{' '}
-          <strong>«لم يحضروا بعد»</strong> فقط.
-        </p>
+      <div className="bg-amber-50 dark:bg-amber-950/30 border-s-4 border-[#C99B3B] p-4 rounded-2xl shadow-xs space-y-2.5">
+        <div className="flex items-start gap-3">
+          <AlertTriangle className="w-5 h-5 text-[#C99B3B] shrink-0 mt-0.5" aria-hidden="true" />
+          <p className="text-xs text-slate-700 dark:text-amber-100/85 leading-relaxed">
+            كل مخدوم يظهر <strong>فقط</strong> في المدة المطابقة لغيابه الفعلي (مثلاً: الغائب أسبوعين يظهر في أسبوعين فقط، وعند إتمامه 3 أسابيع ينتقل تلقائياً إلى 3 أسابيع ثم إلى شهر)، بينما يظهر من لا يوجد له أي سجل حضور في فلتر{' '}
+            <strong>«لم يحضروا بعد»</strong> فقط.
+          </p>
+        </div>
+
+        {holidayDates.length > 0 && (
+          <div
+            data-testid="absence-holidays-notice"
+            className="pt-2.5 border-t border-amber-200/70 dark:border-amber-900/50 flex flex-wrap items-center gap-2 text-xs"
+          >
+            <span className="inline-flex items-center gap-1.5 font-bold text-violet-800 dark:text-violet-300">
+              <CalendarOff className="w-4 h-4 shrink-0" aria-hidden="true" />
+              <span>أيام إجازة مستثناة تلقائياً من الغياب ({holidayDates.length}):</span>
+            </span>
+            {holidayDates.slice(0, 8).map((h) => (
+              <span
+                key={h.dateUTC}
+                className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-md bg-violet-100 dark:bg-violet-950/60 text-violet-900 dark:text-violet-200 border border-violet-200 dark:border-violet-800 text-[11px] font-bold"
+              >
+                <span dir="ltr" className="font-mono">
+                  {h.dateUTC}
+                </span>
+                {h.reason && <span className="font-sans font-semibold">· {h.reason}</span>}
+              </span>
+            ))}
+            {holidayDates.length > 8 && (
+              <span className="text-[11px] font-semibold text-violet-700 dark:text-violet-300">
+                +{holidayDates.length - 8} أيام أخرى
+              </span>
+            )}
+          </div>
+        )}
       </div>
 
       {/* Filter & Controls Card */}
@@ -382,7 +417,7 @@ export const AbsenceTrackingView: React.FC = () => {
               </thead>
               <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
                 {rowsSlice.visibleItems.map(
-                  ({ member: m, lastDateUTC, daysAbsent, weeksAbsent }, idx) => {
+                  ({ member: m, lastDateUTC, daysAbsent, weeksAbsent, skippedHolidaysCount }, idx) => {
                     const isNeverAttended = daysAbsent === null;
                     const isVeryLong = daysAbsent !== null && daysAbsent >= 28;
                     const isWarning = daysAbsent !== null && daysAbsent >= 14 && daysAbsent < 28;
@@ -429,31 +464,39 @@ export const AbsenceTrackingView: React.FC = () => {
                         </td>
 
                         <td className="py-3 px-4 text-center whitespace-nowrap">
-                          <span
-                            className={`inline-flex items-center px-2.5 py-1 rounded-lg text-xs font-extrabold tabular-nums ${
-                              isNeverAttended
-                                ? 'bg-slate-200 text-slate-700 dark:bg-slate-800 dark:text-slate-200'
-                                : isVeryLong
-                                ? 'bg-red-100 text-red-700 dark:bg-red-950/60 dark:text-red-300'
-                                : isWarning
-                                ? 'bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300'
-                                : 'bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300'
-                            }`}
-                          >
-                            {isNeverAttended ? (
-                              'لم يحضروا بعد'
-                            ) : (
-                              <>
-                                <span className="font-mono">{daysAbsent}</span>&nbsp;يوم
-                                {weeksAbsent !== null && weeksAbsent > 0 && (
-                                  <>
-                                    &nbsp;(<span className="font-mono">{weeksAbsent}</span>&nbsp;
-                                    {weeksAbsent === 1 ? 'أسبوع' : 'أسابيع'})
-                                  </>
-                                )}
-                              </>
+                          <div className="inline-flex flex-col items-center gap-1">
+                            <span
+                              className={`inline-flex items-center px-2.5 py-1 rounded-lg text-xs font-extrabold tabular-nums ${
+                                isNeverAttended
+                                  ? 'bg-slate-200 text-slate-700 dark:bg-slate-800 dark:text-slate-200'
+                                  : isVeryLong
+                                  ? 'bg-red-100 text-red-700 dark:bg-red-950/60 dark:text-red-300'
+                                  : isWarning
+                                  ? 'bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300'
+                                  : 'bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300'
+                              }`}
+                            >
+                              {isNeverAttended ? (
+                                'لم يحضروا بعد'
+                              ) : (
+                                <>
+                                  <span className="font-mono">{daysAbsent}</span>&nbsp;يوم
+                                  {weeksAbsent !== null && weeksAbsent > 0 && (
+                                    <>
+                                      &nbsp;(<span className="font-mono">{weeksAbsent}</span>&nbsp;
+                                      {weeksAbsent === 1 ? 'أسبوع' : 'أسابيع'})
+                                    </>
+                                  )}
+                                </>
+                              )}
+                            </span>
+                            {skippedHolidaysCount !== undefined && skippedHolidaysCount > 0 && (
+                              <span className="text-[10px] font-bold text-violet-700 dark:text-violet-300">
+                                تم تخطي {skippedHolidaysCount}{' '}
+                                {skippedHolidaysCount === 1 ? 'إجازة' : 'إجازات'}
+                              </span>
                             )}
-                          </span>
+                          </div>
                         </td>
 
                         <td className="py-3 px-4">

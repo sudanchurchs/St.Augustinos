@@ -5,6 +5,7 @@ interface InteractiveCalendarPopoverProps {
   selectedDate: string; // YYYY-MM-DD
   todayUTC: string;
   highlightedDates?: Set<string>;
+  holidayDates?: Set<string>;
   onSelectDate: (dateUTC: string) => void;
   disabled?: boolean;
 }
@@ -30,6 +31,7 @@ export const InteractiveCalendarPopover: React.FC<InteractiveCalendarPopoverProp
   selectedDate,
   todayUTC,
   highlightedDates,
+  holidayDates,
   onSelectDate,
   disabled = false,
 }) => {
@@ -85,10 +87,17 @@ export const InteractiveCalendarPopover: React.FC<InteractiveCalendarPopoverProp
         if (!Number.isNaN(y) && y >= 2000 && y <= 2100) years.add(y);
       });
     }
+    if (holidayDates) {
+      holidayDates.forEach((d) => {
+        const y = Number(d.slice(0, 4));
+        if (!Number.isNaN(y) && y >= 2000 && y <= 2100) years.add(y);
+      });
+    }
     return Array.from(years).sort((a, b) => b - a);
-  }, [todayUTC, viewYear, highlightedDates]);
+  }, [todayUTC, viewYear, highlightedDates, holidayDates]);
 
   const isToday = selectedDate === todayUTC;
+  const hasHolidays = Boolean(holidayDates && holidayDates.size > 0);
 
   return (
     <div className="relative inline-block">
@@ -197,46 +206,66 @@ export const InteractiveCalendarPopover: React.FC<InteractiveCalendarPopoverProp
               const isSelected = iso === selectedDate;
               const isUtcToday = iso === todayUTC;
               const hasRecords = highlightedDates?.has(iso);
+              const isHoliday = holidayDates?.has(iso);
 
               return (
                 <button
                   key={iso}
                   type="button"
+                  title={isHoliday ? `${iso} · يوم إجازة مستثنى من الغياب` : iso}
                   onClick={() => {
                     onSelectDate(iso);
                     setOpen(false);
                   }}
-                  className={`relative h-8 w-full rounded-lg text-xs font-mono tabular-nums font-medium transition-all flex flex-col items-center justify-center ${
+                  className={`relative h-8 w-full rounded-lg text-xs font-mono tabular-nums font-medium transition-all flex flex-col items-center justify-center cursor-pointer ${
                     isSelected
                       ? 'bg-[#1E3A8A] text-white shadow-sm font-bold'
+                      : isHoliday
+                      ? 'bg-violet-100 dark:bg-violet-950/60 text-violet-900 dark:text-violet-200 font-bold border border-violet-300 dark:border-violet-700'
                       : isUtcToday
                       ? 'bg-amber-100 dark:bg-amber-900/40 text-amber-900 dark:text-amber-300 font-bold border border-amber-300 dark:border-amber-700'
                       : 'text-slate-700 dark:text-slate-200 hover:bg-indigo-50 dark:hover:bg-slate-800'
                   }`}
                 >
                   <span>{dayNum}</span>
-                  {hasRecords && !isSelected && (
-                    <span className="w-1 h-1 rounded-full bg-emerald-600 absolute bottom-1" />
+                  {(hasRecords || isHoliday) && (
+                    <span className="flex items-center gap-0.5 absolute bottom-1">
+                      {hasRecords && !isSelected && (
+                        <span className="w-1 h-1 rounded-full bg-emerald-600" />
+                      )}
+                      {isHoliday && (
+                        <span
+                          className={`w-1.5 h-1.5 rounded-full ${
+                            isSelected ? 'bg-[#F2D17B]' : 'bg-violet-600 dark:bg-violet-400'
+                          }`}
+                        />
+                      )}
+                    </span>
                   )}
                 </button>
               );
             })}
           </div>
 
-          <div className="mt-3 pt-2.5 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between text-xs">
+          <div className="mt-3 pt-2.5 border-t border-slate-100 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 text-xs">
             <button
               type="button"
               onClick={() => {
                 onSelectDate(todayUTC);
                 setOpen(false);
               }}
-              className="text-indigo-700 dark:text-amber-400 font-semibold hover:underline"
+              className="text-indigo-700 dark:text-amber-400 font-semibold hover:underline cursor-pointer"
             >
               العودة لتاريخ اليوم (مصر)
             </button>
-            <span className="text-[11px] text-emerald-700 dark:text-emerald-400">
-              ● يوجد حضور
-            </span>
+            <div className="flex items-center gap-2.5 text-[11px]">
+              <span className="text-emerald-700 dark:text-emerald-400">● يوجد حضور</span>
+              {hasHolidays && (
+                <span className="text-violet-700 dark:text-violet-300 font-semibold">
+                  ● يوم إجازة
+                </span>
+              )}
+            </div>
           </div>
         </div>
       )}

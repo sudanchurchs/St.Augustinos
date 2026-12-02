@@ -36,6 +36,7 @@ export const AdminAnalyticsNotesView: React.FC = () => {
     members,
     users,
     attendanceRecords,
+    holidayDates,
     visitationMode,
     specialAssignments,
     toggleSpecialMemberVisit,
@@ -156,7 +157,8 @@ export const AdminAnalyticsNotesView: React.FC = () => {
       attendanceRecords,
       { mode: 'custom', amount: absenceDurationAmount, unit: absenceDurationUnit },
       absenceReferenceDate,
-      attendanceSummaryMap
+      attendanceSummaryMap,
+      holidayDates
     );
   }, [
     members,
@@ -165,6 +167,7 @@ export const AdminAnalyticsNotesView: React.FC = () => {
     absenceDurationAmount,
     absenceDurationUnit,
     attendanceSummaryMap,
+    holidayDates,
   ]);
 
   const absenteesSlice = useProgressiveSlice(absenteesReport, {

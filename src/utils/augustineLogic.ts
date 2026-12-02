@@ -4,6 +4,7 @@ import type {
   AttendanceRecord,
   CloudSyncConfig,
   Gender,
+  HolidayDate,
   Member,
   SpecialVisitationAssignment,
   TabId,
@@ -283,6 +284,118 @@ export function getMemberAttendanceSummary(
   return { lastDateUTC: latest, totalCount };
 }
 
+export type HolidayDateInput = string | HolidayDate;
+
+const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+/**
+ * Normalizes a list of holiday entries (strings or HolidayDate objects) into a deduplicated
+ * Set of valid YYYY-MM-DD date strings.
+ */
+export function normalizeHolidayDateSet(
+  holidayDates?: readonly HolidayDateInput[] | Set<string>
+): Set<string> {
+  if (!holidayDates) return new Set<string>();
+  if (holidayDates instanceof Set) {
+    const out = new Set<string>();
+    holidayDates.forEach((d) => {
+      const clean = typeof d === 'string' ? d.trim() : '';
+      if (ISO_DATE_RE.test(clean)) out.add(clean);
+    });
+    return out;
+  }
+  const out = new Set<string>();
+  for (let i = 0; i < holidayDates.length; i++) {
+    const item = holidayDates[i];
+    const clean =
+      typeof item === 'string'
+        ? item.trim()
+        : item && typeof item === 'object' && typeof item.dateUTC === 'string'
+        ? item.dateUTC.trim()
+        : '';
+    if (ISO_DATE_RE.test(clean)) out.add(clean);
+  }
+  return out;
+}
+
+/**
+ * Normalizes and deduplicates raw holiday entries (e.g. from localStorage or cloud sync)
+ * into clean HolidayDate objects sorted newest-first.
+ */
+export function normalizeHolidayDatesList(raw: unknown): HolidayDate[] {
+  if (!Array.isArray(raw)) return [];
+  const byDate = new Map<string, HolidayDate>();
+  for (let i = 0; i < raw.length; i++) {
+    const item = raw[i];
+    if (typeof item === 'string') {
+      const clean = item.trim();
+      if (ISO_DATE_RE.test(clean) && !byDate.has(clean)) {
+        byDate.set(clean, { dateUTC: clean });
+      }
+    } else if (item && typeof item === 'object') {
+      const rec = item as Record<string, unknown>;
+      const clean = typeof rec.dateUTC === 'string' ? rec.dateUTC.trim() : '';
+      if (!ISO_DATE_RE.test(clean)) continue;
+      const reason = typeof rec.reason === 'string' ? rec.reason.trim() : undefined;
+      const markedByName =
+        typeof rec.markedByName === 'string' ? rec.markedByName.trim() : undefined;
+      const createdAtUTC =
+        typeof rec.createdAtUTC === 'string' ? rec.createdAtUTC.trim() : undefined;
+      byDate.set(clean, {
+        dateUTC: clean,
+        ...(reason ? { reason } : {}),
+        ...(markedByName ? { markedByName } : {}),
+        ...(createdAtUTC ? { createdAtUTC } : {}),
+      });
+    }
+  }
+  return Array.from(byDate.values()).sort((a, b) => b.dateUTC.localeCompare(a.dateUTC));
+}
+
+/**
+ * Counts how many marked holiday dates fall strictly after a member's last attendance
+ * and on or before the reference date: (lastDateUTC, referenceDateUTC].
+ */
+export function countSkippedHolidaysBetween(
+  lastDateUTC: string,
+  referenceDateUTC: string,
+  holidaySet: Set<string>
+): number {
+  if (!holidaySet || holidaySet.size === 0) return 0;
+  if (!lastDateUTC || !referenceDateUTC || referenceDateUTC <= lastDateUTC) return 0;
+  let skipped = 0;
+  holidaySet.forEach((h) => {
+    if (h > lastDateUTC && h <= referenceDateUTC) {
+      skipped += 1;
+    }
+  });
+  return skipped;
+}
+
+/**
+ * Computes effective absence days while skipping any marked holiday dates in
+ * (lastDateUTC, referenceDateUTC]. Since meetings are weekly, each skipped holiday
+ * deducts 7 calendar days so members are never penalized for holidays with no meeting.
+ */
+export function computeEffectiveAbsenceDays(
+  lastDateUTC: string,
+  referenceDateUTC: string,
+  holidayDatesOrSet?: readonly HolidayDateInput[] | Set<string>,
+  endMsOverride?: number
+): { rawDays: number; skippedHolidays: number; effectiveDays: number } | null {
+  const endMs =
+    endMsOverride !== undefined ? endMsOverride : Date.parse(`${referenceDateUTC}T00:00:00Z`);
+  const rawDays = diffDaysFromDateStrings(lastDateUTC, endMs);
+  if (rawDays === null) return null;
+  const holidaySet =
+    holidayDatesOrSet instanceof Set
+      ? holidayDatesOrSet
+      : normalizeHolidayDateSet(holidayDatesOrSet);
+  const skippedHolidays = countSkippedHolidaysBetween(lastDateUTC, referenceDateUTC, holidaySet);
+  const effectiveDays = Math.max(0, rawDays - skippedHolidays * 7);
+  return { rawDays, skippedHolidays, effectiveDays };
+}
+
 function diffDaysFromDateStrings(startDateUTC: string, endMs: number): number | null {
   const start = Date.parse(`${startDateUTC}T00:00:00Z`);
   if (Number.isNaN(start) || Number.isNaN(endMs)) return null;
@@ -292,12 +405,13 @@ function diffDaysFromDateStrings(startDateUTC: string, endMs: number): number | 
 export function getDaysSinceLastAttendance(
   memberId: string,
   records: AttendanceRecord[],
-  todayUTC: string = getCurrentUTCDate()
+  todayUTC: string = getCurrentUTCDate(),
+  holidayDates?: readonly HolidayDateInput[]
 ): number | null {
   const { lastDateUTC } = getMemberAttendanceSummary(memberId, records);
   if (!lastDateUTC) return null;
-  const end = Date.parse(`${todayUTC}T00:00:00Z`);
-  return diffDaysFromDateStrings(lastDateUTC, end);
+  const result = computeEffectiveAbsenceDays(lastDateUTC, todayUTC, holidayDates);
+  return result ? result.effectiveDays : null;
 }
 
 export function isMemberPresentOnDate(
@@ -1703,6 +1817,7 @@ export interface AbsenteeSummary {
   lastDateUTC: string | null;
   daysAbsent: number | null;
   weeksAbsent: number | null;
+  skippedHolidaysCount?: number;
 }
 
 export type AbsencePresetFilter =
@@ -1781,9 +1896,11 @@ export function computeAbsenceBucketCounts(
   members: Member[],
   records: AttendanceRecord[],
   todayUTC: string = getCurrentUTCDate(),
-  precomputedSummaryMap?: Map<string, MemberAttendanceSummary>
+  precomputedSummaryMap?: Map<string, MemberAttendanceSummary>,
+  holidayDates?: readonly HolidayDateInput[]
 ): AbsenceBucketCounts {
   const summaryMap = precomputedSummaryMap ?? buildAttendanceSummaryMap(records);
+  const holidaySet = normalizeHolidayDateSet(holidayDates);
   const endMs = Date.parse(`${todayUTC}T00:00:00Z`);
   const counts: AbsenceBucketCounts = {
     '1w': 0,
@@ -1800,8 +1917,9 @@ export function computeAbsenceBucketCounts(
       counts.never_attended += 1;
       continue;
     }
-    const days = diffDaysFromDateStrings(summary.lastDateUTC, endMs);
-    if (days === null || days < 7) continue;
+    const calc = computeEffectiveAbsenceDays(summary.lastDateUTC, todayUTC, holidaySet, endMs);
+    if (!calc || calc.effectiveDays < 7) continue;
+    const days = calc.effectiveDays;
     if (days < 14) counts['1w'] += 1;
     else if (days < 21) counts['2w'] += 1;
     else if (days < 28) counts['3w'] += 1;
@@ -1815,7 +1933,8 @@ export function computeAbsenceBucketCounts(
 /**
  * Strictly filters members by exact non-overlapping absence bucket in O(M + R):
  * - Never-attended members (no attendance record ever) ONLY appear in 'never_attended'.
- * - Attended members ONLY appear in the exact duration bucket matching their absence days.
+ * - Attended members ONLY appear in the exact duration bucket matching their effective absence days
+ *   (automatically skipping any marked holiday dates in (lastDateUTC, todayUTC]).
  */
 export function filterMembersByExactAbsenceBucket(
   members: Member[],
@@ -1825,7 +1944,8 @@ export function filterMembersByExactAbsenceBucket(
     | { mode: '1w' | '2w' | '3w' | '1m' | '2m' }
     | { mode: 'custom'; amount: number; unit: AbsenceDurationUnit },
   todayUTC: string = getCurrentUTCDate(),
-  precomputedSummaryMap?: Map<string, MemberAttendanceSummary>
+  precomputedSummaryMap?: Map<string, MemberAttendanceSummary>,
+  holidayDates?: readonly HolidayDateInput[]
 ): AbsenteeSummary[] {
   const summaryMap = precomputedSummaryMap ?? buildAttendanceSummaryMap(records);
   const results: AbsenteeSummary[] = [];
@@ -1850,20 +1970,23 @@ export function filterMembersByExactAbsenceBucket(
     filter.mode === 'custom'
       ? getExactAbsenceDayRange(filter.amount, filter.unit)
       : getPresetAbsenceDayRange(filter.mode);
+  const holidaySet = normalizeHolidayDateSet(holidayDates);
   const endMs = Date.parse(`${todayUTC}T00:00:00Z`);
 
   for (let i = 0; i < members.length; i++) {
     const member = members[i];
     const summary = summaryMap.get(member.id);
     if (!summary || !summary.lastDateUTC) continue;
-    const daysAbsent = diffDaysFromDateStrings(summary.lastDateUTC, endMs);
-    if (daysAbsent === null) continue;
+    const calc = computeEffectiveAbsenceDays(summary.lastDateUTC, todayUTC, holidaySet, endMs);
+    if (!calc) continue;
+    const daysAbsent = calc.effectiveDays;
     if (daysAbsent >= range.minDays && daysAbsent < range.maxDaysExclusive) {
       results.push({
         member,
         lastDateUTC: summary.lastDateUTC,
         daysAbsent,
         weeksAbsent: Math.floor(daysAbsent / 7),
+        ...(calc.skippedHolidays > 0 ? { skippedHolidaysCount: calc.skippedHolidays } : {}),
       });
     }
   }
@@ -1881,10 +2004,12 @@ export function filterMembersByAbsenceDuration(
   records: AttendanceRecord[],
   thresholdDays: number,
   todayUTC: string = getCurrentUTCDate(),
-  precomputedSummaryMap?: Map<string, MemberAttendanceSummary>
+  precomputedSummaryMap?: Map<string, MemberAttendanceSummary>,
+  holidayDates?: readonly HolidayDateInput[]
 ): AbsenteeSummary[] {
   const summaryMap = precomputedSummaryMap ?? buildAttendanceSummaryMap(records);
   const minDays = Math.max(0, Number.isFinite(thresholdDays) ? thresholdDays : 0);
+  const holidaySet = normalizeHolidayDateSet(holidayDates);
   const endMs = Date.parse(`${todayUTC}T00:00:00Z`);
   const results: AbsenteeSummary[] = [];
 
@@ -1892,15 +2017,17 @@ export function filterMembersByAbsenceDuration(
     const member = members[i];
     const summary = summaryMap.get(member.id);
     if (!summary || !summary.lastDateUTC) continue;
-    const daysAbsent = diffDaysFromDateStrings(summary.lastDateUTC, endMs);
+    const calc = computeEffectiveAbsenceDays(summary.lastDateUTC, todayUTC, holidaySet, endMs);
     // Exclude never-attended members from duration-based reports
-    if (daysAbsent === null) continue;
+    if (!calc) continue;
+    const daysAbsent = calc.effectiveDays;
     if (minDays === 0 || daysAbsent >= minDays) {
       results.push({
         member,
         lastDateUTC: summary.lastDateUTC,
         daysAbsent,
         weeksAbsent: Math.floor(daysAbsent / 7),
+        ...(calc.skippedHolidays > 0 ? { skippedHolidaysCount: calc.skippedHolidays } : {}),
       });
     }
   }
@@ -2447,8 +2574,21 @@ export function getCloudSnapshotSignature(data: Record<string, unknown> | null |
     feed(`${n.id}|${n.memberId}|${n.reviewedByAdmin ? 1 : 0}|${n.text}`);
   }
 
+  const holidaysArr = Array.isArray(data.holidayDates)
+    ? (data.holidayDates as Array<Record<string, unknown> | string>)
+    : [];
+  feed(`hd:${holidaysArr.length}`);
+  for (let i = 0; i < holidaysArr.length; i++) {
+    const item = holidaysArr[i];
+    if (typeof item === 'string') {
+      feed(`${item}|`);
+    } else if (item && typeof item === 'object') {
+      feed(`${item.dateUTC ?? ''}|${item.reason ?? ''}`);
+    }
+  }
+
   const syncId = typeof data.syncId === 'string' ? data.syncId : '';
-  return `${h.toString(16)}:${usersArr.length}:${membersArr.length}:${attArr.length}:${spArr.length}:${notesArr.length}:${syncId}`;
+  return `${h.toString(16)}:${usersArr.length}:${membersArr.length}:${attArr.length}:${spArr.length}:${notesArr.length}:${holidaysArr.length}:${syncId}`;
 }
 
 /**

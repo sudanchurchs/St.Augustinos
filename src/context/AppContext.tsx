@@ -12,6 +12,7 @@ import type {
   CloudSyncConfig,
   ConfidentialNote,
   Gender,
+  HolidayDate,
   Member,
   SpecialVisitationAssignment,
   TabId,
@@ -45,6 +46,7 @@ import {
   getSimpleCollectionSignature,
   getUsersCollectionSignature,
   normalizeArabic,
+  normalizeHolidayDatesList,
   normalizeImportedGender,
   normalizePasswordForCompare,
   type ParsedAttendanceHit,
@@ -87,6 +89,7 @@ const STORAGE_KEYS = {
   visitHistory: 'st_aug_visit_history_v4',
   visitationMode: 'st_aug_visitation_mode_v4',
   notes: 'st_aug_notes_v4',
+  holidays: 'st_aug_holidays_v4',
   cloudSync: 'st_aug_cloud_sync_v4',
   theme: 'st_aug_theme_v4',
 };
@@ -137,6 +140,10 @@ interface AppContextValue {
   importAttendanceHits: (
     hits: ParsedAttendanceHit[]
   ) => { addedCount: number; datesCount: number; newMembersCount: number };
+  // Holiday Dates (excluded from absence calculations)
+  holidayDates: HolidayDate[];
+  toggleHolidayDate: (dateUTC: string, reason?: string) => boolean;
+  removeHolidayDate: (dateUTC: string) => void;
   // Visitation (Admin-selected Global Mode: General vs Special + Live Visit Log)
   visitationMode: VisitationMode;
   setVisitationMode: (mode: VisitationMode) => void;
@@ -267,6 +274,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     )
   );
 
+  const [holidayDates, setHolidayDates] = useState<HolidayDate[]>(() =>
+    normalizeHolidayDatesList(safeParseJson<unknown>(localStorage.getItem(STORAGE_KEYS.holidays), []))
+  );
+
   const [cloudSync, setCloudSync] = useState<CloudSyncConfig>(() => {
     const stored = safeParseJson<Partial<CloudSyncConfig> | null>(
       localStorage.getItem(STORAGE_KEYS.cloudSync),
@@ -385,6 +396,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         setVisitHistory(safeParseJson<VisitLog[]>(e.newValue, []));
       } else if (e.key === STORAGE_KEYS.notes) {
         setConfidentialNotes(safeParseJson<ConfidentialNote[]>(e.newValue, INITIAL_CONFIDENTIAL_NOTES));
+      } else if (e.key === STORAGE_KEYS.holidays) {
+        setHolidayDates(normalizeHolidayDatesList(safeParseJson<unknown>(e.newValue, [])));
       }
       lastAppliedSignatureRef.current = '';
     };
@@ -447,6 +460,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             break;
           case STORAGE_KEYS.notes:
             localStorage.setItem(STORAGE_KEYS.notes, JSON.stringify(snap.confidentialNotes));
+            break;
+          case STORAGE_KEYS.holidays:
+            localStorage.setItem(STORAGE_KEYS.holidays, JSON.stringify(snap.holidayDates));
             break;
         }
       }
@@ -527,6 +543,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     if (!didMountStorageRef.current) return;
     scheduleStoragePersist(STORAGE_KEYS.notes);
   }, [confidentialNotes, scheduleStoragePersist]);
+
+  useEffect(() => {
+    if (!didMountStorageRef.current) return;
+    scheduleStoragePersist(STORAGE_KEYS.holidays);
+  }, [holidayDates, scheduleStoragePersist]);
 
   useEffect(() => {
     localStorage.setItem(STORAGE_KEYS.cloudSync, JSON.stringify(cloudSync));
@@ -652,6 +673,22 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         )
       ) {
         setConfidentialNotes(nextNotes);
+      }
+    }
+    if (Array.isArray(data.holidayDates)) {
+      const nextHolidays = normalizeHolidayDatesList(data.holidayDates);
+      const hdFields = ['dateUTC', 'reason'];
+      if (
+        getSimpleCollectionSignature(
+          nextHolidays as unknown as Record<string, unknown>[],
+          hdFields
+        ) !==
+        getSimpleCollectionSignature(
+          current.holidayDates as unknown as Record<string, unknown>[],
+          hdFields
+        )
+      ) {
+        setHolidayDates(nextHolidays);
       }
     }
   }, []);
@@ -1827,6 +1864,49 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     [markLocalEdit]
   );
 
+  const toggleHolidayDate = useCallback(
+    (dateUTC: string, reason?: string): boolean => {
+      const cleanDate = dateUTC.trim();
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(cleanDate)) return false;
+      const cu = latestStateRef.current.currentUser;
+      const existing = latestStateRef.current.holidayDates.some((h) => h.dateUTC === cleanDate);
+      if (existing) {
+        setHolidayDates((prev) => prev.filter((h) => h.dateUTC !== cleanDate));
+        markLocalEdit();
+        pushToast(`تم إلغاء الإجازة ليوم ${cleanDate}`, 'info');
+        return false;
+      }
+      const cleanReason = reason?.trim() || undefined;
+      const entry: HolidayDate = {
+        dateUTC: cleanDate,
+        ...(cleanReason ? { reason: cleanReason } : {}),
+        ...(cu?.fullName ? { markedByName: cu.fullName } : {}),
+        createdAtUTC: new Date().toISOString(),
+      };
+      setHolidayDates((prev) =>
+        [entry, ...prev.filter((h) => h.dateUTC !== cleanDate)].sort((a, b) =>
+          b.dateUTC.localeCompare(a.dateUTC)
+        )
+      );
+      markLocalEdit();
+      pushToast(`تم تحديد يوم ${cleanDate} كإجازة واستثناؤه من حسابات الغياب`, 'success');
+      return true;
+    },
+    [markLocalEdit, pushToast]
+  );
+
+  const removeHolidayDate = useCallback(
+    (dateUTC: string) => {
+      const cleanDate = dateUTC.trim();
+      const exists = latestStateRef.current.holidayDates.some((h) => h.dateUTC === cleanDate);
+      if (!exists) return;
+      setHolidayDates((prev) => prev.filter((h) => h.dateUTC !== cleanDate));
+      markLocalEdit();
+      pushToast(`تم إلغاء الإجازة ليوم ${cleanDate}`, 'info');
+    },
+    [markLocalEdit, pushToast]
+  );
+
   const updateCloudSync = useCallback((cfg: Partial<CloudSyncConfig>) => {
     setCloudSync((prev) => ({ ...prev, ...cfg }));
   }, []);
@@ -1841,6 +1921,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     visitHistory,
     visitationMode,
     confidentialNotes,
+    holidayDates,
   });
   latestPayloadRef.current = {
     users,
@@ -1851,6 +1932,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     visitHistory,
     visitationMode,
     confidentialNotes,
+    holidayDates,
   };
 
   const latestStateRef = useRef({
@@ -1862,6 +1944,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     visitHistory,
     visitationMode,
     confidentialNotes,
+    holidayDates,
     currentUser,
     currentUserId,
     cloudSync,
@@ -1875,6 +1958,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     visitHistory,
     visitationMode,
     confidentialNotes,
+    holidayDates,
     currentUser,
     currentUserId,
     cloudSync,
@@ -1949,6 +2033,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           visitHistory: snap.visitHistory,
           visitationMode: snap.visitationMode,
           confidentialNotes: snap.confidentialNotes,
+          holidayDates: snap.holidayDates,
         };
         const res = await fetch(url, {
           method: 'POST',
@@ -2328,6 +2413,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       quickManualCheckIn,
       deleteAttendanceRecord,
       importAttendanceHits,
+      holidayDates,
+      toggleHolidayDate,
+      removeHolidayDate,
       visitationMode,
       setVisitationMode,
       visitationAssignments,
@@ -2374,6 +2462,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       quickManualCheckIn,
       deleteAttendanceRecord,
       importAttendanceHits,
+      holidayDates,
+      toggleHolidayDate,
+      removeHolidayDate,
       visitationMode,
       setVisitationMode,
       visitationAssignments,

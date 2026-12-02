@@ -65,6 +65,13 @@ export interface AttendanceRecord {
   recordedByName: string;
 }
 
+export interface HolidayDate {
+  dateUTC: string; // YYYY-MM-DD (Egypt date)
+  reason?: string;
+  markedByName?: string;
+  createdAtUTC?: string;
+}
+
 export type AssignmentPeriodType = 'fixed' | 'open';
 
 export interface VisitationAssignment {

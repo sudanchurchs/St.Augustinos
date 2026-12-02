@@ -13,9 +13,11 @@ import {
   canonicalizePhoneForDuplicate,
   computeAbsenceBucketCounts,
   computeAdaptivePollDelayMs,
+  computeEffectiveAbsenceDays,
   computeTodayAttendanceStats,
   convertAbsenceDurationToDays,
   countActiveServantPermissions,
+  countSkippedHolidaysBetween,
   DEFAULT_CLOUD_WEB_APP_URL,
   evaluateAutoNotificationResponse,
   NEW_MEMBER_WHATSAPP_RECIPIENTS,
@@ -50,6 +52,8 @@ import {
   matchesArabicSearch,
   matchesMemberSearch,
   normalizeArabic,
+  normalizeHolidayDateSet,
+  normalizeHolidayDatesList,
   normalizePasswordForCompare,
   parseAttendanceHtmlDocument,
   parseAttendanceSheetMatrix,
@@ -1448,12 +1452,127 @@ test('buildMembersDataIssuesMap & summarizeMembersDataIssues detect duplicate no
   });
 });
 
+test('Holiday dates are cleanly normalized, deduplicated, and sorted newest-first', () => {
+  const normalized = normalizeHolidayDatesList([
+    '2026-10-20',
+    { dateUTC: '2026-10-27', reason: '  عيد رسمي  ', markedByName: 'admin' },
+    { dateUTC: '2026-10-20', reason: 'إجازة أسبوعية' },
+    'not-a-date',
+    { dateUTC: '' },
+    null,
+  ]);
+  assert.deepEqual(
+    normalized.map((h) => ({ dateUTC: h.dateUTC, reason: h.reason })),
+    [
+      { dateUTC: '2026-10-27', reason: 'عيد رسمي' },
+      { dateUTC: '2026-10-20', reason: 'إجازة أسبوعية' },
+    ]
+  );
 
+  const set = normalizeHolidayDateSet(normalized);
+  assert.equal(set.size, 2);
+  assert.equal(set.has('2026-10-20'), true);
+  assert.equal(set.has('2026-10-27'), true);
+});
 
+test('computeEffectiveAbsenceDays & absence buckets skip marked holiday dates accurately', () => {
+  // Single holiday on 2026-10-20 between last attendance 2026-10-13 and reference 2026-10-27
+  const oneHoliday = [{ dateUTC: '2026-10-20', reason: 'إجازة' }];
+  assert.deepEqual(
+    computeEffectiveAbsenceDays('2026-10-13', '2026-10-27', oneHoliday),
+    { rawDays: 14, skippedHolidays: 1, effectiveDays: 7 }
+  );
 
+  // Holiday ON the reference date (2026-10-20) means member who attended 2026-10-13 is NOT absent
+  assert.deepEqual(
+    computeEffectiveAbsenceDays('2026-10-13', '2026-10-20', oneHoliday),
+    { rawDays: 7, skippedHolidays: 1, effectiveDays: 0 }
+  );
 
+  // Two consecutive holidays (2026-10-20 & 2026-10-27) before reference 2026-11-03 => 21 - 14 = 7 days (1w)
+  const twoHolidays = ['2026-10-20', '2026-10-27'];
+  assert.deepEqual(
+    computeEffectiveAbsenceDays('2026-10-13', '2026-11-03', twoHolidays),
+    { rawDays: 21, skippedHolidays: 2, effectiveDays: 7 }
+  );
 
+  // Earlier holiday (before last attendance) and future holiday (after reference) must be ignored
+  const boundaryHolidays = normalizeHolidayDateSet(['2026-10-06', '2026-10-13', '2026-11-10']);
+  assert.equal(countSkippedHolidaysBetween('2026-10-13', '2026-10-27', boundaryHolidays), 0);
+  assert.deepEqual(
+    computeEffectiveAbsenceDays('2026-10-13', '2026-10-27', boundaryHolidays),
+    { rawDays: 14, skippedHolidays: 0, effectiveDays: 14 }
+  );
 
+  // Full bucket & filter verification across 4 members:
+  // m1: last attended 2026-10-13 (raw 14d -> with 2026-10-20 holiday => 7d = 1w)
+  // m2: attended 2026-10-27 (0d -> not absent)
+  // m3: last attended 2026-09-29 (raw 28d -> with 2026-10-20 holiday => 21d = 3w)
+  // m4: never attended (remains in never_attended)
+  const recs: AttendanceRecord[] = [
+    { id: 'h1', memberId: '1', dateUTC: '2026-10-13', timestampUTC: '2026-10-13T17:00:00Z', recordedById: 'a1', recordedByName: 'admin' },
+    { id: 'h2', memberId: '2', dateUTC: '2026-10-27', timestampUTC: '2026-10-27T17:00:00Z', recordedById: 'a1', recordedByName: 'admin' },
+    { id: 'h3', memberId: '3', dateUTC: '2026-09-29', timestampUTC: '2026-09-29T17:00:00Z', recordedById: 'a1', recordedByName: 'admin' },
+  ];
+  const ref = '2026-10-27';
+  const summaryMap = buildAttendanceSummaryMap(recs);
 
+  // Without holiday: m1 is 2w, m3 is 1m, m4 is never_attended
+  assert.deepEqual(computeAbsenceBucketCounts(members, recs, ref, summaryMap, []), {
+    '1w': 0,
+    '2w': 1,
+    '3w': 0,
+    '1m': 1,
+    '2m': 0,
+    never_attended: 1,
+  });
 
+  // With 2026-10-20 holiday: m1 moves to 1w, m3 moves to 3w, m4 remains never_attended
+  assert.deepEqual(computeAbsenceBucketCounts(members, recs, ref, summaryMap, oneHoliday), {
+    '1w': 1,
+    '2w': 0,
+    '3w': 1,
+    '1m': 0,
+    '2m': 0,
+    never_attended: 1,
+  });
 
+  const oneWeekRows = filterMembersByExactAbsenceBucket(
+    members,
+    recs,
+    { mode: '1w' },
+    ref,
+    summaryMap,
+    oneHoliday
+  );
+  assert.equal(oneWeekRows.length, 1);
+  assert.equal(oneWeekRows[0].member.id, '1');
+  assert.equal(oneWeekRows[0].daysAbsent, 7);
+  assert.equal(oneWeekRows[0].weeksAbsent, 1);
+  assert.equal(oneWeekRows[0].skippedHolidaysCount, 1);
+
+  assert.equal(
+    filterMembersByExactAbsenceBucket(members, recs, { mode: '2w' }, ref, summaryMap, oneHoliday).length,
+    0
+  );
+
+  // getDaysSinceLastAttendance & filterMembersByAbsenceDuration also respect holidayDates
+  assert.equal(getDaysSinceLastAttendance('1', recs, ref), 14);
+  assert.equal(getDaysSinceLastAttendance('1', recs, ref, oneHoliday), 7);
+  assert.deepEqual(
+    filterMembersByAbsenceDuration(members, recs, 14, ref, summaryMap, oneHoliday).map((r) => r.member.id),
+    ['3']
+  );
+
+  // Cloud snapshot signature changes whenever holidayDates changes
+  const baseSnap = { users, members, attendanceRecords: recs, holidayDates: [] };
+  const withHolSnap = { users, members, attendanceRecords: recs, holidayDates: oneHoliday };
+  const editedReasonSnap = {
+    users,
+    members,
+    attendanceRecords: recs,
+    holidayDates: [{ dateUTC: '2026-10-20', reason: 'رحلة الأسرة' }],
+  };
+  assert.notEqual(getCloudSnapshotSignature(baseSnap), getCloudSnapshotSignature(withHolSnap));
+  assert.notEqual(getCloudSnapshotSignature(withHolSnap), getCloudSnapshotSignature(editedReasonSnap));
+});
