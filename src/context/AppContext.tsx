@@ -14,6 +14,7 @@ import type {
   Gender,
   HolidayDate,
   Member,
+  SpecialDurationUnit,
   SpecialVisitationAssignment,
   TabId,
   ThemeMode,
@@ -24,6 +25,7 @@ import type {
   VisitLog,
 } from '../types/app';
 import {
+  addMembersToSpecialAssignment,
   autoDistributeVisitation,
   buildCacheBustedCloudUrl,
   buildNewMemberWhatsAppNotification,
@@ -50,6 +52,8 @@ import {
   normalizeImportedGender,
   normalizePasswordForCompare,
   type ParsedAttendanceHit,
+  removeMemberFromSpecialAssignment,
+  resetSpecialAssignmentsForNewCycle,
   resetVisitationCycle,
   resolveInitialCloudSyncConfig,
   safeParseJson,
@@ -69,7 +73,7 @@ function getSpecialAssignmentsSignature(list: SpecialVisitationAssignment[]): st
   let out = `${list.length}:`;
   for (let i = 0; i < list.length; i++) {
     const a = list[i];
-    out += `${a.id}|${a.servantName}|${a.durationDays}|${a.startDate}|${a.members.length}:`;
+    out += `${a.id}|${a.servantName}|${a.durationDays}|${a.isOpenEnded ? 1 : 0}|${a.durationAmount ?? ''}|${a.durationUnit ?? ''}|${a.isPinned ? 1 : 0}|${a.startDate}|${a.members.length}:`;
     for (let j = 0; j < a.members.length; j++) {
       const m = a.members[j];
       out += `${m.memberId}:${m.isVisited ? 1 : 0}:${m.visitTimestampUTC ?? ''},`;
@@ -171,8 +175,27 @@ interface AppContextValue {
     gender: Gender;
     count: number;
     durationDays: number;
+    isOpenEnded?: boolean;
+    durationAmount?: number;
+    durationUnit?: SpecialDurationUnit;
+    isPinned?: boolean;
     manualMemberIds?: string[];
   }) => number;
+  appendMembersToSpecialAssignment: (
+    assignmentId: string,
+    params: { manualMemberIds?: string[]; randomCount?: number }
+  ) => number;
+  removeMemberFromSpecialAssignmentById: (assignmentId: string, memberId: string) => void;
+  toggleSpecialAssignmentPinned: (assignmentId: string) => void;
+  updateSpecialAssignmentDuration: (
+    assignmentId: string,
+    params: {
+      isOpenEnded: boolean;
+      durationDays: number;
+      durationAmount?: number;
+      durationUnit?: SpecialDurationUnit;
+    }
+  ) => void;
   toggleSpecialMemberVisit: (assignmentId: string, memberId: string) => void;
   deleteSpecialAssignment: (assignmentId: string) => void;
   markMemberVisited: (memberId: string, assignmentId?: string) => void;
@@ -1601,6 +1624,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       gender: Gender;
       count: number;
       durationDays: number;
+      isOpenEnded?: boolean;
+      durationAmount?: number;
+      durationUnit?: SpecialDurationUnit;
+      isPinned?: boolean;
       manualMemberIds?: string[];
     }): number => {
       const cleanServantName = params.servantName.trim();
@@ -1616,22 +1643,70 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         (params.servantId ? currentUsers.find((u) => u.id === params.servantId) : undefined) ??
         currentUsers.find((u) => normalizeArabic(u.fullName) === normalizeArabic(cleanServantName));
 
+      const resolvedName = matchedUser?.fullName ?? cleanServantName;
+      const resolvedNorm = normalizeArabic(resolvedName);
+      const isOpenEnded = Boolean(params.isOpenEnded) || params.durationDays <= 0;
+      const safeDurationDays = isOpenEnded ? 0 : Math.max(1, Math.floor(params.durationDays));
+
+      // If pinning for a servant who already has a pinned assignment in the same sector,
+      // merge the newly picked members directly into that pinned list without duplicates.
+      const existingPinned = params.isPinned
+        ? currentSp.find(
+            (a) =>
+              a.isPinned &&
+              a.gender === params.gender &&
+              ((matchedUser && a.servantId === matchedUser.id) ||
+                normalizeArabic(a.servantName) === resolvedNorm)
+          )
+        : undefined;
+
+      const excludeIds = existingPinned
+        ? existingPinned.members.map((m) => m.memberId)
+        : undefined;
+
       const selected = selectMembersForSpecialAssignment({
         members: currentMembers,
         existingSpecialAssignments: currentSp,
         gender: params.gender,
         count: Math.max(1, params.count),
         manualMemberIds: params.manualMemberIds,
+        excludeMemberIds: excludeIds,
       });
 
       if (selected.length === 0) {
         pushToast(
-          `لا يوجد مخدومون غير مفتقدين متاحون في قطاع ${
-            params.gender === 'male' ? 'الشباب' : 'الشابات'
-          }`,
+          existingPinned
+            ? `جميع المخدومين المختارين مثبتون بالفعل مع الخادم ${existingPinned.servantName} أو لا يوجد مخدومون متاحون`
+            : `لا يوجد مخدومون غير مفتقدين متاحون في قطاع ${
+                params.gender === 'male' ? 'الشباب' : 'الشابات'
+              }`,
           'warning'
         );
         return 0;
+      }
+
+      if (existingPinned) {
+        const { updated, addedCount } = addMembersToSpecialAssignment(existingPinned, selected);
+        if (addedCount === 0) {
+          pushToast('المخدومون المختارون مضافون بالفعل في هذه القائمة المثبتة', 'info');
+          return 0;
+        }
+        const merged: SpecialVisitationAssignment = {
+          ...updated,
+          isOpenEnded,
+          durationDays: safeDurationDays,
+          durationAmount: isOpenEnded ? undefined : params.durationAmount,
+          durationUnit: isOpenEnded ? undefined : params.durationUnit,
+        };
+        setSpecialAssignments((prev) =>
+          prev.map((a) => (a.id === existingPinned.id ? merged : a))
+        );
+        markLocalEdit();
+        pushToast(
+          `تمت إضافة ${addedCount} مخدومين إلى القائمة المثبتة للخادم ${existingPinned.servantName} بنجاح ✅`,
+          'success'
+        );
+        return addedCount;
       }
 
       const nowDate = new Date();
@@ -1639,10 +1714,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       const newAssignment: SpecialVisitationAssignment = {
         id: `sp-asg-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
         servantId: matchedUser?.id,
-        servantName: matchedUser?.fullName ?? cleanServantName,
+        servantName: resolvedName,
         gender: params.gender,
         assignedCount: selected.length,
-        durationDays: Math.max(1, params.durationDays),
+        durationDays: safeDurationDays,
+        isOpenEnded,
+        durationAmount: isOpenEnded ? undefined : params.durationAmount,
+        durationUnit: isOpenEnded ? undefined : params.durationUnit,
+        isPinned: Boolean(params.isPinned),
         startDate: getCurrentEgyptDate(nowDate),
         createdAtUTC: nowISO,
         members: selected.map((m) => ({
@@ -1656,10 +1735,130 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       setSpecialAssignments((prev) => [newAssignment, ...prev]);
       markLocalEdit();
       pushToast(
-        `تم توليد تكليف الافتقاد الخاص للخادم ${newAssignment.servantName} (${selected.length} مخدومين) بنجاح ✅`,
+        params.isPinned
+          ? `تم تثبيت ${selected.length} مخدومين مع الخادم ${newAssignment.servantName} بنجاح ✅`
+          : `تم توليد تكليف الافتقاد الخاص للخادم ${newAssignment.servantName} (${selected.length} مخدومين) بنجاح ✅`,
         'success'
       );
       return selected.length;
+    },
+    [markLocalEdit, pushToast]
+  );
+
+  const appendMembersToSpecialAssignment = useCallback(
+    (
+      assignmentId: string,
+      params: { manualMemberIds?: string[]; randomCount?: number }
+    ): number => {
+      const { members: currentMembers, specialAssignments: currentSp } = latestStateRef.current;
+      const target = currentSp.find((a) => a.id === assignmentId);
+      if (!target) return 0;
+
+      const existingIds = target.members.map((m) => m.memberId);
+      const selected = selectMembersForSpecialAssignment({
+        members: currentMembers,
+        existingSpecialAssignments: currentSp,
+        gender: target.gender,
+        count: Math.max(1, params.randomCount ?? params.manualMemberIds?.length ?? 1),
+        manualMemberIds: params.manualMemberIds,
+        excludeMemberIds: existingIds,
+      });
+
+      if (selected.length === 0) {
+        pushToast('لا يوجد مخدومون جدد متاحون للإضافة في هذا القطاع', 'warning');
+        return 0;
+      }
+
+      const { updated, addedCount } = addMembersToSpecialAssignment(target, selected);
+      if (addedCount === 0) {
+        pushToast('المخدومون المختارون موجودون بالفعل في قائمة هذا الخادم', 'info');
+        return 0;
+      }
+
+      setSpecialAssignments((prev) => prev.map((a) => (a.id === assignmentId ? updated : a)));
+      markLocalEdit();
+      pushToast(
+        `تمت إضافة ${addedCount} مخدومين إلى قائمة الخادم ${target.servantName} بنجاح ✅`,
+        'success'
+      );
+      return addedCount;
+    },
+    [markLocalEdit, pushToast]
+  );
+
+  const removeMemberFromSpecialAssignmentById = useCallback(
+    (assignmentId: string, memberId: string) => {
+      const target = latestStateRef.current.specialAssignments.find((a) => a.id === assignmentId);
+      if (!target) return;
+      const memberItem = target.members.find((m) => m.memberId === memberId);
+      const next = removeMemberFromSpecialAssignment(target, memberId);
+      if (next.members.length === 0) {
+        setSpecialAssignments((prev) => prev.filter((a) => a.id !== assignmentId));
+      } else {
+        setSpecialAssignments((prev) => prev.map((a) => (a.id === assignmentId ? next : a)));
+      }
+      markLocalEdit();
+      pushToast(
+        `تمت إزالة ${memberItem?.memberName ?? 'المخدوم'} من قائمة الخادم ${target.servantName}`,
+        'info'
+      );
+    },
+    [markLocalEdit, pushToast]
+  );
+
+  const toggleSpecialAssignmentPinned = useCallback(
+    (assignmentId: string) => {
+      const target = latestStateRef.current.specialAssignments.find((a) => a.id === assignmentId);
+      if (!target) return;
+      const nextPinned = !target.isPinned;
+      setSpecialAssignments((prev) =>
+        prev.map((a) => (a.id === assignmentId ? { ...a, isPinned: nextPinned } : a))
+      );
+      markLocalEdit();
+      pushToast(
+        nextPinned
+          ? `تم تثبيت المخدومين مع الخادم ${target.servantName} بنجاح 📌`
+          : `تم إلغاء تثبيت قائمة الخادم ${target.servantName}`,
+        nextPinned ? 'success' : 'info'
+      );
+    },
+    [markLocalEdit, pushToast]
+  );
+
+  const updateSpecialAssignmentDuration = useCallback(
+    (
+      assignmentId: string,
+      params: {
+        isOpenEnded: boolean;
+        durationDays: number;
+        durationAmount?: number;
+        durationUnit?: SpecialDurationUnit;
+      }
+    ) => {
+      const target = latestStateRef.current.specialAssignments.find((a) => a.id === assignmentId);
+      if (!target) return;
+      const isOpenEnded = Boolean(params.isOpenEnded) || params.durationDays <= 0;
+      const safeDurationDays = isOpenEnded ? 0 : Math.max(1, Math.floor(params.durationDays));
+      setSpecialAssignments((prev) =>
+        prev.map((a) =>
+          a.id === assignmentId
+            ? {
+                ...a,
+                isOpenEnded,
+                durationDays: safeDurationDays,
+                durationAmount: isOpenEnded ? undefined : params.durationAmount,
+                durationUnit: isOpenEnded ? undefined : params.durationUnit,
+              }
+            : a
+        )
+      );
+      markLocalEdit();
+      pushToast(
+        isOpenEnded
+          ? `تم تحويل مدة تكليف الخادم ${target.servantName} إلى مدة مفتوحة (لا نهائية)`
+          : `تم تحديث مدة تكليف الخادم ${target.servantName} بنجاح ✅`,
+        'success'
+      );
     },
     [markLocalEdit, pushToast]
   );
@@ -1825,11 +2024,18 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   );
 
   const startNewVisitationCycle = useCallback(() => {
+    const pinnedCount = latestStateRef.current.specialAssignments.filter((a) => a.isPinned).length;
+    const todayEgypt = getCurrentEgyptDate();
     setMembers((prev) => resetVisitationCycle(prev));
     setVisitationAssignments([]);
-    setSpecialAssignments([]);
+    setSpecialAssignments((prev) => resetSpecialAssignmentsForNewCycle(prev, todayEgypt));
     markLocalEdit();
-    pushToast('تم بدء دورة افتقاد جديدة وإعادة تعيين جميع الحالات والتكليفات بنجاح', 'success');
+    pushToast(
+      pinnedCount > 0
+        ? `تم بدء دورة افتقاد جديدة مع الإبقاء على ${pinnedCount} قائمة مثبتة للخدام كما هي ✅`
+        : 'تم بدء دورة افتقاد جديدة وإعادة تعيين جميع الحالات والتكليفات بنجاح',
+      'success'
+    );
   }, [markLocalEdit, pushToast]);
 
   const submitConfidentialNote = useCallback(
@@ -2425,6 +2631,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       runManualAssignment,
       toggleGeneralVisit,
       createSpecialAssignment,
+      appendMembersToSpecialAssignment,
+      removeMemberFromSpecialAssignmentById,
+      toggleSpecialAssignmentPinned,
+      updateSpecialAssignmentDuration,
       toggleSpecialMemberVisit,
       deleteSpecialAssignment,
       markMemberVisited,
@@ -2474,6 +2684,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       runManualAssignment,
       toggleGeneralVisit,
       createSpecialAssignment,
+      appendMembersToSpecialAssignment,
+      removeMemberFromSpecialAssignmentById,
+      toggleSpecialAssignmentPinned,
+      updateSpecialAssignmentDuration,
       toggleSpecialMemberVisit,
       deleteSpecialAssignment,
       markMemberVisited,

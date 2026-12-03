@@ -4,30 +4,38 @@ import {
   CheckCircle2,
   ChevronDown,
   Clock,
+  Infinity as InfinityIcon,
   MessageSquareText,
   Phone,
+  Pin,
+  PinOff,
   RefreshCw,
   Search,
   Send,
   ShieldCheck,
   Trash2,
   UserCheck,
+  UserPlus,
   Users,
   X,
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import { useProgressiveSlice } from '../hooks/useProgressiveSlice';
-import type { Gender, UserAccount } from '../types/app';
+import type { Gender, SpecialDurationUnit, UserAccount } from '../types/app';
 import {
   buildAttendanceSummaryMap,
+  buildPinnedServantByMemberMap,
   buildWhatsAppUrl,
+  convertSpecialDurationToDays,
   filterServantsForCombobox,
+  formatSpecialDurationLabel,
   formatTimeFromUTC,
   getApprovedUsers,
   getVisibleMembersForUser,
   matchesMemberSearch,
   normalizeArabic,
   sortMembersUnvisitedFirst,
+  SPECIAL_DURATION_UNIT_LABELS,
 } from '../utils/augustineLogic';
 import { WhatsAppIcon } from './WhatsAppIcon';
 
@@ -42,6 +50,10 @@ export const VisitationView: React.FC = () => {
     specialAssignments,
     toggleGeneralVisit,
     createSpecialAssignment,
+    appendMembersToSpecialAssignment,
+    removeMemberFromSpecialAssignmentById,
+    toggleSpecialAssignmentPinned,
+    updateSpecialAssignmentDuration,
     toggleSpecialMemberVisit,
     deleteSpecialAssignment,
     startNewVisitationCycle,
@@ -63,12 +75,28 @@ export const VisitationView: React.FC = () => {
   const servantComboboxRef = useRef<HTMLDivElement | null>(null);
   const [specialGender, setSpecialGender] = useState<Gender>('male');
   const [countInput, setCountInput] = useState('5');
-  const [durationInput, setDurationInput] = useState('7');
-  const [customDurationDays, setCustomDurationDays] = useState('10');
+  const [durationInput, setDurationInput] = useState<'open' | '7' | '14' | '30' | 'custom'>('7');
+  const [customDurationAmount, setCustomDurationAmount] = useState('2');
+  const [customDurationUnit, setCustomDurationUnit] = useState<SpecialDurationUnit>('week');
+  const [pinAssignment, setPinAssignment] = useState(false);
   const [useManualPick, setUseManualPick] = useState(false);
   const [manualSelectedIds, setManualSelectedIds] = useState<string[]>([]);
   const [manualSearch, setManualSearch] = useState('');
   const deferredManualSearch = useDeferredValue(manualSearch);
+
+  // Inline "Add more members" panel per assignment card (Admin only)
+  const [addingAssignmentId, setAddingAssignmentId] = useState<string | null>(null);
+  const [addMode, setAddMode] = useState<'manual' | 'random'>('manual');
+  const [addSearch, setAddSearch] = useState('');
+  const deferredAddSearch = useDeferredValue(addSearch);
+  const [addSelectedIds, setAddSelectedIds] = useState<string[]>([]);
+  const [addRandomCount, setAddRandomCount] = useState('3');
+
+  // Inline "Edit duration" panel per assignment card (Admin only)
+  const [editingDurationId, setEditingDurationId] = useState<string | null>(null);
+  const [editDurationMode, setEditDurationMode] = useState<'open' | 'custom'>('open');
+  const [editDurationAmount, setEditDurationAmount] = useState('1');
+  const [editDurationUnit, setEditDurationUnit] = useState<SpecialDurationUnit>('week');
 
   // Reset cycle modal
   const [confirmResetCycle, setConfirmResetCycle] = useState(false);
@@ -158,15 +186,44 @@ export const VisitationView: React.FC = () => {
     );
   }, [specialAssignments, isAdmin, currentUser]);
 
-  // Manual pick pool for Special Assignment
+  const pinnedServantByMemberMap = useMemo(
+    () => buildPinnedServantByMemberMap(specialAssignments),
+    [specialAssignments]
+  );
+
+  // Check if the currently typed/selected servant in the top form already has a pinned assignment
+  const existingPinnedForFormServant = useMemo(() => {
+    const clean = servantNameInput.trim();
+    if (!clean) return null;
+    const norm = normalizeArabic(clean);
+    return (
+      specialAssignments.find(
+        (a) =>
+          a.isPinned &&
+          a.gender === specialGender &&
+          ((selectedServantId && a.servantId === selectedServantId) ||
+            normalizeArabic(a.servantName) === norm)
+      ) ?? null
+    );
+  }, [specialAssignments, servantNameInput, selectedServantId, specialGender]);
+
+  // Manual pick pool for Special Assignment:
+  // When pinning, allow choosing ANY same-gender member (even if already visited this cycle),
+  // excluding only members already inside this servant's existing pinned list.
   const manualEligibleMembers = useMemo(() => {
+    const alreadyInTargetPinned = new Set(
+      pinAssignment && existingPinnedForFormServant
+        ? existingPinnedForFormServant.members.map((m) => m.memberId)
+        : []
+    );
     return members.filter(
       (m) =>
         m.gender === specialGender &&
-        !m.isVisited &&
+        (pinAssignment || !m.isVisited) &&
+        !alreadyInTargetPinned.has(m.id) &&
         matchesMemberSearch(m, deferredManualSearch)
     );
-  }, [members, specialGender, deferredManualSearch]);
+  }, [members, specialGender, pinAssignment, existingPinnedForFormServant, deferredManualSearch]);
 
   if (!currentUser) return null;
 
@@ -213,10 +270,32 @@ export const VisitationView: React.FC = () => {
       return;
     }
 
-    const effectiveDuration =
-      durationInput === 'custom'
-        ? Math.max(1, Number(customDurationDays) || 7)
-        : Math.max(1, Number(durationInput) || 7);
+    let isOpenEnded = false;
+    let effectiveDuration = 7;
+    let durationAmount: number | undefined;
+    let durationUnit: SpecialDurationUnit | undefined;
+
+    if (durationInput === 'open') {
+      isOpenEnded = true;
+      effectiveDuration = 0;
+    } else if (durationInput === 'custom') {
+      const parsedAmount = Math.max(1, Math.floor(Number(customDurationAmount) || 1));
+      durationAmount = parsedAmount;
+      durationUnit = customDurationUnit;
+      effectiveDuration = convertSpecialDurationToDays(parsedAmount, customDurationUnit);
+    } else if (durationInput === '7') {
+      durationAmount = 1;
+      durationUnit = 'week';
+      effectiveDuration = 7;
+    } else if (durationInput === '14') {
+      durationAmount = 2;
+      durationUnit = 'week';
+      effectiveDuration = 14;
+    } else if (durationInput === '30') {
+      durationAmount = 1;
+      durationUnit = 'month';
+      effectiveDuration = 30;
+    }
 
     const matchedServant =
       approvedRegisteredServants.find((s) => s.id === selectedServantId) ||
@@ -239,6 +318,10 @@ export const VisitationView: React.FC = () => {
       gender: specialGender,
       count: effectiveCount,
       durationDays: effectiveDuration,
+      isOpenEnded,
+      durationAmount,
+      durationUnit,
+      isPinned: pinAssignment,
       manualMemberIds: useManualPick ? manualSelectedIds : undefined,
     });
 
@@ -250,7 +333,57 @@ export const VisitationView: React.FC = () => {
       setCountInput('5');
       setManualSelectedIds([]);
       setUseManualPick(false);
+      setPinAssignment(false);
     }
+  };
+
+  const openEditDurationForCard = (assignment: (typeof specialAssignments)[number]) => {
+    if (editingDurationId === assignment.id) {
+      setEditingDurationId(null);
+      return;
+    }
+    setAddingAssignmentId(null);
+    setEditingDurationId(assignment.id);
+    if (assignment.isOpenEnded || !assignment.durationDays || assignment.durationDays <= 0) {
+      setEditDurationMode('open');
+      setEditDurationAmount('1');
+      setEditDurationUnit('week');
+    } else {
+      setEditDurationMode('custom');
+      setEditDurationAmount(String(assignment.durationAmount ?? assignment.durationDays));
+      setEditDurationUnit(assignment.durationUnit ?? 'day');
+    }
+  };
+
+  const handleSaveCardDuration = (assignmentId: string) => {
+    if (editDurationMode === 'open') {
+      updateSpecialAssignmentDuration(assignmentId, {
+        isOpenEnded: true,
+        durationDays: 0,
+      });
+    } else {
+      const amt = Math.max(1, Math.floor(Number(editDurationAmount) || 1));
+      updateSpecialAssignmentDuration(assignmentId, {
+        isOpenEnded: false,
+        durationDays: convertSpecialDurationToDays(amt, editDurationUnit),
+        durationAmount: amt,
+        durationUnit: editDurationUnit,
+      });
+    }
+    setEditingDurationId(null);
+  };
+
+  const openAddMembersForCard = (assignmentId: string) => {
+    if (addingAssignmentId === assignmentId) {
+      setAddingAssignmentId(null);
+      return;
+    }
+    setEditingDurationId(null);
+    setAddingAssignmentId(assignmentId);
+    setAddMode('manual');
+    setAddSearch('');
+    setAddSelectedIds([]);
+    setAddRandomCount('3');
   };
 
   const handleSubmitVisitationNote = (memberId: string) => {
@@ -474,6 +607,17 @@ export const VisitationView: React.FC = () => {
                             >
                               {member.gender === 'male' ? 'شباب' : 'شابات'}
                             </span>
+                            {pinnedServantByMemberMap.has(member.id) && (
+                              <span
+                                data-testid={`general-pinned-badge-${member.id}`}
+                                className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-bold bg-violet-100 text-violet-900 dark:bg-violet-950/70 dark:text-violet-200 border border-violet-200 dark:border-violet-800"
+                              >
+                                <Pin className="w-2.5 h-2.5 shrink-0" aria-hidden="true" />
+                                <span>
+                                  مثبّت مع: {pinnedServantByMemberMap.get(member.id)?.servantName}
+                                </span>
+                              </span>
+                            )}
                           </div>
                           <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
                             هاتف:{' '}
@@ -823,30 +967,105 @@ export const VisitationView: React.FC = () => {
                   >
                     مدة التكليف
                   </label>
-                  <div className="flex items-center gap-2">
-                    <select
-                      id="special-duration"
-                      value={durationInput}
-                      onChange={(e) => setDurationInput(e.target.value)}
-                      className="flex-1 px-3 py-2 rounded-xl border border-indigo-200 dark:border-slate-700 text-sm bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 font-medium shadow-2xs"
-                    >
-                      <option value="7">مدة 7 أيام</option>
-                      <option value="14">مدة 14 يوم</option>
-                      <option value="30">مدة 30 يوم</option>
-                      <option value="custom">مدة مخصصة...</option>
-                    </select>
-                    {durationInput === 'custom' && (
-                      <input
-                        type="number"
-                        min={1}
-                        aria-label="عدد أيام التكليف المخصصة"
-                        value={customDurationDays}
-                        onChange={(e) => setCustomDurationDays(e.target.value)}
-                        className="w-20 px-2.5 py-2 rounded-xl border border-indigo-200 dark:border-slate-700 text-sm font-mono text-center bg-white dark:bg-slate-950"
-                      />
-                    )}
-                  </div>
+                  <select
+                    id="special-duration"
+                    value={durationInput}
+                    onChange={(e) =>
+                      setDurationInput(
+                        e.target.value as 'open' | '7' | '14' | '30' | 'custom'
+                      )
+                    }
+                    className="w-full px-3 py-2 rounded-xl border border-indigo-200 dark:border-slate-700 text-sm bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 font-medium shadow-2xs"
+                  >
+                    <option value="open">مدة مفتوحة (لا نهائية)</option>
+                    <option value="7">أسبوع واحد (7 أيام)</option>
+                    <option value="14">أسبوعان (14 يوم)</option>
+                    <option value="30">شهر واحد (30 يوم)</option>
+                    <option value="custom">مدة مخصصة (يوم / أسبوع / شهر)...</option>
+                  </select>
                 </div>
+              </div>
+
+              {/* Custom Duration Row: Amount + Day/Week/Month Unit */}
+              {durationInput === 'custom' && (
+                <div
+                  data-testid="custom-duration-controls"
+                  className="bg-white dark:bg-slate-950 p-3.5 rounded-xl border border-indigo-200/80 dark:border-slate-800 flex flex-wrap items-center gap-3"
+                >
+                  <label
+                    htmlFor="special-custom-amount"
+                    className="text-xs font-bold text-indigo-950 dark:text-indigo-200"
+                  >
+                    حدد المدة المخصصة:
+                  </label>
+                  <input
+                    id="special-custom-amount"
+                    type="number"
+                    min={1}
+                    aria-label="قيمة المدة المخصصة"
+                    value={customDurationAmount}
+                    onChange={(e) => setCustomDurationAmount(e.target.value)}
+                    className="w-24 px-3 py-1.5 rounded-xl border border-indigo-200 dark:border-slate-700 text-sm font-mono font-bold text-center bg-[#FCF9F2] dark:bg-slate-900 text-[#0E2A47] dark:text-white"
+                  />
+                  <select
+                    id="special-custom-unit"
+                    aria-label="وحدة المدة المخصصة"
+                    value={customDurationUnit}
+                    onChange={(e) => setCustomDurationUnit(e.target.value as SpecialDurationUnit)}
+                    className="px-3 py-1.5 rounded-xl border border-indigo-200 dark:border-slate-700 text-xs font-bold bg-[#FCF9F2] dark:bg-slate-900 text-[#0E2A47] dark:text-white"
+                  >
+                    {(Object.keys(SPECIAL_DURATION_UNIT_LABELS) as SpecialDurationUnit[]).map(
+                      (unit) => (
+                        <option key={unit} value={unit}>
+                          {SPECIAL_DURATION_UNIT_LABELS[unit]}
+                        </option>
+                      )
+                    )}
+                  </select>
+                  <span className="text-xs font-semibold text-indigo-700 dark:text-indigo-300">
+                    (المعادل:{' '}
+                    <strong className="font-mono">
+                      {convertSpecialDurationToDays(
+                        Number(customDurationAmount) || 1,
+                        customDurationUnit
+                      )}
+                    </strong>{' '}
+                    يوم)
+                  </span>
+                </div>
+              )}
+
+              {/* Pin Members to Servant Option */}
+              <div className="bg-white/90 dark:bg-slate-950/80 p-3.5 rounded-xl border border-violet-200/90 dark:border-violet-900/60 space-y-2">
+                <label className="flex items-start gap-2.5 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    data-testid="pin-assignment-checkbox"
+                    checked={pinAssignment}
+                    onChange={(e) => {
+                      setPinAssignment(e.target.checked);
+                      setManualSelectedIds([]);
+                    }}
+                    className="mt-0.5 w-4 h-4 rounded border-violet-300 accent-violet-700 cursor-pointer"
+                  />
+                  <div className="space-y-0.5">
+                    <span className="text-xs font-bold text-violet-950 dark:text-violet-200 flex items-center gap-1.5">
+                      <Pin className="w-3.5 h-3.5 text-violet-600 dark:text-violet-400 shrink-0" aria-hidden="true" />
+                      <span>تثبيت هؤلاء المخدومين مع هذا الخادم بشكل دائم</span>
+                    </span>
+                    <p className="text-[11px] text-slate-600 dark:text-slate-400">
+                      عند التثبيت يبقى المخدومون ثابتين مع هذا الخادم حتى عند بدء دورة افتقاد جديدة، ويمكنك لاحقاً إضافة مخدومين زيادة عليهم أو إزالة أي مخدوم من قائمته في أي وقت.
+                    </p>
+                  </div>
+                </label>
+
+                {pinAssignment && existingPinnedForFormServant && (
+                  <p className="text-[11px] font-bold text-violet-800 dark:text-violet-300 bg-violet-50 dark:bg-violet-950/50 border border-violet-200 dark:border-violet-800 rounded-lg px-3 py-1.5">
+                    يوجد بالفعل قائمة مثبتة للخادم «{existingPinnedForFormServant.servantName}» (
+                    <span className="font-mono">{existingPinnedForFormServant.members.length}</span>{' '}
+                    مخدوم) — سيتم إضافة المخدومين الجدد إليها مباشرة مع الحفاظ على المخدومين الحاليين.
+                  </p>
+                )}
               </div>
 
               {/* Optional Manual Picker */}
@@ -868,27 +1087,35 @@ export const VisitationView: React.FC = () => {
                   <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2 max-h-44 overflow-y-auto p-1">
                     {manualEligibleMembers.map((m) => {
                       const checked = manualSelectedIds.includes(m.id);
+                      const pinnedElsewhere = pinnedServantByMemberMap.get(m.id);
                       return (
                         <label
                           key={m.id}
-                          className={`flex items-center gap-2 px-3 py-2 rounded-xl border text-xs font-semibold cursor-pointer transition-colors ${
+                          className={`flex items-center justify-between gap-2 px-3 py-2 rounded-xl border text-xs font-semibold cursor-pointer transition-colors ${
                             checked
                               ? 'bg-indigo-50 dark:bg-indigo-950/60 border-indigo-600 text-indigo-950 dark:text-indigo-200'
                               : 'bg-[#FCF9F2]/50 dark:bg-slate-900 border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-300'
                           }`}
                         >
-                          <input
-                            type="checkbox"
-                            checked={checked}
-                            onChange={() =>
-                              setManualSelectedIds((prev) =>
-                                prev.includes(m.id)
-                                  ? prev.filter((id) => id !== m.id)
-                                  : [...prev, m.id]
-                              )
-                            }
-                          />
-                          <span className="truncate">{m.fullName}</span>
+                          <span className="flex items-center gap-2 min-w-0">
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={() =>
+                                setManualSelectedIds((prev) =>
+                                  prev.includes(m.id)
+                                    ? prev.filter((id) => id !== m.id)
+                                    : [...prev, m.id]
+                                )
+                              }
+                            />
+                            <span className="truncate">{m.fullName}</span>
+                          </span>
+                          {pinnedElsewhere && (
+                            <span className="shrink-0 px-1.5 py-0.5 rounded bg-violet-100 dark:bg-violet-950/60 text-violet-800 dark:text-violet-300 text-[10px] font-bold">
+                              مثبّت: {pinnedElsewhere.servantName.split(' ')[0]}
+                            </span>
+                          )}
                         </label>
                       );
                     })}
@@ -898,9 +1125,17 @@ export const VisitationView: React.FC = () => {
 
               <button
                 type="submit"
-                className="w-full py-2.5 bg-indigo-700 hover:bg-indigo-800 text-white rounded-xl font-bold text-sm transition-colors shadow cursor-pointer"
+                className={`w-full py-2.5 text-white rounded-xl font-bold text-sm transition-colors shadow cursor-pointer ${
+                  pinAssignment
+                    ? 'bg-violet-700 hover:bg-violet-800'
+                    : 'bg-indigo-700 hover:bg-indigo-800'
+                }`}
               >
-                توليد التكليف بالسيستم
+                {pinAssignment
+                  ? existingPinnedForFormServant
+                    ? 'إضافة المخدومين إلى القائمة المثبتة للخادم'
+                    : 'تثبيت المخدومين مع هذا الخادم بالسيستم'
+                  : 'توليد التكليف بالسيستم'}
               </button>
             </form>
           )}
@@ -927,14 +1162,37 @@ export const VisitationView: React.FC = () => {
                   assignment.assignedCount > 0
                     ? Math.round((doneCount / assignment.assignedCount) * 100)
                     : 0;
+                const isOpenDuration =
+                  Boolean(assignment.isOpenEnded) ||
+                  !assignment.durationDays ||
+                  assignment.durationDays <= 0;
+                const durationLabel = formatSpecialDurationLabel(assignment);
+                const isAddingHere = addingAssignmentId === assignment.id;
+                const isEditingDurationHere = editingDurationId === assignment.id;
+
+                const existingIdsInCard = new Set(assignment.members.map((m) => m.memberId));
+                const addableMembers = isAddingHere
+                  ? members.filter(
+                      (m) =>
+                        m.gender === assignment.gender &&
+                        !existingIdsInCard.has(m.id) &&
+                        matchesMemberSearch(m, deferredAddSearch)
+                    )
+                  : [];
 
                 return (
                   <article
                     key={assignment.id}
-                    className="bg-white dark:bg-slate-900 p-5 rounded-2xl shadow-sm border border-indigo-200/80 dark:border-slate-800 space-y-4"
+                    data-testid={`special-assignment-card-${assignment.id}`}
+                    data-pinned={assignment.isPinned ? 'true' : 'false'}
+                    className={`bg-white dark:bg-slate-900 p-5 rounded-2xl shadow-sm border space-y-4 ${
+                      assignment.isPinned
+                        ? 'border-violet-300 dark:border-violet-800'
+                        : 'border-indigo-200/80 dark:border-slate-800'
+                    }`}
                   >
                     <div className="border-b border-slate-100 dark:border-slate-800 pb-3 flex justify-between items-start flex-wrap gap-3">
-                      <div>
+                      <div className="space-y-1">
                         <div className="flex flex-wrap items-center gap-2">
                           <h4 className="font-bold text-indigo-950 dark:text-indigo-200 text-base">
                             الخادم المكلف: {assignment.servantName}
@@ -948,18 +1206,101 @@ export const VisitationView: React.FC = () => {
                           >
                             {assignment.gender === 'male' ? 'شباب' : 'شابات'}
                           </span>
+                          {assignment.isPinned && (
+                            <span
+                              data-testid="pinned-assignment-badge"
+                              className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-bold bg-violet-100 text-violet-900 dark:bg-violet-950/70 dark:text-violet-200 border border-violet-300/80 dark:border-violet-700"
+                            >
+                              <Pin className="w-3 h-3 shrink-0" aria-hidden="true" />
+                              <span>مثبّت مع الخادم</span>
+                            </span>
+                          )}
                         </div>
-                        <p className="text-xs text-slate-500 dark:text-slate-400 mt-1 flex items-center gap-1.5">
-                          <Clock className="w-3.5 h-3.5 text-indigo-500 shrink-0" aria-hidden="true" />
+                        <p className="text-xs text-slate-500 dark:text-slate-400 flex flex-wrap items-center gap-1.5">
+                          {isOpenDuration ? (
+                            <InfinityIcon
+                              className="w-4 h-4 text-violet-600 dark:text-violet-400 shrink-0"
+                              aria-hidden="true"
+                            />
+                          ) : (
+                            <Clock className="w-3.5 h-3.5 text-indigo-500 shrink-0" aria-hidden="true" />
+                          )}
                           <span>
-                            مكلف بافتقادهم لمدة{' '}
-                            <strong className="font-mono">{assignment.durationDays}</strong> أيام (بدءاً من{' '}
-                            <span className="font-mono">{assignment.startDate}</span>)
+                            المدة:{' '}
+                            <strong
+                              className={
+                                isOpenDuration
+                                  ? 'text-violet-800 dark:text-violet-300'
+                                  : 'text-[#0E2A47] dark:text-slate-200'
+                              }
+                            >
+                              {durationLabel}
+                            </strong>{' '}
+                            (بدءاً من{' '}
+                            <span dir="ltr" className="font-mono inline-block">
+                              {assignment.startDate}
+                            </span>
+                            )
                           </span>
                         </p>
                       </div>
 
-                      <div className="flex items-center gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
+                        {isAdmin && (
+                          <>
+                            <button
+                              type="button"
+                              data-testid={`add-members-btn-${assignment.id}`}
+                              onClick={() => openAddMembersForCard(assignment.id)}
+                              className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl text-xs font-bold border transition-colors cursor-pointer ${
+                                isAddingHere
+                                  ? 'bg-indigo-700 text-white border-indigo-700'
+                                  : 'bg-indigo-50 dark:bg-indigo-950/50 text-indigo-800 dark:text-indigo-200 border-indigo-200 dark:border-indigo-800 hover:bg-indigo-100'
+                              }`}
+                            >
+                              <UserPlus className="w-3.5 h-3.5" aria-hidden="true" />
+                              <span>إضافة مخدومين</span>
+                            </button>
+
+                            <button
+                              type="button"
+                              data-testid={`edit-duration-btn-${assignment.id}`}
+                              onClick={() => openEditDurationForCard(assignment)}
+                              className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl text-xs font-bold border transition-colors cursor-pointer ${
+                                isEditingDurationHere
+                                  ? 'bg-[#0E2A47] text-white border-[#0E2A47]'
+                                  : 'bg-amber-50 dark:bg-slate-800 text-[#0E2A47] dark:text-amber-200 border-amber-200/80 dark:border-slate-700 hover:bg-amber-100'
+                              }`}
+                            >
+                              <Clock className="w-3.5 h-3.5" aria-hidden="true" />
+                              <span>تعديل المدة</span>
+                            </button>
+
+                            <button
+                              type="button"
+                              data-testid={`toggle-pin-btn-${assignment.id}`}
+                              onClick={() => toggleSpecialAssignmentPinned(assignment.id)}
+                              className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl text-xs font-bold border transition-colors cursor-pointer ${
+                                assignment.isPinned
+                                  ? 'bg-violet-50 dark:bg-violet-950/50 text-violet-800 dark:text-violet-200 border-violet-300 dark:border-violet-700 hover:bg-violet-100'
+                                  : 'bg-slate-50 dark:bg-slate-800 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:border-violet-400'
+                              }`}
+                            >
+                              {assignment.isPinned ? (
+                                <>
+                                  <PinOff className="w-3.5 h-3.5" aria-hidden="true" />
+                                  <span>إلغاء التثبيت</span>
+                                </>
+                              ) : (
+                                <>
+                                  <Pin className="w-3.5 h-3.5" aria-hidden="true" />
+                                  <span>تثبيت للخادم</span>
+                                </>
+                              )}
+                            </button>
+                          </>
+                        )}
+
                         <div className="text-center bg-indigo-50 dark:bg-indigo-950/60 px-3.5 py-1.5 rounded-xl border border-indigo-200 dark:border-indigo-800">
                           <span className="text-[11px] text-indigo-900 dark:text-indigo-200 block font-bold">
                             اكتمل <span className="font-mono">{doneCount}</span> من{' '}
@@ -983,6 +1324,246 @@ export const VisitationView: React.FC = () => {
                       </div>
                     </div>
 
+                    {/* Inline Edit Duration Drawer (Admin only) */}
+                    {isAdmin && isEditingDurationHere && (
+                      <div
+                        data-testid="card-duration-editor"
+                        className="rounded-xl bg-[#FCF9F2] dark:bg-slate-950 border border-amber-200/80 dark:border-slate-700 p-3.5 flex flex-wrap items-center justify-between gap-3"
+                      >
+                        <div className="flex flex-wrap items-center gap-2.5">
+                          <span className="text-xs font-bold text-[#0E2A47] dark:text-amber-200">
+                            تغيير مدة التكليف:
+                          </span>
+                          <select
+                            aria-label="نوع مدة التكليف"
+                            value={editDurationMode}
+                            onChange={(e) =>
+                              setEditDurationMode(e.target.value as 'open' | 'custom')
+                            }
+                            className="px-2.5 py-1.5 text-xs font-bold rounded-lg bg-white dark:bg-slate-900 border border-amber-300 dark:border-slate-700"
+                          >
+                            <option value="open">مدة مفتوحة (لا نهائية)</option>
+                            <option value="custom">مدة محددة (يوم / أسبوع / شهر)</option>
+                          </select>
+
+                          {editDurationMode === 'custom' && (
+                            <>
+                              <input
+                                type="number"
+                                min={1}
+                                aria-label="قيمة المدة الجديدة"
+                                value={editDurationAmount}
+                                onChange={(e) => setEditDurationAmount(e.target.value)}
+                                className="w-20 px-2.5 py-1.5 text-xs font-mono font-bold text-center rounded-lg bg-white dark:bg-slate-900 border border-amber-300 dark:border-slate-700"
+                              />
+                              <select
+                                aria-label="وحدة المدة الجديدة"
+                                value={editDurationUnit}
+                                onChange={(e) =>
+                                  setEditDurationUnit(e.target.value as SpecialDurationUnit)
+                                }
+                                className="px-2.5 py-1.5 text-xs font-bold rounded-lg bg-white dark:bg-slate-900 border border-amber-300 dark:border-slate-700"
+                              >
+                                {(
+                                  Object.keys(
+                                    SPECIAL_DURATION_UNIT_LABELS
+                                  ) as SpecialDurationUnit[]
+                                ).map((u) => (
+                                  <option key={u} value={u}>
+                                    {SPECIAL_DURATION_UNIT_LABELS[u]}
+                                  </option>
+                                ))}
+                              </select>
+                            </>
+                          )}
+                        </div>
+
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => handleSaveCardDuration(assignment.id)}
+                            className="px-3 py-1.5 rounded-lg bg-[#0E2A47] hover:bg-[#1E3A8A] text-white text-xs font-bold cursor-pointer"
+                          >
+                            حفظ المدة
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setEditingDurationId(null)}
+                            className="px-2.5 py-1.5 rounded-lg bg-slate-200 dark:bg-slate-800 text-slate-700 dark:text-slate-300 text-xs font-bold cursor-pointer"
+                          >
+                            إلغاء
+                          </button>
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Inline Add More Members Drawer (Admin only) */}
+                    {isAdmin && isAddingHere && (
+                      <div
+                        data-testid="card-add-members-panel"
+                        className="rounded-xl bg-indigo-50/70 dark:bg-slate-950 border border-indigo-200 dark:border-indigo-900/70 p-4 space-y-3"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="text-xs font-bold text-indigo-950 dark:text-indigo-200 flex items-center gap-1.5">
+                            <UserPlus className="w-4 h-4 text-indigo-600 dark:text-indigo-400" aria-hidden="true" />
+                            <span>إضافة مخدومين زيادة إلى قائمة {assignment.servantName}</span>
+                          </span>
+                          <div className="flex items-center gap-1 p-0.5 bg-white dark:bg-slate-900 rounded-lg border border-indigo-200 dark:border-slate-700">
+                            <button
+                              type="button"
+                              onClick={() => setAddMode('manual')}
+                              className={`px-2.5 py-1 rounded-md text-[11px] font-bold cursor-pointer ${
+                                addMode === 'manual'
+                                  ? 'bg-indigo-700 text-white'
+                                  : 'text-slate-600 dark:text-slate-300'
+                              }`}
+                            >
+                              اختيار يدوي
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setAddMode('random')}
+                              className={`px-2.5 py-1 rounded-md text-[11px] font-bold cursor-pointer ${
+                                addMode === 'random'
+                                  ? 'bg-indigo-700 text-white'
+                                  : 'text-slate-600 dark:text-slate-300'
+                              }`}
+                            >
+                              إضافة عشوائية
+                            </button>
+                          </div>
+                        </div>
+
+                        {addMode === 'manual' ? (
+                          <>
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <input
+                                type="search"
+                                value={addSearch}
+                                onChange={(e) => setAddSearch(e.target.value)}
+                                placeholder="بحث بالاسم أو التليفون لإضافته..."
+                                aria-label="بحث عن مخدوم لإضافته للخادم"
+                                className="flex-1 min-w-[200px] px-3 py-1.5 text-xs bg-white dark:bg-slate-900 border border-indigo-200 dark:border-slate-700 rounded-lg"
+                              />
+                              <span className="text-[11px] font-bold text-indigo-800 dark:text-indigo-300">
+                                محدد: <span className="font-mono">{addSelectedIds.length}</span>
+                              </span>
+                            </div>
+
+                            {addableMembers.length === 0 ? (
+                              <p className="text-xs text-slate-500 dark:text-slate-400 text-center py-3">
+                                لا يوجد مخدومون إضافيون متاحون في هذا القطاع.
+                              </p>
+                            ) : (
+                              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2 max-h-44 overflow-y-auto p-0.5">
+                                {addableMembers.map((m) => {
+                                  const checked = addSelectedIds.includes(m.id);
+                                  const pinnedElsewhere = pinnedServantByMemberMap.get(m.id);
+                                  return (
+                                    <label
+                                      key={m.id}
+                                      className={`flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg border text-xs font-semibold cursor-pointer transition-colors ${
+                                        checked
+                                          ? 'bg-indigo-100 dark:bg-indigo-950/70 border-indigo-600 text-indigo-950 dark:text-indigo-100'
+                                          : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-300'
+                                      }`}
+                                    >
+                                      <span className="flex items-center gap-2 min-w-0">
+                                        <input
+                                          type="checkbox"
+                                          checked={checked}
+                                          onChange={() =>
+                                            setAddSelectedIds((prev) =>
+                                              prev.includes(m.id)
+                                                ? prev.filter((id) => id !== m.id)
+                                                : [...prev, m.id]
+                                            )
+                                          }
+                                        />
+                                        <span className="truncate">{m.fullName}</span>
+                                      </span>
+                                      {pinnedElsewhere && (
+                                        <span className="shrink-0 px-1.5 py-0.5 rounded bg-violet-100 dark:bg-violet-950/60 text-violet-800 dark:text-violet-300 text-[10px] font-bold">
+                                          مثبّت: {pinnedElsewhere.servantName.split(' ')[0]}
+                                        </span>
+                                      )}
+                                    </label>
+                                  );
+                                })}
+                              </div>
+                            )}
+
+                            <div className="flex items-center justify-end gap-2">
+                              <button
+                                type="button"
+                                onClick={() => setAddingAssignmentId(null)}
+                                className="px-3 py-1.5 rounded-lg bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-slate-700 text-xs font-bold cursor-pointer"
+                              >
+                                إغلاق
+                              </button>
+                              <button
+                                type="button"
+                                disabled={addSelectedIds.length === 0}
+                                onClick={() => {
+                                  const added = appendMembersToSpecialAssignment(assignment.id, {
+                                    manualMemberIds: addSelectedIds,
+                                  });
+                                  if (added > 0) {
+                                    setAddSelectedIds([]);
+                                    setAddingAssignmentId(null);
+                                  }
+                                }}
+                                className="px-3.5 py-1.5 rounded-lg bg-indigo-700 hover:bg-indigo-800 text-white text-xs font-bold disabled:opacity-40 cursor-pointer"
+                              >
+                                إضافة المحددين للخادم ({addSelectedIds.length})
+                              </button>
+                            </div>
+                          </>
+                        ) : (
+                          <div className="flex flex-wrap items-center justify-between gap-3">
+                            <div className="flex items-center gap-2">
+                              <label
+                                htmlFor={`add-random-${assignment.id}`}
+                                className="text-xs font-bold text-indigo-950 dark:text-indigo-200"
+                              >
+                                عدد المخدومين الإضافيين:
+                              </label>
+                              <input
+                                id={`add-random-${assignment.id}`}
+                                type="number"
+                                min={1}
+                                max={50}
+                                value={addRandomCount}
+                                onChange={(e) => setAddRandomCount(e.target.value)}
+                                className="w-20 px-2.5 py-1.5 text-xs font-mono font-bold text-center bg-white dark:bg-slate-900 border border-indigo-200 dark:border-slate-700 rounded-lg"
+                              />
+                            </div>
+                            <div className="flex items-center gap-2">
+                              <button
+                                type="button"
+                                onClick={() => setAddingAssignmentId(null)}
+                                className="px-3 py-1.5 rounded-lg bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-slate-700 text-xs font-bold cursor-pointer"
+                              >
+                                إغلاق
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const added = appendMembersToSpecialAssignment(assignment.id, {
+                                    randomCount: Math.max(1, Number(addRandomCount) || 1),
+                                  });
+                                  if (added > 0) setAddingAssignmentId(null);
+                                }}
+                                className="px-3.5 py-1.5 rounded-lg bg-indigo-700 hover:bg-indigo-800 text-white text-xs font-bold cursor-pointer"
+                              >
+                                إضافة عشوائية للخادم
+                              </button>
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    )}
+
                     {/* Progress Bar */}
                     <div className="w-full bg-slate-200 dark:bg-slate-800 rounded-full h-2 overflow-hidden">
                       <div
@@ -994,7 +1575,9 @@ export const VisitationView: React.FC = () => {
                     {/* Assigned Members */}
                     <div className="space-y-2.5">
                       <p className="text-xs font-bold text-slate-600 dark:text-slate-400">
-                        المخدومون المخصصون في هذا التكليف:
+                        {assignment.isPinned
+                          ? 'المخدومون المثبتون مع هذا الخادم:'
+                          : 'المخدومون المخصصون في هذا التكليف:'}
                       </p>
                       {assignment.members.map((item, idx) => {
                         const hasValidPhone = Boolean(item.phone && item.phone !== '—');
@@ -1091,6 +1674,23 @@ export const VisitationView: React.FC = () => {
                                   />
                                   <span>{item.isVisited ? 'تم الافتقاد ✓' : 'مربع التصحيح'}</span>
                                 </label>
+
+                                {isAdmin && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      removeMemberFromSpecialAssignmentById(
+                                        assignment.id,
+                                        item.memberId
+                                      )
+                                    }
+                                    aria-label={`إزالة ${item.memberName} من قائمة ${assignment.servantName}`}
+                                    title="إزالة هذا المخدوم من قائمة الخادم"
+                                    className="p-1.5 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/40 transition-colors cursor-pointer"
+                                  >
+                                    <X className="w-3.5 h-3.5" aria-hidden="true" />
+                                  </button>
+                                )}
                               </div>
                             </div>
 
@@ -1161,7 +1761,8 @@ export const VisitationView: React.FC = () => {
               </button>
             </div>
             <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
-              سيؤدي هذا الإجراء إلى إعادة تعيين حالة الافتقاد لجميع المخدومين إلى «لم يتم الافتقاد» ومسح التكليفات الخاصة الحالية لبدء دورة افتقاد جديدة. سجل الحضور والملاحظات وسجل حركة الافتقاد ستبقى محفوظة بالكامل.
+              سيؤدي هذا الإجراء إلى إعادة تعيين حالة الافتقاد لجميع المخدومين إلى «لم يتم الافتقاد» ومسح التكليفات المؤقتة لبدء دورة جديدة، بينما ستبقى{' '}
+              <strong>القوائم المثبتة مع الخدام ثابتة كما هي</strong> مع تصفير مربعات التصحيح فقط للدورة الجديدة. سجل الحضور والملاحظات وسجل حركة الافتقاد ستبقى محفوظة بالكامل.
             </p>
             <div className="flex items-center justify-end gap-2 pt-2">
               <button

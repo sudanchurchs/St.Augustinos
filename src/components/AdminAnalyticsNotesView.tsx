@@ -8,6 +8,7 @@ import {
   HeartHandshake,
   MessageSquareText,
   Phone,
+  Pin,
   Search,
   UserCheck,
   Users,
@@ -22,6 +23,7 @@ import {
   buildAttendanceSummaryMap,
   buildWhatsAppUrl,
   filterMembersByExactAbsenceBucket,
+  formatSpecialDurationLabel,
   formatTimeFromUTC,
   getApprovedUsers,
   getExactAbsenceDayRange,
@@ -416,10 +418,22 @@ export const AdminAnalyticsNotesView: React.FC = () => {
                           >
                             {assign.gender === 'male' ? 'شباب' : 'شابات'}
                           </span>
+                          {assign.isPinned && (
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-bold bg-violet-100 text-violet-900 dark:bg-violet-950/70 dark:text-violet-200 border border-violet-300/80 dark:border-violet-700">
+                              <Pin className="w-2.5 h-2.5 shrink-0" aria-hidden="true" />
+                              <span>مثبّت</span>
+                            </span>
+                          )}
                         </div>
                         <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-                          مدة التكليف: <strong className="font-mono">{assign.durationDays}</strong> أيام · بدأ في:{' '}
-                          <span className="font-mono">{assign.startDate}</span>
+                          مدة التكليف:{' '}
+                          <strong className="text-[#0E2A47] dark:text-slate-200">
+                            {formatSpecialDurationLabel(assign)}
+                          </strong>{' '}
+                          · بدأ في:{' '}
+                          <span dir="ltr" className="font-mono inline-block">
+                            {assign.startDate}
+                          </span>
                         </p>
                       </div>
 

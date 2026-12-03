@@ -97,13 +97,21 @@ export interface SpecialAssignmentMember {
   visitTimestampUTC?: string;
 }
 
+export type SpecialDurationUnit = 'day' | 'week' | 'month';
+
 export interface SpecialVisitationAssignment {
   id: string;
   servantId?: string;
   servantName: string;
   gender: Gender;
   assignedCount: number;
+  /** 0 (or isOpenEnded: true) = open-ended / unlimited duration; positive number = total days */
   durationDays: number;
+  isOpenEnded?: boolean;
+  durationAmount?: number;
+  durationUnit?: SpecialDurationUnit;
+  /** When true, members stay permanently pinned to this servant across cycles and can be appended to */
+  isPinned?: boolean;
   startDate: string; // YYYY-MM-DD
   createdAtUTC: string;
   members: SpecialAssignmentMember[];

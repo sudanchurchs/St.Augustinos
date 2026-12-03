@@ -6,6 +6,7 @@ import type {
   Gender,
   HolidayDate,
   Member,
+  SpecialDurationUnit,
   SpecialVisitationAssignment,
   TabId,
   UserAccount,
@@ -2065,9 +2066,193 @@ export const ABSENCE_UNIT_LABELS: Record<AbsenceDurationUnit, string> = {
   year: 'سنة',
 };
 
+export const SPECIAL_DURATION_UNIT_LABELS: Record<SpecialDurationUnit, string> = {
+  day: 'يوم',
+  week: 'أسبوع',
+  month: 'شهر',
+};
+
+/**
+ * Converts a special visitation duration (amount + day/week/month) to total days.
+ */
+export function convertSpecialDurationToDays(
+  amount: number,
+  unit: SpecialDurationUnit
+): number {
+  const n = Math.max(1, Math.floor(Number.isFinite(amount) ? amount : 1));
+  switch (unit) {
+    case 'week':
+      return n * 7;
+    case 'month':
+      return n * 30;
+    case 'day':
+    default:
+      return n;
+  }
+}
+
+/**
+ * Formats an Arabic human-readable label for a special visitation assignment's duration
+ * (supporting open-ended / infinite duration as well as day, week, and month units).
+ */
+export function formatSpecialDurationLabel(
+  assignment: Pick<
+    SpecialVisitationAssignment,
+    'durationDays' | 'isOpenEnded' | 'durationAmount' | 'durationUnit'
+  >
+): string {
+  if (assignment.isOpenEnded || !assignment.durationDays || assignment.durationDays <= 0) {
+    return 'مدة مفتوحة (لا نهائية)';
+  }
+
+  const days = Math.max(1, Math.floor(assignment.durationDays));
+  const amount =
+    assignment.durationAmount && assignment.durationAmount > 0
+      ? Math.floor(assignment.durationAmount)
+      : undefined;
+  const unit = assignment.durationUnit;
+
+  const formatDaysArabic = (d: number): string => {
+    if (d === 1) return 'يوم واحد';
+    if (d === 2) return 'يومان';
+    if (d >= 3 && d <= 10) return `${d} أيام`;
+    return `${d} يوم`;
+  };
+
+  if (amount && unit) {
+    if (unit === 'day') {
+      return formatDaysArabic(amount);
+    }
+    if (unit === 'week') {
+      const unitText =
+        amount === 1
+          ? 'أسبوع واحد'
+          : amount === 2
+          ? 'أسبوعان'
+          : amount >= 3 && amount <= 10
+          ? `${amount} أسابيع`
+          : `${amount} أسبوع`;
+      return `${unitText} (${formatDaysArabic(days)})`;
+    }
+    if (unit === 'month') {
+      const unitText =
+        amount === 1
+          ? 'شهر واحد'
+          : amount === 2
+          ? 'شهران'
+          : amount >= 3 && amount <= 10
+          ? `${amount} شهور`
+          : `${amount} شهر`;
+      return `${unitText} (${formatDaysArabic(days)})`;
+    }
+  }
+
+  // Legacy assignments without explicit unit
+  if (days === 7) return 'أسبوع واحد (7 أيام)';
+  if (days === 14) return 'أسبوعان (14 يوم)';
+  if (days === 30) return 'شهر واحد (30 يوم)';
+  return formatDaysArabic(days);
+}
+
+/**
+ * Appends new members to an existing SpecialVisitationAssignment without duplicates.
+ */
+export function addMembersToSpecialAssignment(
+  assignment: SpecialVisitationAssignment,
+  membersToAdd: Member[]
+): { updated: SpecialVisitationAssignment; addedCount: number } {
+  const existingIds = new Set(assignment.members.map((m) => m.memberId));
+  const additions = membersToAdd
+    .filter((m) => !existingIds.has(m.id))
+    .map((m) => ({
+      memberId: m.id,
+      memberName: m.fullName,
+      phone: m.phone,
+      isVisited: false,
+    }));
+
+  if (additions.length === 0) {
+    return { updated: assignment, addedCount: 0 };
+  }
+
+  const nextMembers = [...assignment.members, ...additions];
+  return {
+    updated: {
+      ...assignment,
+      assignedCount: nextMembers.length,
+      members: nextMembers,
+    },
+    addedCount: additions.length,
+  };
+}
+
+/**
+ * Removes a single member from a SpecialVisitationAssignment and recalculates assignedCount.
+ */
+export function removeMemberFromSpecialAssignment(
+  assignment: SpecialVisitationAssignment,
+  memberId: string
+): SpecialVisitationAssignment {
+  const nextMembers = assignment.members.filter((m) => m.memberId !== memberId);
+  return {
+    ...assignment,
+    assignedCount: nextMembers.length,
+    members: nextMembers,
+  };
+}
+
+/**
+ * Resets special assignments when starting a new visitation cycle:
+ * - Clears temporary (non-pinned) assignments.
+ * - Preserves pinned assignments with their fixed members intact, resetting only their
+ *   visited flags so the servant starts the new cycle with the same pinned members.
+ */
+export function resetSpecialAssignmentsForNewCycle(
+  assignments: SpecialVisitationAssignment[],
+  newStartDate: string
+): SpecialVisitationAssignment[] {
+  return assignments
+    .filter((a) => Boolean(a.isPinned) && a.members.length > 0)
+    .map((a) => ({
+      ...a,
+      startDate: newStartDate,
+      members: a.members.map((item) => ({
+        ...item,
+        isVisited: false,
+        visitedBy: undefined,
+        visitTimestampUTC: undefined,
+      })),
+    }));
+}
+
+/**
+ * Builds a Map<memberId, servantName> of all members currently pinned to a servant.
+ */
+export function buildPinnedServantByMemberMap(
+  assignments: SpecialVisitationAssignment[]
+): Map<string, { servantName: string; servantId?: string; assignmentId: string }> {
+  const map = new Map<string, { servantName: string; servantId?: string; assignmentId: string }>();
+  for (let i = 0; i < assignments.length; i++) {
+    const a = assignments[i];
+    if (!a.isPinned) continue;
+    for (let j = 0; j < a.members.length; j++) {
+      const m = a.members[j];
+      if (!map.has(m.memberId)) {
+        map.set(m.memberId, {
+          servantName: a.servantName,
+          servantId: a.servantId,
+          assignmentId: a.id,
+        });
+      }
+    }
+  }
+  return map;
+}
+
 /**
  * Selects eligible unvisited members for a Special Visitation Assignment,
- * strictly matching gender and avoiding members already active in another special assignment.
+ * strictly matching gender, protecting members pinned to another servant, and
+ * avoiding members already active in another special assignment.
  */
 export function selectMembersForSpecialAssignment(params: {
   members: Member[];
@@ -2075,6 +2260,7 @@ export function selectMembersForSpecialAssignment(params: {
   gender: Gender;
   count: number;
   manualMemberIds?: string[];
+  excludeMemberIds?: string[];
   randomFn?: () => number;
 }): Member[] {
   const {
@@ -2083,32 +2269,51 @@ export function selectMembersForSpecialAssignment(params: {
     gender,
     count,
     manualMemberIds,
+    excludeMemberIds,
     randomFn = Math.random,
   } = params;
 
+  const excludedSet = new Set(excludeMemberIds ?? []);
+
   if (manualMemberIds && manualMemberIds.length > 0) {
     const set = new Set(manualMemberIds);
-    return members.filter((m) => set.has(m.id) && m.gender === gender);
+    return members.filter(
+      (m) => set.has(m.id) && !excludedSet.has(m.id) && m.gender === gender
+    );
   }
 
   const activeAssignedIds = new Set<string>();
+  const pinnedMemberIds = new Set<string>();
   for (const assign of existingSpecialAssignments) {
     for (const item of assign.members) {
+      if (assign.isPinned) {
+        pinnedMemberIds.add(item.memberId);
+      }
       if (!item.isVisited) activeAssignedIds.add(item.memberId);
     }
   }
 
   const primaryPool = members.filter(
-    (m) => m.gender === gender && !m.isVisited && !activeAssignedIds.has(m.id)
+    (m) =>
+      m.gender === gender &&
+      !m.isVisited &&
+      !excludedSet.has(m.id) &&
+      !pinnedMemberIds.has(m.id) &&
+      !activeAssignedIds.has(m.id)
   );
-  // If primary pool is smaller than requested count, allow remaining unvisited of same gender
+  // If primary pool is smaller than requested count, allow remaining unvisited (non-pinned) of same gender
   const fallbackPool =
     primaryPool.length >= count
       ? primaryPool
       : [
           ...primaryPool,
           ...members.filter(
-            (m) => m.gender === gender && !m.isVisited && activeAssignedIds.has(m.id)
+            (m) =>
+              m.gender === gender &&
+              !m.isVisited &&
+              !excludedSet.has(m.id) &&
+              !pinnedMemberIds.has(m.id) &&
+              activeAssignedIds.has(m.id)
           ),
         ];
 
@@ -2546,7 +2751,9 @@ export function getCloudSnapshotSignature(data: Record<string, unknown> | null |
     const s = spArr[i];
     if (!s || typeof s !== 'object') continue;
     const items = Array.isArray(s.members) ? (s.members as Array<Record<string, unknown>>) : [];
-    feed(`${s.id}|${s.servantId ?? ''}|${s.servantName}|${s.gender}|${s.durationDays}|${items.length}`);
+    feed(
+      `${s.id}|${s.servantId ?? ''}|${s.servantName}|${s.gender}|${s.durationDays}|${s.isOpenEnded ? 1 : 0}|${s.durationAmount ?? ''}|${s.durationUnit ?? ''}|${s.isPinned ? 1 : 0}|${items.length}`
+    );
     for (let j = 0; j < items.length; j++) {
       const it = items[j];
       if (!it || typeof it !== 'object') continue;

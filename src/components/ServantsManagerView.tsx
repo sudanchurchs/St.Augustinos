@@ -47,7 +47,7 @@ var TELEGRAM_CHAT_IDS = [];
 // رابط Web App الخاص بمشروعك (محفوظ مسبقاً):
 var WEB_APP_URL = 'https://script.google.com/macros/s/AKfycbwa52cb5kJIOhtEI2Us07KZYuT7JCK00jU5xUSkBATMt6pbTUPIq3j4qN3Un0Ujtm7A/exec';
 var TELEGRAM_SUBS_SHEET = 'مشتركي التليجرام';
-var BOT_SCRIPT_VERSION = 'v6-http200';
+var BOT_SCRIPT_VERSION = 'v7-holidays-pinned';
 var BOT_LITE_CACHE_KEY = 'tg_bot_lite_v2';
 var BOT_SUBS_CACHE_KEY = 'tg_subs_v2';
 var BOT_TRACE_CACHE_KEY = 'tg_trace_v5';
@@ -1086,15 +1086,42 @@ function doPost(e) {
     var notes = data.confidentialNotes || [];
     var visitHistory = data.visitHistory || [];
     var specialAssignments = data.specialAssignments || [];
+    var holidayDates = data.holidayDates || [];
 
     var memberNameById = {};
     members.forEach(function (m) { memberNameById[m.id] = m.fullName; });
+
+    var pinnedServantByMemberId = {};
+    specialAssignments.forEach(function (a) {
+      if (!a || !a.isPinned) return;
+      (a.members || []).forEach(function (item) {
+        if (item && item.memberId && !pinnedServantByMemberId[item.memberId]) {
+          pinnedServantByMemberId[item.memberId] = a.servantName || '';
+        }
+      });
+    });
+
+    function formatSpecialDurationServer_(a) {
+      var days = Number(a && a.durationDays);
+      if ((a && a.isOpenEnded) || !days || days <= 0) {
+        return 'مدة مفتوحة (لا نهائية)';
+      }
+      var amt = Number(a && a.durationAmount);
+      var unit = a && a.durationUnit;
+      if (amt > 0 && unit === 'week') {
+        return amt + ' أسبوع (' + days + ' يوم)';
+      }
+      if (amt > 0 && unit === 'month') {
+        return amt + ' شهر (' + days + ' يوم)';
+      }
+      return days + ' يوم';
+    }
 
     // 3. جدول قاعدة البيانات (المخدومين)
     writeTable_(
       ss,
       'قاعدة البيانات',
-      ['المعرف', 'الاسم الكامل', 'رقم التليفون', 'تاريخ الميلاد', 'القطاع', 'المرحلة', 'تم الافتقاد', 'تاريخ الافتقاد', 'بواسطة'],
+      ['المعرف', 'الاسم الكامل', 'رقم التليفون', 'تاريخ الميلاد', 'القطاع', 'المرحلة', 'تم الافتقاد', 'تاريخ الافتقاد', 'بواسطة', 'الخادم المثبت'],
       members.map(function (m) {
         return [
           m.id || '',
@@ -1105,7 +1132,8 @@ function doPost(e) {
           m.stage || '',
           m.isVisited ? 'نعم' : 'لا',
           m.visitedAtUTC || '',
-          m.visitedByServantName || ''
+          m.visitedByServantName || '',
+          pinnedServantByMemberId[m.id] || ''
         ];
       })
     );
@@ -1189,15 +1217,18 @@ function doPost(e) {
       })
     );
 
-    // 6. جدول التكليفات الخاصة
+    // 6. جدول التكليفات الخاصة (مع دعم التثبيت والمدة المفتوحة والمدد باليوم والأسبوع والشهر)
     var specialRows = [];
     specialAssignments.forEach(function (a) {
+      var durText = formatSpecialDurationServer_(a);
+      var pinText = a.isPinned ? 'نعم (مثبت)' : 'لا';
       (a.members || []).forEach(function (item) {
         specialRows.push([
           a.servantName || '',
           a.gender === 'female' ? 'شابات' : 'شباب',
+          pinText,
           a.startDate || '',
-          a.durationDays || '',
+          durText,
           item.memberName || '',
           item.phone || '',
           item.isVisited ? 'تم الافتقاد' : 'لم يتم بعد',
@@ -1208,7 +1239,7 @@ function doPost(e) {
     writeTable_(
       ss,
       'التكليفات الخاصة',
-      ['الخادم المكلف', 'القطاع', 'تاريخ البدء', 'المدة (أيام)', 'المخدوم', 'التليفون', 'الحالة', 'وقت التنفيذ'],
+      ['الخادم المكلف', 'القطاع', 'مثبت مع الخادم', 'تاريخ البدء', 'مدة التكليف', 'المخدوم', 'التليفون', 'الحالة', 'وقت التنفيذ'],
       specialRows
     );
 
@@ -1241,6 +1272,22 @@ function doPost(e) {
           n.text || '',
           n.timestampUTC || '',
           n.reviewedByAdmin ? 'نعم' : 'لا'
+        ];
+      })
+    );
+
+    // 9. جدول أيام الإجازات (المستثناة تلقائياً من حسابات الغياب)
+    writeTable_(
+      ss,
+      'أيام الإجازات',
+      ['تاريخ الإجازة', 'سبب الإجازة', 'تم التحديد بواسطة', 'وقت التسجيل'],
+      holidayDates.map(function (h) {
+        if (typeof h === 'string') return [h, '', '', ''];
+        return [
+          (h && h.dateUTC) || '',
+          (h && h.reason) || '',
+          (h && h.markedByName) || '',
+          (h && h.createdAtUTC) || ''
         ];
       })
     );

@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  addMembersToSpecialAssignment,
   autoDistributeVisitation,
   buildAttendanceSummaryMap,
   buildCacheBustedCloudUrl,
@@ -9,6 +10,7 @@ import {
   buildNewMemberWhatsAppNotification,
   buildOrderedAttendanceForDate,
   buildPingCloudUrl,
+  buildPinnedServantByMemberMap,
   calculateMemberAge,
   canonicalizePhoneForDuplicate,
   computeAbsenceBucketCounts,
@@ -16,6 +18,7 @@ import {
   computeEffectiveAbsenceDays,
   computeTodayAttendanceStats,
   convertAbsenceDurationToDays,
+  convertSpecialDurationToDays,
   countActiveServantPermissions,
   countSkippedHolidaysBetween,
   DEFAULT_CLOUD_WEB_APP_URL,
@@ -29,6 +32,7 @@ import {
   filterServantsForCombobox,
   findDatabaseSheetName,
   findDuplicateMember,
+  formatSpecialDurationLabel,
   formatTimeWithSecondsFromUTC,
   getAllowedTabsForUser,
   getApprovedUsers,
@@ -60,6 +64,8 @@ import {
   parseImportedMemberRows,
   parsePhoneToCountryAndLocal,
   parseSheetMatrixToMembers,
+  removeMemberFromSpecialAssignment,
+  resetSpecialAssignmentsForNewCycle,
   resetVisitationCycle,
   resolveInitialCloudSyncConfig,
   selectMembersForSpecialAssignment,
@@ -76,7 +82,13 @@ import {
   validateMemberGender,
   validateTripartiteName,
 } from './augustineLogic';
-import type { AttendanceRecord, Member, UserAccount, VisitationAssignment } from '../types/app';
+import type {
+  AttendanceRecord,
+  Member,
+  SpecialVisitationAssignment,
+  UserAccount,
+  VisitationAssignment,
+} from '../types/app';
 
 const users: UserAccount[] = [
   { id: 'a1', fullName: 'مسؤول الأسرة الرئيسي', password: '1234', role: 'admin', gender: 'male', canTakeAttendance: true, canDoVisitation: true },
@@ -1576,3 +1588,164 @@ test('computeEffectiveAbsenceDays & absence buckets skip marked holiday dates ac
   assert.notEqual(getCloudSnapshotSignature(baseSnap), getCloudSnapshotSignature(withHolSnap));
   assert.notEqual(getCloudSnapshotSignature(withHolSnap), getCloudSnapshotSignature(editedReasonSnap));
 });
+
+test('Special visitation supports open-ended duration, day/week/month custom duration formatting, and conversion', () => {
+  assert.equal(convertSpecialDurationToDays(5, 'day'), 5);
+  assert.equal(convertSpecialDurationToDays(2, 'week'), 14);
+  assert.equal(convertSpecialDurationToDays(3, 'month'), 90);
+  assert.equal(convertSpecialDurationToDays(0, 'day'), 1);
+
+  assert.equal(
+    formatSpecialDurationLabel({ durationDays: 0, isOpenEnded: true }),
+    'مدة مفتوحة (لا نهائية)'
+  );
+  assert.equal(
+    formatSpecialDurationLabel({ durationDays: 0 }),
+    'مدة مفتوحة (لا نهائية)'
+  );
+  assert.equal(
+    formatSpecialDurationLabel({ durationDays: 1, durationAmount: 1, durationUnit: 'day' }),
+    'يوم واحد'
+  );
+  assert.equal(
+    formatSpecialDurationLabel({ durationDays: 2, durationAmount: 2, durationUnit: 'day' }),
+    'يومان'
+  );
+  assert.equal(
+    formatSpecialDurationLabel({ durationDays: 5, durationAmount: 5, durationUnit: 'day' }),
+    '5 أيام'
+  );
+  assert.equal(
+    formatSpecialDurationLabel({ durationDays: 7, durationAmount: 1, durationUnit: 'week' }),
+    'أسبوع واحد (7 أيام)'
+  );
+  assert.equal(
+    formatSpecialDurationLabel({ durationDays: 14, durationAmount: 2, durationUnit: 'week' }),
+    'أسبوعان (14 يوم)'
+  );
+  assert.equal(
+    formatSpecialDurationLabel({ durationDays: 21, durationAmount: 3, durationUnit: 'week' }),
+    '3 أسابيع (21 يوم)'
+  );
+  assert.equal(
+    formatSpecialDurationLabel({ durationDays: 30, durationAmount: 1, durationUnit: 'month' }),
+    'شهر واحد (30 يوم)'
+  );
+  assert.equal(
+    formatSpecialDurationLabel({ durationDays: 60, durationAmount: 2, durationUnit: 'month' }),
+    'شهران (60 يوم)'
+  );
+  assert.equal(
+    formatSpecialDurationLabel({ durationDays: 90, durationAmount: 3, durationUnit: 'month' }),
+    '3 شهور (90 يوم)'
+  );
+  // Legacy assignments without durationUnit
+  assert.equal(formatSpecialDurationLabel({ durationDays: 14 }), 'أسبوعان (14 يوم)');
+  assert.equal(formatSpecialDurationLabel({ durationDays: 30 }), 'شهر واحد (30 يوم)');
+  assert.equal(formatSpecialDurationLabel({ durationDays: 10 }), '10 أيام');
+});
+
+test('Pinned special visitation assignments support adding/removing members, block duplicate auto-picks, and survive cycle resets', () => {
+  const poolMembers: Member[] = [
+    { id: 'm-1', fullName: 'مينا مجدي كامل', phone: '+201011111111', birthDate: '2000-01-01', gender: 'male', isVisited: false },
+    { id: 'm-2', fullName: 'كيرلس سامي نادر', phone: '+201022222222', birthDate: '2000-02-02', gender: 'male', isVisited: false },
+    { id: 'm-3', fullName: 'بيتر عادل فوزي', phone: '+201033333333', birthDate: '2000-03-03', gender: 'male', isVisited: false },
+    { id: 'm-4', fullName: 'مارك هاني ثابت', phone: '+201044444444', birthDate: '2000-04-04', gender: 'male', isVisited: false },
+  ];
+
+  const pinnedAssignment: SpecialVisitationAssignment = {
+    id: 'sp-pinned-1',
+    servantId: 'm1',
+    servantName: 'أبانوب جرجس',
+    gender: 'male',
+    assignedCount: 2,
+    durationDays: 0,
+    isOpenEnded: true,
+    isPinned: true,
+    startDate: '2026-11-01',
+    createdAtUTC: '2026-11-01T10:00:00Z',
+    members: [
+      { memberId: 'm-1', memberName: 'مينا مجدي كامل', phone: '+201011111111', isVisited: true, visitTimestampUTC: '2026-11-05T12:00:00Z' },
+      { memberId: 'm-2', memberName: 'كيرلس سامي نادر', phone: '+201022222222', isVisited: false },
+    ],
+  };
+
+  const temporaryAssignment: SpecialVisitationAssignment = {
+    id: 'sp-temp-1',
+    servantId: 'm2',
+    servantName: 'كيرلس مجدي',
+    gender: 'male',
+    assignedCount: 1,
+    durationDays: 14,
+    durationAmount: 2,
+    durationUnit: 'week',
+    isOpenEnded: false,
+    isPinned: false,
+    startDate: '2026-11-01',
+    createdAtUTC: '2026-11-01T10:00:00Z',
+    members: [
+      { memberId: 'm-3', memberName: 'بيتر عادل فوزي', phone: '+201033333333', isVisited: false },
+    ],
+  };
+
+  // 1. Add more members to pinned assignment (ignores duplicate m-1, appends m-4)
+  const { updated: expanded, addedCount } = addMembersToSpecialAssignment(pinnedAssignment, [poolMembers[0], poolMembers[3]]);
+  assert.equal(addedCount, 1);
+  assert.equal(expanded.assignedCount, 3);
+  assert.deepEqual(expanded.members.map((m) => m.memberId), ['m-1', 'm-2', 'm-4']);
+  assert.equal(expanded.members[0].isVisited, true);
+  assert.equal(expanded.members[2].isVisited, false);
+
+  // 2. Remove a single member from pinned assignment
+  const afterRemove = removeMemberFromSpecialAssignment(expanded, 'm-2');
+  assert.equal(afterRemove.assignedCount, 2);
+  assert.deepEqual(afterRemove.members.map((m) => m.memberId), ['m-1', 'm-4']);
+
+  // 3. Pinned lookup map maps every member in a pinned assignment to its servant (and ignores unpinned)
+  const pinnedMap = buildPinnedServantByMemberMap([afterRemove, temporaryAssignment]);
+  assert.equal(pinnedMap.get('m-1')?.servantName, 'أبانوب جرجس');
+  assert.equal(pinnedMap.get('m-4')?.servantName, 'أبانوب جرجس');
+  assert.equal(pinnedMap.has('m-3'), false);
+
+  // 4. Random auto-selection NEVER steals pinned members (even if isVisited is true on pinned member!)
+  const autoPicked = selectMembersForSpecialAssignment({
+    members: poolMembers,
+    existingSpecialAssignments: [afterRemove],
+    gender: 'male',
+    count: 10,
+    randomFn: () => 0.5,
+  });
+  assert.deepEqual(autoPicked.map((m) => m.id).sort(), ['m-2', 'm-3']);
+
+  // 5. Explicit excludeMemberIds works alongside pinned protection
+  const autoPickedExclude = selectMembersForSpecialAssignment({
+    members: poolMembers,
+    existingSpecialAssignments: [afterRemove],
+    gender: 'male',
+    count: 10,
+    excludeMemberIds: ['m-2'],
+    randomFn: () => 0.5,
+  });
+  assert.deepEqual(autoPickedExclude.map((m) => m.id), ['m-3']);
+
+  // 6. Starting a new visitation cycle removes temporary assignments, preserves pinned ones, and resets isVisited to false
+  const afterReset = resetSpecialAssignmentsForNewCycle([afterRemove, temporaryAssignment], '2026-12-03');
+  assert.equal(afterReset.length, 1);
+  assert.equal(afterReset[0].id, 'sp-pinned-1');
+  assert.equal(afterReset[0].isPinned, true);
+  assert.equal(afterReset[0].startDate, '2026-12-03');
+  assert.deepEqual(afterReset[0].members.map((m) => [m.memberId, m.isVisited]), [
+    ['m-1', false],
+    ['m-4', false],
+  ]);
+
+  // 7. Cloud snapshot signature detects pinning & open-ended/unit duration changes
+  const baseSnap = { users, members: poolMembers, specialAssignments: [temporaryAssignment] };
+  const pinnedSnap = { users, members: poolMembers, specialAssignments: [{ ...temporaryAssignment, isPinned: true }] };
+  const openSnap = { users, members: poolMembers, specialAssignments: [{ ...temporaryAssignment, isOpenEnded: true, durationDays: 0 }] };
+  const monthSnap = { users, members: poolMembers, specialAssignments: [{ ...temporaryAssignment, durationDays: 60, durationAmount: 2, durationUnit: 'month' as const }] };
+  assert.notEqual(getCloudSnapshotSignature(baseSnap), getCloudSnapshotSignature(pinnedSnap));
+  assert.notEqual(getCloudSnapshotSignature(baseSnap), getCloudSnapshotSignature(openSnap));
+  assert.notEqual(getCloudSnapshotSignature(baseSnap), getCloudSnapshotSignature(monthSnap));
+});
+
