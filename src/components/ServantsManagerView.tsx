@@ -47,20 +47,27 @@ var TELEGRAM_CHAT_IDS = [];
 // رابط Web App الخاص بمشروعك (محفوظ مسبقاً):
 var WEB_APP_URL = 'https://script.google.com/macros/s/AKfycbwa52cb5kJIOhtEI2Us07KZYuT7JCK00jU5xUSkBATMt6pbTUPIq3j4qN3Un0Ujtm7A/exec';
 var TELEGRAM_SUBS_SHEET = 'مشتركي التليجرام';
-var BOT_SCRIPT_VERSION = 'v8-admin-all-sector';
+var BOT_SCRIPT_VERSION = 'v9-greenapi-whatsapp';
 var BOT_LITE_CACHE_KEY = 'tg_bot_lite_v2';
 var BOT_SUBS_CACHE_KEY = 'tg_subs_v2';
 var BOT_TRACE_CACHE_KEY = 'tg_trace_v5';
 
 // =========================================================================
-// 2) إعدادات إشعارات واتساب التلقائية (اختياري إضافي بجانب التليجرام)
+// 2) إعدادات إشعارات واتساب التلقائية المجانية (GREEN-API بجانب التليجرام)
 // =========================================================================
+// ضع القيمتين من موقع green-api.com (خطة Developer المجانية):
+var GREEN_API_ID_INSTANCE = '';      // مثال: '7105123456'
+var GREEN_API_TOKEN_INSTANCE = '';   // مثال: 'a1b2c3d4e5f6...'
+var GREEN_API_URL = '';              // اختياري: اتركه فارغاً أو ضع apiUrl الظاهر بجانب القيمتين
+// أرقام الواتساب المستقبِلة (برمز الدولة بدون +) أو معرّف جروب ينتهي بـ @g.us (حتى 3 محادثات في الخطة المجانية):
+var AUTO_WHATSAPP_RECIPIENTS = ['249911382966'];
+
+// بدائل اختيارية (CallMeBot / UltraMsg):
 var CALLMEBOT_TARGETS = [
-  { phone: '249911382966', apikey: '' } // مفتاح CallMeBot للرقم +249911382966
+  { phone: '249911382966', apikey: '' }
 ];
 var ULTRAMSG_INSTANCE_ID = '';
 var ULTRAMSG_TOKEN = '';
-var AUTO_WHATSAPP_RECIPIENTS = ['249911382966'];
 
 function getTelegramToken_() {
   var inlineToken = String(TELEGRAM_BOT_TOKEN || '').trim();
@@ -813,9 +820,93 @@ function sendAutoTelegram_(message) {
   return { sent: sent, errors: errors };
 }
 
+function resolveGreenApiBaseUrls_(idInstance) {
+  var custom = String(GREEN_API_URL || '').trim().replace(/\\/+$/, '');
+  if (custom) return [custom];
+  var cleanId = String(idInstance || '').replace(/\\D/g, '');
+  var urls = [];
+  if (cleanId.length >= 4) {
+    urls.push('https://' + cleanId.slice(0, 4) + '.api.greenapi.com');
+  }
+  urls.push('https://api.green-api.com');
+  return urls;
+}
+
+function formatGreenApiChatId_(recipient) {
+  var raw = String(recipient || '').trim();
+  if (!raw) return '';
+  if (raw.indexOf('@') !== -1) return raw;
+  var digits = raw.replace(/\\D/g, '');
+  return digits ? digits + '@c.us' : '';
+}
+
+function sendViaGreenApi_(message) {
+  var idInst = String(GREEN_API_ID_INSTANCE || '').trim();
+  var tokenInst = String(GREEN_API_TOKEN_INSTANCE || '').trim();
+  if (!idInst || !tokenInst) return { sent: 0, errors: [] };
+
+  var baseUrls = resolveGreenApiBaseUrls_(idInst);
+  var sentCount = 0;
+  var errors = [];
+
+  for (var i = 0; i < AUTO_WHATSAPP_RECIPIENTS.length; i++) {
+    var chatId = formatGreenApiChatId_(AUTO_WHATSAPP_RECIPIENTS[i]);
+    if (!chatId) continue;
+
+    var delivered = false;
+    var lastErr = '';
+    for (var u = 0; u < baseUrls.length; u++) {
+      try {
+        var endpoint =
+          baseUrls[u] +
+          '/waInstance' +
+          encodeURIComponent(idInst) +
+          '/sendMessage/' +
+          encodeURIComponent(tokenInst);
+        var res = UrlFetchApp.fetch(endpoint, {
+          method: 'post',
+          contentType: 'application/json',
+          muteHttpExceptions: true,
+          payload: JSON.stringify({
+            chatId: chatId,
+            message: message
+          })
+        });
+        var code = res.getResponseCode();
+        if (code >= 200 && code < 300) {
+          sentCount++;
+          delivered = true;
+          break;
+        }
+        lastErr = 'HTTP ' + code + ' ' + String(res.getContentText() || '').slice(0, 120);
+      } catch (errG) {
+        lastErr = String(errG);
+      }
+    }
+    if (!delivered) {
+      errors.push('greenapi:' + chatId + ':' + lastErr);
+    }
+  }
+  return { sent: sentCount, errors: errors };
+}
+
+// شغّل هذه الدالة من زر Run لتجربة إرسال رسالة واتساب فورية عبر GREEN-API والتأكد من نجاح الربط
+function testWhatsAppGreenApi() {
+  var res = sendViaGreenApi_('✅ تجربة ناجحة: تم ربط إشعارات أسرة القديس أغسطينوس مع واتساب عبر GREEN-API بنجاح!');
+  Logger.log(JSON.stringify(res));
+  if (res.sent === 0) {
+    throw new Error('لم يتم الإرسال — تحقق من idInstance و apiTokenInstance: ' + res.errors.join(' | '));
+  }
+  return res;
+}
+
 function sendAutoWhatsApp_(message) {
   var sentCount = 0;
   var errors = [];
+
+  if (String(GREEN_API_ID_INSTANCE || '').trim() && String(GREEN_API_TOKEN_INSTANCE || '').trim()) {
+    return sendViaGreenApi_(message);
+  }
 
   if (ULTRAMSG_INSTANCE_ID && ULTRAMSG_TOKEN) {
     for (var i = 0; i < AUTO_WHATSAPP_RECIPIENTS.length; i++) {
