@@ -47,7 +47,7 @@ var TELEGRAM_CHAT_IDS = [];
 // رابط Web App الخاص بمشروعك (محفوظ مسبقاً):
 var WEB_APP_URL = 'https://script.google.com/macros/s/AKfycbwa52cb5kJIOhtEI2Us07KZYuT7JCK00jU5xUSkBATMt6pbTUPIq3j4qN3Un0Ujtm7A/exec';
 var TELEGRAM_SUBS_SHEET = 'مشتركي التليجرام';
-var BOT_SCRIPT_VERSION = 'v7-holidays-pinned';
+var BOT_SCRIPT_VERSION = 'v8-admin-all-sector';
 var BOT_LITE_CACHE_KEY = 'tg_bot_lite_v2';
 var BOT_SUBS_CACHE_KEY = 'tg_subs_v2';
 var BOT_TRACE_CACHE_KEY = 'tg_trace_v5';
@@ -1221,11 +1221,12 @@ function doPost(e) {
     var specialRows = [];
     specialAssignments.forEach(function (a) {
       var durText = formatSpecialDurationServer_(a);
-      var pinText = a.isPinned ? 'نعم (مثبت)' : 'لا';
       (a.members || []).forEach(function (item) {
+        var itemPinned = item.isPinned !== undefined ? Boolean(item.isPinned) : Boolean(a.isPinned);
+        var pinText = itemPinned ? 'نعم (مثبت)' : 'لا';
         specialRows.push([
           a.servantName || '',
-          a.gender === 'female' ? 'شابات' : 'شباب',
+          a.gender === 'all' ? 'الكل (شباب وشابات)' : a.gender === 'female' ? 'شابات' : 'شباب',
           pinText,
           a.startDate || '',
           durText,

@@ -95,15 +95,18 @@ export interface SpecialAssignmentMember {
   isVisited: boolean;
   visitedBy?: string;
   visitTimestampUTC?: string;
+  /** Optional per-member pin override; when omitted, inherits parent assignment.isPinned */
+  isPinned?: boolean;
 }
 
 export type SpecialDurationUnit = 'day' | 'week' | 'month';
+export type SpecialAssignmentSector = Gender | 'all';
 
 export interface SpecialVisitationAssignment {
   id: string;
   servantId?: string;
   servantName: string;
-  gender: Gender;
+  gender: SpecialAssignmentSector;
   assignedCount: number;
   /** 0 (or isOpenEnded: true) = open-ended / unlimited duration; positive number = total days */
   durationDays: number;

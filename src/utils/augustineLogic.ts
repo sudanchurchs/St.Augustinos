@@ -6,6 +6,9 @@ import type {
   Gender,
   HolidayDate,
   Member,
+  Role,
+  SpecialAssignmentMember,
+  SpecialAssignmentSector,
   SpecialDurationUnit,
   SpecialVisitationAssignment,
   TabId,
@@ -2155,30 +2158,50 @@ export function formatSpecialDurationLabel(
 }
 
 /**
- * Appends new members to an existing SpecialVisitationAssignment without duplicates.
+ * Returns whether an individual member inside a SpecialVisitationAssignment is currently pinned.
+ */
+export function isSpecialMemberPinned(
+  assignment: Pick<SpecialVisitationAssignment, 'isPinned'>,
+  item: Pick<SpecialAssignmentMember, 'isPinned'>
+): boolean {
+  return item.isPinned !== undefined ? Boolean(item.isPinned) : Boolean(assignment.isPinned);
+}
+
+/**
+ * Appends new members to an existing SpecialVisitationAssignment without duplicates
+ * and updates assignedCount automatically.
  */
 export function addMembersToSpecialAssignment(
   assignment: SpecialVisitationAssignment,
-  membersToAdd: Member[]
+  membersToAdd: Member[],
+  defaultPinned?: boolean
 ): { updated: SpecialVisitationAssignment; addedCount: number } {
   const existingIds = new Set(assignment.members.map((m) => m.memberId));
-  const additions = membersToAdd
+  const pinForNew = defaultPinned !== undefined ? defaultPinned : Boolean(assignment.isPinned);
+  const additions: SpecialAssignmentMember[] = membersToAdd
     .filter((m) => !existingIds.has(m.id))
     .map((m) => ({
       memberId: m.id,
       memberName: m.fullName,
       phone: m.phone,
       isVisited: false,
+      isPinned: pinForNew,
     }));
 
   if (additions.length === 0) {
     return { updated: assignment, addedCount: 0 };
   }
 
-  const nextMembers = [...assignment.members, ...additions];
+  const normalizedExisting: SpecialAssignmentMember[] = assignment.members.map((item) => ({
+    ...item,
+    isPinned: isSpecialMemberPinned(assignment, item),
+  }));
+  const nextMembers = [...normalizedExisting, ...additions];
+  const anyPinned = nextMembers.some((item) => Boolean(item.isPinned));
   return {
     updated: {
       ...assignment,
+      isPinned: anyPinned,
       assignedCount: nextMembers.length,
       members: nextMembers,
     },
@@ -2187,46 +2210,217 @@ export function addMembersToSpecialAssignment(
 }
 
 /**
- * Removes a single member from a SpecialVisitationAssignment and recalculates assignedCount.
+ * Removes a single member from a SpecialVisitationAssignment and recalculates assignedCount and isPinned.
  */
 export function removeMemberFromSpecialAssignment(
   assignment: SpecialVisitationAssignment,
   memberId: string
 ): SpecialVisitationAssignment {
-  const nextMembers = assignment.members.filter((m) => m.memberId !== memberId);
+  const nextMembers = assignment.members
+    .filter((m) => m.memberId !== memberId)
+    .map((m) => ({ ...m, isPinned: isSpecialMemberPinned(assignment, m) }));
   return {
     ...assignment,
+    isPinned: nextMembers.some((m) => Boolean(m.isPinned)),
     assignedCount: nextMembers.length,
     members: nextMembers,
   };
 }
 
 /**
+ * Toggles the pinned status of a single member inside a SpecialVisitationAssignment
+ * without disturbing the pinned state of sibling members.
+ */
+export function toggleMemberPinnedInSpecialAssignment(
+  assignment: SpecialVisitationAssignment,
+  memberId: string
+): { updated: SpecialVisitationAssignment; nextMemberPinned: boolean } {
+  let nextMemberPinned = false;
+  const nextMembers: SpecialAssignmentMember[] = assignment.members.map((item) => {
+    const currentlyPinned = isSpecialMemberPinned(assignment, item);
+    if (item.memberId === memberId) {
+      nextMemberPinned = !currentlyPinned;
+      return { ...item, isPinned: nextMemberPinned };
+    }
+    return { ...item, isPinned: currentlyPinned };
+  });
+  return {
+    updated: {
+      ...assignment,
+      isPinned: nextMembers.some((m) => Boolean(m.isPinned)),
+      members: nextMembers,
+    },
+    nextMemberPinned,
+  };
+}
+
+/**
+ * Removes specified memberIds from all assignments except an optional kept assignment ID,
+ * dropping any assignment that becomes empty. Used when manually reassigning or transferring members.
+ */
+export function removeMembersFromOtherAssignments(
+  assignments: SpecialVisitationAssignment[],
+  memberIds: Set<string>,
+  exceptAssignmentId?: string
+): SpecialVisitationAssignment[] {
+  if (memberIds.size === 0) return assignments;
+  const result: SpecialVisitationAssignment[] = [];
+  for (const a of assignments) {
+    if (exceptAssignmentId && a.id === exceptAssignmentId) {
+      result.push(a);
+      continue;
+    }
+    const hadAny = a.members.some((m) => memberIds.has(m.memberId));
+    if (!hadAny) {
+      result.push(a);
+      continue;
+    }
+    const remaining = a.members
+      .filter((m) => !memberIds.has(m.memberId))
+      .map((m) => ({ ...m, isPinned: isSpecialMemberPinned(a, m) }));
+    if (remaining.length > 0) {
+      result.push({
+        ...a,
+        isPinned: remaining.some((m) => Boolean(m.isPinned)),
+        assignedCount: remaining.length,
+        members: remaining,
+      });
+    }
+  }
+  return result;
+}
+
+/**
+ * Transfers a single member (even if currently pinned) from one servant's assignment
+ * directly to another servant's assignment, removing them from the source servant
+ * and either appending to an existing compatible assignment or creating a new one.
+ */
+export function transferMemberBetweenSpecialAssignments(params: {
+  assignments: SpecialVisitationAssignment[];
+  sourceAssignmentId: string;
+  member: Member;
+  targetServant: {
+    id?: string;
+    fullName: string;
+    role?: Role;
+    gender: Gender;
+  };
+  keepPinned: boolean;
+  todayDate: string;
+  nowISO?: string;
+}): { assignments: SpecialVisitationAssignment[]; moved: boolean } {
+  const {
+    assignments,
+    sourceAssignmentId,
+    member,
+    targetServant,
+    keepPinned,
+    todayDate,
+    nowISO = new Date().toISOString(),
+  } = params;
+
+  const source = assignments.find((a) => a.id === sourceAssignmentId);
+  if (!source) return { assignments, moved: false };
+  const sourceItem = source.members.find((m) => m.memberId === member.id);
+  if (!sourceItem) return { assignments, moved: false };
+
+  // Non-admin servants can only receive members matching their own gender
+  if (targetServant.role !== 'admin' && targetServant.gender !== member.gender) {
+    return { assignments, moved: false };
+  }
+
+  const targetNorm = normalizeArabic(targetServant.fullName);
+  // Remove member from source assignment (and any other stray copy)
+  const cleaned = removeMembersFromOtherAssignments(assignments, new Set([member.id]));
+
+  // Prefer an existing compatible assignment belonging to targetServant
+  const matchesTargetServant = (a: SpecialVisitationAssignment) =>
+    doesMemberMatchSector(member.gender, a.gender) &&
+    ((targetServant.id && a.servantId === targetServant.id) ||
+      normalizeArabic(a.servantName) === targetNorm);
+
+  const exactPinTarget = cleaned.find(
+    (a) => matchesTargetServant(a) && Boolean(a.isPinned) === keepPinned
+  );
+  const existingTarget = exactPinTarget ?? cleaned.find(matchesTargetServant);
+
+  if (existingTarget) {
+    const { updated } = addMembersToSpecialAssignment(existingTarget, [member], keepPinned);
+    return {
+      assignments: cleaned.map((a) => (a.id === existingTarget.id ? updated : a)),
+      moved: true,
+    };
+  }
+
+  const targetSector: SpecialAssignmentSector =
+    targetServant.role === 'admin' ? 'all' : member.gender;
+  const isOpen = keepPinned ? true : Boolean(source.isOpenEnded) || source.durationDays <= 0;
+  const newAssignment: SpecialVisitationAssignment = {
+    id: `sp-asg-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+    servantId: targetServant.id,
+    servantName: targetServant.fullName,
+    gender: targetSector,
+    assignedCount: 1,
+    durationDays: isOpen ? 0 : Math.max(1, source.durationDays),
+    isOpenEnded: isOpen,
+    durationAmount: isOpen ? undefined : source.durationAmount,
+    durationUnit: isOpen ? undefined : source.durationUnit,
+    isPinned: keepPinned,
+    startDate: todayDate,
+    createdAtUTC: nowISO,
+    members: [
+      {
+        memberId: member.id,
+        memberName: member.fullName,
+        phone: member.phone,
+        isVisited: false,
+        isPinned: keepPinned,
+      },
+    ],
+  };
+
+  return {
+    assignments: [newAssignment, ...cleaned],
+    moved: true,
+  };
+}
+
+/**
  * Resets special assignments when starting a new visitation cycle:
- * - Clears temporary (non-pinned) assignments.
- * - Preserves pinned assignments with their fixed members intact, resetting only their
- *   visited flags so the servant starts the new cycle with the same pinned members.
+ * - Clears temporary (non-pinned) members and assignments.
+ * - Preserves pinned members intact with their servant, resetting only their
+ *   visited flags so the servant starts the new cycle with their pinned members.
  */
 export function resetSpecialAssignmentsForNewCycle(
   assignments: SpecialVisitationAssignment[],
   newStartDate: string
 ): SpecialVisitationAssignment[] {
-  return assignments
-    .filter((a) => Boolean(a.isPinned) && a.members.length > 0)
-    .map((a) => ({
-      ...a,
-      startDate: newStartDate,
-      members: a.members.map((item) => ({
+  const preserved: SpecialVisitationAssignment[] = [];
+  for (const a of assignments) {
+    const pinnedMembers = a.members
+      .filter((item) => isSpecialMemberPinned(a, item))
+      .map((item) => ({
         ...item,
+        isPinned: true,
         isVisited: false,
         visitedBy: undefined,
         visitTimestampUTC: undefined,
-      })),
-    }));
+      }));
+    if (pinnedMembers.length > 0) {
+      preserved.push({
+        ...a,
+        isPinned: true,
+        assignedCount: pinnedMembers.length,
+        startDate: newStartDate,
+        members: pinnedMembers,
+      });
+    }
+  }
+  return preserved;
 }
 
 /**
- * Builds a Map<memberId, servantName> of all members currently pinned to a servant.
+ * Builds a Map<memberId, servantInfo> of all members currently pinned to a servant.
  */
 export function buildPinnedServantByMemberMap(
   assignments: SpecialVisitationAssignment[]
@@ -2234,9 +2428,9 @@ export function buildPinnedServantByMemberMap(
   const map = new Map<string, { servantName: string; servantId?: string; assignmentId: string }>();
   for (let i = 0; i < assignments.length; i++) {
     const a = assignments[i];
-    if (!a.isPinned) continue;
     for (let j = 0; j < a.members.length; j++) {
       const m = a.members[j];
+      if (!isSpecialMemberPinned(a, m)) continue;
       if (!map.has(m.memberId)) {
         map.set(m.memberId, {
           servantName: a.servantName,
@@ -2249,15 +2443,213 @@ export function buildPinnedServantByMemberMap(
   return map;
 }
 
+export function doesMemberMatchSector(
+  memberGender: Gender,
+  sector: SpecialAssignmentSector
+): boolean {
+  return sector === 'all' || memberGender === sector;
+}
+
+export function formatSpecialSectorLabel(sector: SpecialAssignmentSector): string {
+  if (sector === 'all') return 'شباب وشابات';
+  return sector === 'male' ? 'شباب' : 'شابات';
+}
+
+export interface MemberAttendanceStatusBadge {
+  status: 'present_recent' | 'absent' | 'never_attended';
+  label: string;
+  lastDateUTC: string | null;
+  effectiveDays: number | null;
+  skippedHolidays: number;
+}
+
+function formatArabicDaysRemainder(days: number): string {
+  if (days <= 0) return '';
+  if (days === 1) return 'يوم واحد';
+  if (days === 2) return 'يومين';
+  if (days <= 10) return `${days} أيام`;
+  return `${days} يوم`;
+}
+
+function formatArabicWeeksWord(weeks: number): string {
+  if (weeks === 1) return 'أسبوع';
+  if (weeks === 2) return 'أسبوعين';
+  if (weeks <= 10) return `${weeks} أسابيع`;
+  return `${weeks} أسبوع`;
+}
+
+function formatArabicMonthsWord(months: number): string {
+  if (months === 1) return 'شهر';
+  if (months === 2) return 'شهرين';
+  if (months <= 10) return `${months} شهور`;
+  return `${months} شهر`;
+}
+
 /**
- * Selects eligible unvisited members for a Special Visitation Assignment,
- * strictly matching gender, protecting members pinned to another servant, and
- * avoiding members already active in another special assignment.
+ * Computes a concise, holiday-aware attendance/absence badge for a member relative to
+ * referenceDateUTC (typically the latest recorded attendance date or today).
+ * - effectiveDays === 0 -> "حاضر في آخر أسبوع"
+ * - 1..6 days -> "غائب منذ يوم / يومين / X أيام"
+ * - 7..27 days -> "غائب منذ أسبوع / أسبوعين / 3 أسابيع" (+ optional days)
+ * - 28+ days -> "غائب منذ شهر / شهرين / X شهور" (+ optional weeks/days)
+ * - no attendance -> "لم يحضر من قبل"
+ */
+export function getMemberAttendanceStatusBadge(
+  memberId: string,
+  records: AttendanceRecord[],
+  referenceDateUTC: string = getCurrentUTCDate(),
+  summaryMap?: Map<string, MemberAttendanceSummary>,
+  holidayDatesOrSet?: readonly HolidayDateInput[] | Set<string>
+): MemberAttendanceStatusBadge {
+  const lastDateUTC = summaryMap
+    ? summaryMap.get(memberId)?.lastDateUTC ?? null
+    : getMemberAttendanceSummary(memberId, records).lastDateUTC;
+
+  if (!lastDateUTC) {
+    return {
+      status: 'never_attended',
+      label: 'لم يحضر من قبل',
+      lastDateUTC: null,
+      effectiveDays: null,
+      skippedHolidays: 0,
+    };
+  }
+
+  const eff = computeEffectiveAbsenceDays(lastDateUTC, referenceDateUTC, holidayDatesOrSet);
+  if (!eff) {
+    return {
+      status: 'never_attended',
+      label: 'لم يحضر من قبل',
+      lastDateUTC,
+      effectiveDays: null,
+      skippedHolidays: 0,
+    };
+  }
+
+  const { effectiveDays, skippedHolidays } = eff;
+  if (effectiveDays === 0) {
+    return {
+      status: 'present_recent',
+      label: 'حاضر في آخر أسبوع',
+      lastDateUTC,
+      effectiveDays: 0,
+      skippedHolidays,
+    };
+  }
+
+  if (effectiveDays < 7) {
+    return {
+      status: 'absent',
+      label: `غائب منذ ${formatArabicDaysRemainder(effectiveDays)}`,
+      lastDateUTC,
+      effectiveDays,
+      skippedHolidays,
+    };
+  }
+
+  if (effectiveDays < 28) {
+    const weeks = Math.floor(effectiveDays / 7);
+    const remDays = effectiveDays % 7;
+    const remPart =
+      remDays > 0
+        ? remDays === 1
+          ? ' ويوم'
+          : ` و${formatArabicDaysRemainder(remDays)}`
+        : '';
+    return {
+      status: 'absent',
+      label: `غائب منذ ${formatArabicWeeksWord(weeks)}${remPart}`,
+      lastDateUTC,
+      effectiveDays,
+      skippedHolidays,
+    };
+  }
+
+  const months = Math.floor(effectiveDays / 28);
+  const afterMonths = effectiveDays % 28;
+  const remWeeks = Math.floor(afterMonths / 7);
+  const remDays = afterMonths % 7;
+  let remPart = '';
+  if (remWeeks > 0) {
+    remPart = ` و${formatArabicWeeksWord(remWeeks)}`;
+  } else if (remDays > 0) {
+    remPart = remDays === 1 ? ' ويوم' : ` و${formatArabicDaysRemainder(remDays)}`;
+  }
+
+  return {
+    status: 'absent',
+    label: `غائب منذ ${formatArabicMonthsWord(months)}${remPart}`,
+    lastDateUTC,
+    effectiveDays,
+    skippedHolidays,
+  };
+}
+
+export interface RandomEligiblePoolStats {
+  eligibleCount: number;
+  pinnedExcludedCount: number;
+  assignedExcludedCount: number;
+}
+
+/**
+ * Computes exact live counts of members eligible for automatic (random) special visitation
+ * in a given sector, showing how many were excluded because they are pinned or already distributed.
+ */
+export function getRandomEligiblePoolStats(params: {
+  members: Member[];
+  existingSpecialAssignments: SpecialVisitationAssignment[];
+  gender: SpecialAssignmentSector;
+  excludeMemberIds?: string[];
+}): RandomEligiblePoolStats {
+  const { members, existingSpecialAssignments, gender, excludeMemberIds } = params;
+  const excludedSet = new Set(excludeMemberIds ?? []);
+  const pinnedMemberIds = new Set<string>();
+  const assignedMemberIds = new Set<string>();
+
+  for (const assign of existingSpecialAssignments) {
+    for (const item of assign.members) {
+      if (isSpecialMemberPinned(assign, item)) {
+        pinnedMemberIds.add(item.memberId);
+      } else {
+        assignedMemberIds.add(item.memberId);
+      }
+    }
+  }
+
+  let eligibleCount = 0;
+  let pinnedExcludedCount = 0;
+  let assignedExcludedCount = 0;
+
+  for (const m of members) {
+    if (!doesMemberMatchSector(m.gender, gender)) continue;
+    if (excludedSet.has(m.id)) continue;
+    if (pinnedMemberIds.has(m.id)) {
+      pinnedExcludedCount += 1;
+      continue;
+    }
+    if (assignedMemberIds.has(m.id)) {
+      assignedExcludedCount += 1;
+      continue;
+    }
+    if (!m.isVisited) {
+      eligibleCount += 1;
+    }
+  }
+
+  return { eligibleCount, pinnedExcludedCount, assignedExcludedCount };
+}
+
+/**
+ * Selects eligible unvisited members for a Special Visitation Assignment:
+ * - Manual mode: allows picking any sector-matching member (even if pinned elsewhere,
+ *   so admins can freely reassign/transfer pinned members).
+ * - Automatic/Random mode: STRICTLY excludes every member who is pinned to any servant
+ *   OR already distributed in an active special assignment, selecting only unassigned & unpinned members.
  */
 export function selectMembersForSpecialAssignment(params: {
   members: Member[];
   existingSpecialAssignments: SpecialVisitationAssignment[];
-  gender: Gender;
+  gender: SpecialAssignmentSector;
   count: number;
   manualMemberIds?: string[];
   excludeMemberIds?: string[];
@@ -2278,46 +2670,32 @@ export function selectMembersForSpecialAssignment(params: {
   if (manualMemberIds && manualMemberIds.length > 0) {
     const set = new Set(manualMemberIds);
     return members.filter(
-      (m) => set.has(m.id) && !excludedSet.has(m.id) && m.gender === gender
+      (m) => set.has(m.id) && !excludedSet.has(m.id) && doesMemberMatchSector(m.gender, gender)
     );
   }
 
-  const activeAssignedIds = new Set<string>();
   const pinnedMemberIds = new Set<string>();
+  const assignedMemberIds = new Set<string>();
   for (const assign of existingSpecialAssignments) {
     for (const item of assign.members) {
-      if (assign.isPinned) {
+      if (isSpecialMemberPinned(assign, item)) {
         pinnedMemberIds.add(item.memberId);
       }
-      if (!item.isVisited) activeAssignedIds.add(item.memberId);
+      assignedMemberIds.add(item.memberId);
     }
   }
 
-  const primaryPool = members.filter(
+  // Strictly pick ONLY unassigned & unpinned members who haven't been visited yet
+  const eligiblePool = members.filter(
     (m) =>
-      m.gender === gender &&
+      doesMemberMatchSector(m.gender, gender) &&
       !m.isVisited &&
       !excludedSet.has(m.id) &&
       !pinnedMemberIds.has(m.id) &&
-      !activeAssignedIds.has(m.id)
+      !assignedMemberIds.has(m.id)
   );
-  // If primary pool is smaller than requested count, allow remaining unvisited (non-pinned) of same gender
-  const fallbackPool =
-    primaryPool.length >= count
-      ? primaryPool
-      : [
-          ...primaryPool,
-          ...members.filter(
-            (m) =>
-              m.gender === gender &&
-              !m.isVisited &&
-              !excludedSet.has(m.id) &&
-              !pinnedMemberIds.has(m.id) &&
-              activeAssignedIds.has(m.id)
-          ),
-        ];
 
-  const shuffled = [...fallbackPool];
+  const shuffled = [...eligiblePool];
   for (let i = shuffled.length - 1; i > 0; i--) {
     const j = Math.floor(randomFn() * (i + 1));
     [shuffled[i], shuffled[j]] = [shuffled[j], shuffled[i]];

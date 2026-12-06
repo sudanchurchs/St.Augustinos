@@ -22,6 +22,7 @@ import {
   countActiveServantPermissions,
   countSkippedHolidaysBetween,
   DEFAULT_CLOUD_WEB_APP_URL,
+  doesMemberMatchSector,
   evaluateAutoNotificationResponse,
   NEW_MEMBER_WHATSAPP_RECIPIENTS,
   TELEGRAM_BOT_URL,
@@ -33,6 +34,7 @@ import {
   findDatabaseSheetName,
   findDuplicateMember,
   formatSpecialDurationLabel,
+  formatSpecialSectorLabel,
   formatTimeWithSecondsFromUTC,
   getAllowedTabsForUser,
   getApprovedUsers,
@@ -40,6 +42,8 @@ import {
   getBirthdaysBreakdownUTC,
   getCloudSnapshotSignature,
   getMembersCollectionSignature,
+  getMemberAttendanceStatusBadge,
+  getRandomEligiblePoolStats,
   getUsersCollectionSignature,
   getCurrentEgyptDate,
   getCurrentEgyptTime,
@@ -53,6 +57,7 @@ import {
   getVisibleMembersForUser,
   groupAttendanceDatesHierarchy,
   isAutoWhatsAppDeliveredAll,
+  isSpecialMemberPinned,
   matchesArabicSearch,
   matchesMemberSearch,
   normalizeArabic,
@@ -65,6 +70,7 @@ import {
   parsePhoneToCountryAndLocal,
   parseSheetMatrixToMembers,
   removeMemberFromSpecialAssignment,
+  removeMembersFromOtherAssignments,
   resetSpecialAssignmentsForNewCycle,
   resetVisitationCycle,
   resolveInitialCloudSyncConfig,
@@ -75,7 +81,9 @@ import {
   sortMembersUnvisitedFirst,
   summarizeMembersDataIssues,
   toggleMemberAttendance,
+  toggleMemberPinnedInSpecialAssignment,
   toggleUserAdminRoleWithPermissions,
+  transferMemberBetweenSpecialAssignments,
   validateCountryPhone,
   validateExistingMemberPhone,
   validateMemberBirthDate,
@@ -1748,4 +1756,205 @@ test('Pinned special visitation assignments support adding/removing members, blo
   assert.notEqual(getCloudSnapshotSignature(baseSnap), getCloudSnapshotSignature(openSnap));
   assert.notEqual(getCloudSnapshotSignature(baseSnap), getCloudSnapshotSignature(monthSnap));
 });
+
+test('Admin all-sector special visitation selects boys, girls, or both together seamlessly', () => {
+  assert.equal(doesMemberMatchSector('male', 'all'), true);
+  assert.equal(doesMemberMatchSector('female', 'all'), true);
+  assert.equal(doesMemberMatchSector('male', 'male'), true);
+  assert.equal(doesMemberMatchSector('female', 'male'), false);
+  assert.equal(formatSpecialSectorLabel('all'), 'شباب وشابات');
+  assert.equal(formatSpecialSectorLabel('male'), 'شباب');
+  assert.equal(formatSpecialSectorLabel('female'), 'شابات');
+
+  const mixedMembers: Member[] = [
+    { id: 'b1', fullName: 'مينا عادل ثابت', phone: '+201011111111', birthDate: '2001-01-01', gender: 'male', isVisited: false },
+    { id: 'g1', fullName: 'مريم هاني فوزي', phone: '+201022222222', birthDate: '2001-02-02', gender: 'female', isVisited: false },
+    { id: 'b2', fullName: 'بيتر سامي كامل', phone: '+201033333333', birthDate: '2001-03-03', gender: 'male', isVisited: false },
+    { id: 'g2', fullName: 'مارينا نبيل زكي', phone: '+201044444444', birthDate: '2001-04-04', gender: 'female', isVisited: false },
+  ];
+
+  // Manual pick with gender: 'all' keeps BOTH males and females
+  const manualMixed = selectMembersForSpecialAssignment({
+    members: mixedMembers,
+    existingSpecialAssignments: [],
+    gender: 'all',
+    count: 2,
+    manualMemberIds: ['b1', 'g1'],
+  });
+  assert.deepEqual(manualMixed.map((m) => m.id).sort(), ['b1', 'g1']);
+
+  // Random pick with gender: 'all' draws from both genders
+  const randomMixed = selectMembersForSpecialAssignment({
+    members: mixedMembers,
+    existingSpecialAssignments: [],
+    gender: 'all',
+    count: 4,
+    randomFn: () => 0.5,
+  });
+  assert.equal(randomMixed.length, 4);
+  assert.equal(randomMixed.some((m) => m.gender === 'male'), true);
+  assert.equal(randomMixed.some((m) => m.gender === 'female'), true);
+});
+
+test('getMemberAttendanceStatusBadge shows present last week, days, weeks, months, holiday skipping, and never attended accurately', () => {
+  const ref = '2026-12-01';
+  const attRecs: AttendanceRecord[] = [
+    { id: 'r1', memberId: 'm-present', dateUTC: '2026-12-01', timestampUTC: '2026-12-01T17:00:00Z', recordedById: 'a1', recordedByName: 'admin' },
+    { id: 'r2', memberId: 'm-3days', dateUTC: '2026-11-28', timestampUTC: '2026-11-28T17:00:00Z', recordedById: 'a1', recordedByName: 'admin' },
+    { id: 'r3', memberId: 'm-1week', dateUTC: '2026-11-24', timestampUTC: '2026-11-24T17:00:00Z', recordedById: 'a1', recordedByName: 'admin' },
+    { id: 'r4', memberId: 'm-2weeks', dateUTC: '2026-11-17', timestampUTC: '2026-11-17T17:00:00Z', recordedById: 'a1', recordedByName: 'admin' },
+    { id: 'r5', memberId: 'm-1month', dateUTC: '2026-11-03', timestampUTC: '2026-11-03T17:00:00Z', recordedById: 'a1', recordedByName: 'admin' },
+    { id: 'r6', memberId: 'm-2months', dateUTC: '2026-10-06', timestampUTC: '2026-10-06T17:00:00Z', recordedById: 'a1', recordedByName: 'admin' },
+  ];
+  const summary = buildAttendanceSummaryMap(attRecs);
+
+  const bPresent = getMemberAttendanceStatusBadge('m-present', attRecs, ref, summary);
+  assert.equal(bPresent.status, 'present_recent');
+  assert.equal(bPresent.label, 'حاضر في آخر أسبوع');
+
+  const b3Days = getMemberAttendanceStatusBadge('m-3days', attRecs, ref, summary);
+  assert.equal(b3Days.status, 'absent');
+  assert.equal(b3Days.label, 'غائب منذ 3 أيام');
+
+  const b1Week = getMemberAttendanceStatusBadge('m-1week', attRecs, ref, summary);
+  assert.equal(b1Week.label, 'غائب منذ أسبوع');
+
+  const b2Weeks = getMemberAttendanceStatusBadge('m-2weeks', attRecs, ref, summary);
+  assert.equal(b2Weeks.label, 'غائب منذ أسبوعين');
+
+  const b1Month = getMemberAttendanceStatusBadge('m-1month', attRecs, ref, summary);
+  assert.equal(b1Month.label, 'غائب منذ شهر');
+
+  const b2Months = getMemberAttendanceStatusBadge('m-2months', attRecs, ref, summary);
+  assert.equal(b2Months.label, 'غائب منذ شهرين');
+
+  const bNever = getMemberAttendanceStatusBadge('m-never', attRecs, ref, summary);
+  assert.equal(bNever.status, 'never_attended');
+  assert.equal(bNever.label, 'لم يحضر من قبل');
+
+  // Holiday skipping: if 2026-11-24 was a holiday, m-2weeks (last attended 2026-11-17) is only 1 week absent!
+  const bHolidayAdjusted = getMemberAttendanceStatusBadge('m-2weeks', attRecs, ref, summary, ['2026-11-24']);
+  assert.equal(bHolidayAdjusted.label, 'غائب منذ أسبوع');
+  assert.equal(bHolidayAdjusted.skippedHolidays, 1);
+});
+
+test('Auto-generation strictly excludes pinned & already-assigned members; pinned members can be unpinned, removed, or transferred flexibly', () => {
+  const boys: Member[] = [
+    { id: 'b1', fullName: 'مينا عادل ثابت', phone: '+201011111111', birthDate: '2001-01-01', gender: 'male', isVisited: false },
+    { id: 'b2', fullName: 'بيتر سامي كامل', phone: '+201022222222', birthDate: '2001-02-02', gender: 'male', isVisited: false },
+    { id: 'b3', fullName: 'كيرلس هاني فوزي', phone: '+201033333333', birthDate: '2001-03-03', gender: 'male', isVisited: false },
+    { id: 'b4', fullName: 'أبانوب نبيل زكي', phone: '+201044444444', birthDate: '2001-04-04', gender: 'male', isVisited: false },
+    { id: 'b5', fullName: 'جورج ماهر شكري', phone: '+201055555555', birthDate: '2001-05-05', gender: 'male', isVisited: false },
+  ];
+
+  // Servant A has b1 & b2 PINNED; Servant B has b3 temporarily assigned (non-pinned)
+  const spA: SpecialVisitationAssignment = {
+    id: 'sp-a',
+    servantId: 'srv-a',
+    servantName: 'خادم أول',
+    gender: 'male',
+    assignedCount: 2,
+    durationDays: 0,
+    isOpenEnded: true,
+    isPinned: true,
+    startDate: '2026-12-01',
+    createdAtUTC: '2026-12-01T10:00:00Z',
+    members: [
+      { memberId: 'b1', memberName: boys[0].fullName, phone: boys[0].phone, isVisited: false, isPinned: true },
+      { memberId: 'b2', memberName: boys[1].fullName, phone: boys[1].phone, isVisited: false, isPinned: true },
+    ],
+  };
+  const spB: SpecialVisitationAssignment = {
+    id: 'sp-b',
+    servantId: 'srv-b',
+    servantName: 'خادم ثاني',
+    gender: 'male',
+    assignedCount: 1,
+    durationDays: 7,
+    isOpenEnded: false,
+    isPinned: false,
+    startDate: '2026-12-01',
+    createdAtUTC: '2026-12-01T10:00:00Z',
+    members: [
+      { memberId: 'b3', memberName: boys[2].fullName, phone: boys[2].phone, isVisited: false, isPinned: false },
+    ],
+  };
+
+  // 1. Pool stats accurately count 2 eligible (b4, b5), 2 pinned excluded (b1, b2), 1 assigned excluded (b3)
+  const stats = getRandomEligiblePoolStats({
+    members: boys,
+    existingSpecialAssignments: [spA, spB],
+    gender: 'male',
+  });
+  assert.deepEqual(stats, { eligibleCount: 2, pinnedExcludedCount: 2, assignedExcludedCount: 1 });
+
+  // 2. Random auto-generation asking for 5 members ONLY returns b4 & b5 — NEVER steals pinned (b1, b2) or assigned (b3)!
+  const autoSelected = selectMembersForSpecialAssignment({
+    members: boys,
+    existingSpecialAssignments: [spA, spB],
+    gender: 'male',
+    count: 5,
+    randomFn: () => 0.5,
+  });
+  assert.deepEqual(autoSelected.map((m) => m.id).sort(), ['b4', 'b5']);
+
+  // 3. Unpinning b2 individually from spA leaves b1 pinned, makes b2 unpinned
+  const { updated: spAAfterUnpin, nextMemberPinned } = toggleMemberPinnedInSpecialAssignment(spA, 'b2');
+  assert.equal(nextMemberPinned, false);
+  assert.equal(spAAfterUnpin.isPinned, true); // b1 is still pinned
+  assert.equal(isSpecialMemberPinned(spAAfterUnpin, spAAfterUnpin.members[0]), true);
+  assert.equal(isSpecialMemberPinned(spAAfterUnpin, spAAfterUnpin.members[1]), false);
+
+  // Cycle reset keeps ONLY individually-pinned b1 and drops unpinned b2 & spB
+  const afterCycle = resetSpecialAssignmentsForNewCycle([spAAfterUnpin, spB], '2026-12-10');
+  assert.equal(afterCycle.length, 1);
+  assert.deepEqual(afterCycle[0].members.map((m) => m.memberId), ['b1']);
+
+  // 4. Transferring pinned member b1 directly from Servant A to Servant B removes b1 from Servant A and attaches to Servant B
+  const transferred = transferMemberBetweenSpecialAssignments({
+    assignments: [spA, spB],
+    sourceAssignmentId: 'sp-a',
+    member: boys[0],
+    targetServant: { id: 'srv-b', fullName: 'خادم ثاني', role: 'servant', gender: 'male' },
+    keepPinned: true,
+    todayDate: '2026-12-06',
+    nowISO: '2026-12-06T12:00:00Z',
+  });
+  assert.equal(transferred.moved, true);
+  const newSpA = transferred.assignments.find((a) => a.id === 'sp-a');
+  const newSpB = transferred.assignments.find((a) => a.id === 'sp-b');
+  assert.deepEqual(newSpA?.members.map((m) => m.memberId), ['b2']);
+  assert.deepEqual(newSpB?.members.map((m) => m.memberId).sort(), ['b1', 'b3']);
+  assert.equal(
+    isSpecialMemberPinned(newSpB!, newSpB!.members.find((m) => m.memberId === 'b1')!),
+    true
+  );
+  assert.equal(
+    isSpecialMemberPinned(newSpB!, newSpB!.members.find((m) => m.memberId === 'b3')!),
+    false
+  );
+
+  // 5. Transferring the LAST member (b2) out of Servant A deletes empty source assignment and creates a new assignment for Servant C
+  const transferredLast = transferMemberBetweenSpecialAssignments({
+    assignments: transferred.assignments,
+    sourceAssignmentId: 'sp-a',
+    member: boys[1],
+    targetServant: { id: 'srv-c', fullName: 'خادم ثالث', role: 'servant', gender: 'male' },
+    keepPinned: true,
+    todayDate: '2026-12-06',
+    nowISO: '2026-12-06T12:05:00Z',
+  });
+  assert.equal(transferredLast.moved, true);
+  assert.equal(transferredLast.assignments.some((a) => a.id === 'sp-a'), false);
+  const spC = transferredLast.assignments.find((a) => a.servantId === 'srv-c');
+  assert.ok(spC);
+  assert.equal(spC!.isPinned, true);
+  assert.deepEqual(spC!.members.map((m) => m.memberId), ['b2']);
+
+  // 6. Manual reassignment helper cleanly strips moved members from previous assignments
+  const afterManualStrip = removeMembersFromOtherAssignments(transferredLast.assignments, new Set(['b2']));
+  assert.equal(afterManualStrip.some((a) => a.servantId === 'srv-c'), false);
+});
+
+
 

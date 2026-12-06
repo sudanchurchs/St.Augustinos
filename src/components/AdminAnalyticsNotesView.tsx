@@ -24,12 +24,15 @@ import {
   buildWhatsAppUrl,
   filterMembersByExactAbsenceBucket,
   formatSpecialDurationLabel,
+  formatSpecialSectorLabel,
   formatTimeFromUTC,
   getApprovedUsers,
   getExactAbsenceDayRange,
   getLatestAttendanceDate,
+  getMemberAttendanceStatusBadge,
   getPendingServantRegistrations,
   matchesArabicSearch,
+  normalizeHolidayDateSet,
 } from '../utils/augustineLogic';
 import { WhatsAppIcon } from './WhatsAppIcon';
 
@@ -64,6 +67,18 @@ export const AdminAnalyticsNotesView: React.FC = () => {
   const [absenceDurationUnit, setAbsenceDurationUnit] = useState<AbsenceDurationUnit>('week');
 
   const memberMap = useMemo(() => new Map(members.map((m) => [m.id, m])), [members]);
+  const analyticsAttendanceSummaryMap = useMemo(
+    () => buildAttendanceSummaryMap(attendanceRecords),
+    [attendanceRecords]
+  );
+  const analyticsHolidaySet = useMemo(
+    () => normalizeHolidayDateSet(holidayDates),
+    [holidayDates]
+  );
+  const analyticsLatestAttendanceDate = useMemo(
+    () => getLatestAttendanceDate(attendanceRecords) ?? todayUTC,
+    [attendanceRecords, todayUTC]
+  );
   const pendingRegistrations = useMemo(
     () => getPendingServantRegistrations(users),
     [users]
@@ -411,12 +426,14 @@ export const AdminAnalyticsNotesView: React.FC = () => {
                           </h4>
                           <span
                             className={`px-2 py-0.5 rounded text-[10px] font-bold ${
-                              assign.gender === 'male'
+                              assign.gender === 'all'
+                                ? 'bg-amber-100 text-amber-900 dark:bg-amber-950/60 dark:text-amber-300'
+                                : assign.gender === 'male'
                                 ? 'bg-indigo-100 text-indigo-800 dark:bg-indigo-950/60 dark:text-indigo-300'
                                 : 'bg-rose-100 text-rose-800 dark:bg-rose-950/60 dark:text-rose-300'
                             }`}
                           >
-                            {assign.gender === 'male' ? 'شباب' : 'شابات'}
+                            {formatSpecialSectorLabel(assign.gender)}
                           </span>
                           {assign.isPinned && (
                             <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-bold bg-violet-100 text-violet-900 dark:bg-violet-950/70 dark:text-violet-200 border border-violet-300/80 dark:border-violet-700">
@@ -459,6 +476,24 @@ export const AdminAnalyticsNotesView: React.FC = () => {
                       {assign.members.map((item, idx) => {
                         const hasValidPhone = Boolean(item.phone && item.phone !== '—');
                         const whatsappMsg = `سلام ونعمة يا ${item.memberName.split(' ')[0]}، وحشتنا في أسرة القديس أغسطينوس! بنطمن عليك ونتمنى نشوفك قريب.`;
+                        const memberObj = memberMap.get(item.memberId);
+                        const attStatus = getMemberAttendanceStatusBadge(
+                          item.memberId,
+                          attendanceRecords,
+                          analyticsLatestAttendanceDate,
+                          analyticsAttendanceSummaryMap,
+                          analyticsHolidaySet
+                        );
+                        const attBadgeClass =
+                          attStatus.status === 'present_recent'
+                            ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800'
+                            : attStatus.status === 'never_attended'
+                            ? 'bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300 border-slate-200 dark:border-slate-700'
+                            : (attStatus.effectiveDays ?? 0) >= 28
+                            ? 'bg-rose-100 text-rose-800 dark:bg-rose-950/60 dark:text-rose-300 border-rose-200 dark:border-rose-800'
+                            : (attStatus.effectiveDays ?? 0) >= 14
+                            ? 'bg-orange-100 text-orange-900 dark:bg-orange-950/60 dark:text-orange-300 border-orange-200 dark:border-orange-800'
+                            : 'bg-amber-100 text-amber-900 dark:bg-amber-950/60 dark:text-amber-300 border-amber-200 dark:border-amber-800';
 
                         return (
                           <div
@@ -470,11 +505,34 @@ export const AdminAnalyticsNotesView: React.FC = () => {
                             }`}
                           >
                             <div className="min-w-0">
-                              <p className="text-xs sm:text-sm font-bold text-[#0E2A47] dark:text-slate-100">
-                                <span className="font-mono text-slate-400">{idx + 1}.</span>{' '}
-                                {item.memberName}
-                              </p>
-                              <p className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <p className="text-xs sm:text-sm font-bold text-[#0E2A47] dark:text-slate-100">
+                                  <span className="font-mono text-slate-400">{idx + 1}.</span>{' '}
+                                  {item.memberName}
+                                </p>
+                                {assign.gender === 'all' && memberObj && (
+                                  <span
+                                    className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${
+                                      memberObj.gender === 'male'
+                                        ? 'bg-indigo-100 text-indigo-800 dark:bg-indigo-950/60 dark:text-indigo-300'
+                                        : 'bg-rose-100 text-rose-800 dark:bg-rose-950/60 dark:text-rose-300'
+                                    }`}
+                                  >
+                                    {memberObj.gender === 'male' ? 'شباب' : 'شابات'}
+                                  </span>
+                                )}
+                                <span
+                                  title={
+                                    attStatus.lastDateUTC
+                                      ? `آخر حضور: ${attStatus.lastDateUTC}`
+                                      : 'لم يسجل له حضور بعد'
+                                  }
+                                  className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-bold border ${attBadgeClass}`}
+                                >
+                                  {attStatus.label}
+                                </span>
+                              </div>
+                              <p className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400 mt-0.5">
                                 {item.phone}
                               </p>
                               {item.isVisited && item.visitTimestampUTC && (

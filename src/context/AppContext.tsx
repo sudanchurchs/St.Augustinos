@@ -14,6 +14,7 @@ import type {
   Gender,
   HolidayDate,
   Member,
+  SpecialAssignmentSector,
   SpecialDurationUnit,
   SpecialVisitationAssignment,
   TabId,
@@ -53,6 +54,7 @@ import {
   normalizePasswordForCompare,
   type ParsedAttendanceHit,
   removeMemberFromSpecialAssignment,
+  removeMembersFromOtherAssignments,
   resetSpecialAssignmentsForNewCycle,
   resetVisitationCycle,
   resolveInitialCloudSyncConfig,
@@ -63,6 +65,8 @@ import {
   sortMembersAlphabetically,
   TELEGRAM_BOT_USERNAME,
   toggleMemberAttendance,
+  toggleMemberPinnedInSpecialAssignment,
+  transferMemberBetweenSpecialAssignments,
   validateMemberBirthDate,
   validateMemberGender,
 } from '../utils/augustineLogic';
@@ -73,10 +77,10 @@ function getSpecialAssignmentsSignature(list: SpecialVisitationAssignment[]): st
   let out = `${list.length}:`;
   for (let i = 0; i < list.length; i++) {
     const a = list[i];
-    out += `${a.id}|${a.servantName}|${a.durationDays}|${a.isOpenEnded ? 1 : 0}|${a.durationAmount ?? ''}|${a.durationUnit ?? ''}|${a.isPinned ? 1 : 0}|${a.startDate}|${a.members.length}:`;
+    out += `${a.id}|${a.servantName}|${a.gender}|${a.durationDays}|${a.isOpenEnded ? 1 : 0}|${a.durationAmount ?? ''}|${a.durationUnit ?? ''}|${a.isPinned ? 1 : 0}|${a.startDate}|${a.members.length}:`;
     for (let j = 0; j < a.members.length; j++) {
       const m = a.members[j];
-      out += `${m.memberId}:${m.isVisited ? 1 : 0}:${m.visitTimestampUTC ?? ''},`;
+      out += `${m.memberId}:${m.isVisited ? 1 : 0}:${m.isPinned === undefined ? '' : m.isPinned ? 1 : 0}:${m.visitTimestampUTC ?? ''},`;
     }
     out += ';';
   }
@@ -172,7 +176,7 @@ interface AppContextValue {
   createSpecialAssignment: (params: {
     servantName: string;
     servantId?: string;
-    gender: Gender;
+    gender: SpecialAssignmentSector;
     count: number;
     durationDays: number;
     isOpenEnded?: boolean;
@@ -187,6 +191,13 @@ interface AppContextValue {
   ) => number;
   removeMemberFromSpecialAssignmentById: (assignmentId: string, memberId: string) => void;
   toggleSpecialAssignmentPinned: (assignmentId: string) => void;
+  toggleSpecialMemberPinned: (assignmentId: string, memberId: string) => void;
+  transferSpecialAssignmentMember: (params: {
+    sourceAssignmentId: string;
+    memberId: string;
+    targetServantId: string;
+    keepPinned: boolean;
+  }) => boolean;
   updateSpecialAssignmentDuration: (
     assignmentId: string,
     params: {
@@ -1621,7 +1632,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     (params: {
       servantName: string;
       servantId?: string;
-      gender: Gender;
+      gender: SpecialAssignmentSector;
       count: number;
       durationDays: number;
       isOpenEnded?: boolean;
@@ -1645,6 +1656,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
       const resolvedName = matchedUser?.fullName ?? cleanServantName;
       const resolvedNorm = normalizeArabic(resolvedName);
+      // Only Admins can receive mixed ('all') or cross-sector visitation assignments;
+      // regular servants remain strictly isolated to their own gender.
+      const resolvedSector: SpecialAssignmentSector =
+        matchedUser && matchedUser.role !== 'admin' ? matchedUser.gender : params.gender;
       const isOpenEnded = Boolean(params.isOpenEnded) || params.durationDays <= 0;
       const safeDurationDays = isOpenEnded ? 0 : Math.max(1, Math.floor(params.durationDays));
 
@@ -1654,7 +1669,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         ? currentSp.find(
             (a) =>
               a.isPinned &&
-              a.gender === params.gender &&
+              a.gender === resolvedSector &&
               ((matchedUser && a.servantId === matchedUser.id) ||
                 normalizeArabic(a.servantName) === resolvedNorm)
           )
@@ -1667,26 +1682,38 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       const selected = selectMembersForSpecialAssignment({
         members: currentMembers,
         existingSpecialAssignments: currentSp,
-        gender: params.gender,
+        gender: resolvedSector,
         count: Math.max(1, params.count),
         manualMemberIds: params.manualMemberIds,
         excludeMemberIds: excludeIds,
       });
 
       if (selected.length === 0) {
+        const isManual = Boolean(params.manualMemberIds && params.manualMemberIds.length > 0);
         pushToast(
           existingPinned
-            ? `جميع المخدومين المختارين مثبتون بالفعل مع الخادم ${existingPinned.servantName} أو لا يوجد مخدومون متاحون`
+            ? `جميع المخدومين المتاحين مثبتون بالفعل مع الخادم ${existingPinned.servantName} أو موزّعون مع خدام آخرين`
+            : !isManual
+            ? 'لا يوجد مخدومون غير موزّعين أو غير مثبتين متاحون للتوليد العشوائي في هذا القطاع (يمكنك الاختيار اليدوي أو إلغاء التثبيت/النقل)'
+            : resolvedSector === 'all'
+            ? 'لا يوجد مخدومون غير مفتقدين متاحون حالياً'
             : `لا يوجد مخدومون غير مفتقدين متاحون في قطاع ${
-                params.gender === 'male' ? 'الشباب' : 'الشابات'
+                resolvedSector === 'male' ? 'الشباب' : 'الشابات'
               }`,
           'warning'
         );
         return 0;
       }
 
+      const isManualPick = Boolean(params.manualMemberIds && params.manualMemberIds.length > 0);
+      const selectedIdSet = new Set(selected.map((m) => m.id));
+
       if (existingPinned) {
-        const { updated, addedCount } = addMembersToSpecialAssignment(existingPinned, selected);
+        const { updated, addedCount } = addMembersToSpecialAssignment(
+          existingPinned,
+          selected,
+          true
+        );
         if (addedCount === 0) {
           pushToast('المخدومون المختارون مضافون بالفعل في هذه القائمة المثبتة', 'info');
           return 0;
@@ -1698,9 +1725,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           durationAmount: isOpenEnded ? undefined : params.durationAmount,
           durationUnit: isOpenEnded ? undefined : params.durationUnit,
         };
-        setSpecialAssignments((prev) =>
-          prev.map((a) => (a.id === existingPinned.id ? merged : a))
-        );
+        setSpecialAssignments((prev) => {
+          const base = isManualPick
+            ? removeMembersFromOtherAssignments(prev, selectedIdSet, existingPinned.id)
+            : prev;
+          return base.map((a) => (a.id === existingPinned.id ? merged : a));
+        });
         markLocalEdit();
         pushToast(
           `تمت إضافة ${addedCount} مخدومين إلى القائمة المثبتة للخادم ${existingPinned.servantName} بنجاح ✅`,
@@ -1711,17 +1741,18 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
       const nowDate = new Date();
       const nowISO = nowDate.toISOString();
+      const pinFlag = Boolean(params.isPinned);
       const newAssignment: SpecialVisitationAssignment = {
         id: `sp-asg-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
         servantId: matchedUser?.id,
         servantName: resolvedName,
-        gender: params.gender,
+        gender: resolvedSector,
         assignedCount: selected.length,
         durationDays: safeDurationDays,
         isOpenEnded,
         durationAmount: isOpenEnded ? undefined : params.durationAmount,
         durationUnit: isOpenEnded ? undefined : params.durationUnit,
-        isPinned: Boolean(params.isPinned),
+        isPinned: pinFlag,
         startDate: getCurrentEgyptDate(nowDate),
         createdAtUTC: nowISO,
         members: selected.map((m) => ({
@@ -1729,13 +1760,17 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           memberName: m.fullName,
           phone: m.phone,
           isVisited: false,
+          isPinned: pinFlag,
         })),
       };
 
-      setSpecialAssignments((prev) => [newAssignment, ...prev]);
+      setSpecialAssignments((prev) => {
+        const base = isManualPick ? removeMembersFromOtherAssignments(prev, selectedIdSet) : prev;
+        return [newAssignment, ...base];
+      });
       markLocalEdit();
       pushToast(
-        params.isPinned
+        pinFlag
           ? `تم تثبيت ${selected.length} مخدومين مع الخادم ${newAssignment.servantName} بنجاح ✅`
           : `تم توليد تكليف الافتقاد الخاص للخادم ${newAssignment.servantName} (${selected.length} مخدومين) بنجاح ✅`,
         'success'
@@ -1765,7 +1800,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       });
 
       if (selected.length === 0) {
-        pushToast('لا يوجد مخدومون جدد متاحون للإضافة في هذا القطاع', 'warning');
+        pushToast(
+          params.manualMemberIds && params.manualMemberIds.length > 0
+            ? 'لا يوجد مخدومون جدد متاحون للإضافة في هذا القطاع'
+            : 'جميع المخدومين الآخرين في هذا القطاع مثبتون أو موزّعون حالياً مع خدام آخرين',
+          'warning'
+        );
         return 0;
       }
 
@@ -1775,7 +1815,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         return 0;
       }
 
-      setSpecialAssignments((prev) => prev.map((a) => (a.id === assignmentId ? updated : a)));
+      const isManualPick = Boolean(params.manualMemberIds && params.manualMemberIds.length > 0);
+      const selectedIdSet = new Set(selected.map((m) => m.id));
+      setSpecialAssignments((prev) => {
+        const base = isManualPick
+          ? removeMembersFromOtherAssignments(prev, selectedIdSet, assignmentId)
+          : prev;
+        return base.map((a) => (a.id === assignmentId ? updated : a));
+      });
       markLocalEdit();
       pushToast(
         `تمت إضافة ${addedCount} مخدومين إلى قائمة الخادم ${target.servantName} بنجاح ✅`,
@@ -1812,15 +1859,100 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       if (!target) return;
       const nextPinned = !target.isPinned;
       setSpecialAssignments((prev) =>
-        prev.map((a) => (a.id === assignmentId ? { ...a, isPinned: nextPinned } : a))
+        prev.map((a) =>
+          a.id === assignmentId
+            ? {
+                ...a,
+                isPinned: nextPinned,
+                members: a.members.map((m) => ({ ...m, isPinned: nextPinned })),
+              }
+            : a
+        )
       );
       markLocalEdit();
       pushToast(
         nextPinned
-          ? `تم تثبيت المخدومين مع الخادم ${target.servantName} بنجاح 📌`
+          ? `تم تثبيت جميع المخدومين مع الخادم ${target.servantName} بنجاح 📌`
           : `تم إلغاء تثبيت قائمة الخادم ${target.servantName}`,
         nextPinned ? 'success' : 'info'
       );
+    },
+    [markLocalEdit, pushToast]
+  );
+
+  const toggleSpecialMemberPinned = useCallback(
+    (assignmentId: string, memberId: string) => {
+      const target = latestStateRef.current.specialAssignments.find((a) => a.id === assignmentId);
+      if (!target) return;
+      const memberItem = target.members.find((m) => m.memberId === memberId);
+      if (!memberItem) return;
+      const { updated, nextMemberPinned } = toggleMemberPinnedInSpecialAssignment(target, memberId);
+      setSpecialAssignments((prev) => prev.map((a) => (a.id === assignmentId ? updated : a)));
+      markLocalEdit();
+      pushToast(
+        nextMemberPinned
+          ? `تم تثبيت ${memberItem.memberName} مع الخادم ${target.servantName} 📌`
+          : `تم إلغاء تثبيت ${memberItem.memberName} من قائمة ${target.servantName}`,
+        nextMemberPinned ? 'success' : 'info'
+      );
+    },
+    [markLocalEdit, pushToast]
+  );
+
+  const transferSpecialAssignmentMember = useCallback(
+    (params: {
+      sourceAssignmentId: string;
+      memberId: string;
+      targetServantId: string;
+      keepPinned: boolean;
+    }): boolean => {
+      const {
+        users: currentUsers,
+        members: currentMembers,
+        specialAssignments: currentSp,
+      } = latestStateRef.current;
+
+      const source = currentSp.find((a) => a.id === params.sourceAssignmentId);
+      if (!source) return false;
+      const memberObj = currentMembers.find((m) => m.id === params.memberId);
+      if (!memberObj) return false;
+      const targetServant = currentUsers.find((u) => u.id === params.targetServantId);
+      if (!targetServant) {
+        pushToast('يرجى اختيار الخادم الجديد المراد النقل إليه', 'warning');
+        return false;
+      }
+
+      if (targetServant.role !== 'admin' && targetServant.gender !== memberObj.gender) {
+        pushToast('لا يمكن نقل المخدوم إلى خادم من قطاع مختلف', 'warning');
+        return false;
+      }
+
+      const nowDate = new Date();
+      const { assignments: nextList, moved } = transferMemberBetweenSpecialAssignments({
+        assignments: currentSp,
+        sourceAssignmentId: params.sourceAssignmentId,
+        member: memberObj,
+        targetServant: {
+          id: targetServant.id,
+          fullName: targetServant.fullName,
+          role: targetServant.role,
+          gender: targetServant.gender,
+        },
+        keepPinned: params.keepPinned,
+        todayDate: getCurrentEgyptDate(nowDate),
+        nowISO: nowDate.toISOString(),
+      });
+
+      if (!moved) return false;
+      setSpecialAssignments(nextList);
+      markLocalEdit();
+      pushToast(
+        `تم نقل ${memberObj.fullName} من ${source.servantName} إلى ${targetServant.fullName}${
+          params.keepPinned ? ' (مثبّت)' : ''
+        } بنجاح ✅`,
+        'success'
+      );
+      return true;
     },
     [markLocalEdit, pushToast]
   );
@@ -2634,6 +2766,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       appendMembersToSpecialAssignment,
       removeMemberFromSpecialAssignmentById,
       toggleSpecialAssignmentPinned,
+      toggleSpecialMemberPinned,
+      transferSpecialAssignmentMember,
       updateSpecialAssignmentDuration,
       toggleSpecialMemberVisit,
       deleteSpecialAssignment,
@@ -2687,6 +2821,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       appendMembersToSpecialAssignment,
       removeMemberFromSpecialAssignmentById,
       toggleSpecialAssignmentPinned,
+      toggleSpecialMemberPinned,
+      transferSpecialAssignmentMember,
       updateSpecialAssignmentDuration,
       toggleSpecialMemberVisit,
       deleteSpecialAssignment,
