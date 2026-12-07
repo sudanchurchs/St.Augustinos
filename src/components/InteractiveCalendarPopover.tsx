@@ -130,11 +130,17 @@ export const InteractiveCalendarPopover: React.FC<InteractiveCalendarPopoverProp
       </button>
 
       {open && !disabled && (
-        <div
-          role="dialog"
-          aria-label="اختيار التاريخ"
-          className="absolute z-40 mt-2 start-0 w-80 bg-white dark:bg-slate-900 border border-amber-200/80 dark:border-slate-700 rounded-xl shadow-xl p-4"
-        >
+        <>
+          <div
+            className="fixed inset-0 z-40 bg-slate-950/35 sm:hidden"
+            onClick={() => setOpen(false)}
+            aria-hidden="true"
+          />
+          <div
+            role="dialog"
+            aria-label="اختيار التاريخ"
+            className="fixed inset-x-4 top-20 z-50 max-h-[calc(100dvh-6rem)] overflow-y-auto sm:inset-auto sm:absolute sm:z-40 sm:mt-2 sm:start-0 sm:w-80 sm:max-h-none bg-white dark:bg-slate-900 border border-amber-200/80 dark:border-slate-700 rounded-xl shadow-xl p-4"
+          >
           <div className="flex items-center justify-between gap-1 mb-3">
             <div className="flex items-center gap-1 flex-1">
               <button
@@ -267,7 +273,8 @@ export const InteractiveCalendarPopover: React.FC<InteractiveCalendarPopoverProp
               )}
             </div>
           </div>
-        </div>
+          </div>
+        </>
       )}
     </div>
   );

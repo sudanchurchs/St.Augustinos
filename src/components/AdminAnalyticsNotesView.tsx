@@ -40,6 +40,7 @@ import {
   ABSENCE_UNIT_LABELS,
   buildAttendanceSummaryMap,
   buildWhatsAppUrl,
+  doesSpecialAssignmentBelongToUser,
   filterMembersByExactAbsenceBucket,
   formatSpecialDurationLabel,
   formatSpecialSectorLabel,
@@ -51,6 +52,7 @@ import {
   getPendingServantRegistrations,
   matchesArabicSearch,
   normalizeHolidayDateSet,
+  prioritizeUserSpecialAssignments,
 } from '../utils/augustineLogic';
 import { WhatsAppIcon } from './WhatsAppIcon';
 
@@ -65,6 +67,7 @@ interface ComputedAssignmentItem {
   pct: number;
   status: AssignmentProgressStatus;
   matchedMemberIds: Set<string>;
+  isOwn: boolean;
 }
 
 const STATUS_META: Record<
@@ -112,6 +115,7 @@ function computeAssignmentStatus(visited: number, total: number): AssignmentProg
 
 export const AdminAnalyticsNotesView: React.FC = () => {
   const {
+    currentUser,
     members,
     users,
     attendanceRecords,
@@ -218,14 +222,16 @@ export const AdminAnalyticsNotesView: React.FC = () => {
     [confidentialNotes]
   );
 
-  // Precompute special assignments metrics, status counts, and filtered list
+  // Precompute special assignments metrics, prioritizing logged-in admin's own assignments FIRST
   const computedAssignments = useMemo<ComputedAssignmentItem[]>(() => {
     const query = deferredAssignmentSearch.trim();
-    return specialAssignments.map((assign) => {
+    const { ordered } = prioritizeUserSpecialAssignments(specialAssignments, currentUser);
+    return ordered.map((assign) => {
       const visited = assign.members.reduce((acc, m) => (m.isVisited ? acc + 1 : acc), 0);
       const total = assign.members.length > 0 ? assign.members.length : assign.assignedCount;
       const pct = total > 0 ? Math.round((visited / total) * 100) : 0;
       const status = computeAssignmentStatus(visited, total);
+      const isOwn = doesSpecialAssignmentBelongToUser(assign, currentUser);
       const matchedMemberIds = new Set<string>();
       if (query) {
         for (const item of assign.members) {
@@ -234,9 +240,9 @@ export const AdminAnalyticsNotesView: React.FC = () => {
           }
         }
       }
-      return { assign, visited, total, pct, status, matchedMemberIds };
+      return { assign, visited, total, pct, status, matchedMemberIds, isOwn };
     });
-  }, [specialAssignments, deferredAssignmentSearch]);
+  }, [specialAssignments, currentUser, deferredAssignmentSearch]);
 
   const assignmentStatusCounts = useMemo(() => {
     const counts = {
@@ -265,6 +271,16 @@ export const AdminAnalyticsNotesView: React.FC = () => {
       return true;
     });
   }, [computedAssignments, assignmentStatusFilter, deferredAssignmentSearch]);
+
+  const ownFilteredAssignments = useMemo(
+    () => filteredAssignments.filter((item) => item.isOwn),
+    [filteredAssignments]
+  );
+
+  const otherFilteredAssignments = useMemo(
+    () => filteredAssignments.filter((item) => !item.isOwn),
+    [filteredAssignments]
+  );
 
   const allFilteredExpanded =
     filteredAssignments.length > 0 &&
@@ -906,9 +922,17 @@ export const AdminAnalyticsNotesView: React.FC = () => {
                   </button>
                 </div>
               ) : (
-                <div className="space-y-3" data-testid="servant-accordion-list">
-                  {filteredAssignments.map(
-                    ({ assign, visited, total, pct, status, matchedMemberIds }) => {
+                <div className="space-y-5" data-testid="servant-accordion-list">
+                  {(() => {
+                    const renderAssignmentCard = ({
+                      assign,
+                      visited,
+                      total,
+                      pct,
+                      status,
+                      matchedMemberIds,
+                      isOwn,
+                    }: ComputedAssignmentItem) => {
                       const isExpanded = expandedAssignmentIds.has(assign.id);
                       const statusMeta = STATUS_META[status];
                       const hasSearchQuery = Boolean(deferredAssignmentSearch.trim());
@@ -917,7 +941,12 @@ export const AdminAnalyticsNotesView: React.FC = () => {
                         <article
                           key={assign.id}
                           data-testid={`servant-accordion-card-${assign.id}`}
-                          className={`bg-white dark:bg-slate-900 border ${statusMeta.cardBorderClass} rounded-2xl shadow-xs overflow-hidden transition-colors`}
+                          data-own-assignment={isOwn ? 'true' : 'false'}
+                          className={`bg-white dark:bg-slate-900 border ${
+                            isOwn
+                              ? 'border-indigo-300/90 dark:border-indigo-700/80 ring-1 ring-indigo-200/60 dark:ring-indigo-900/50'
+                              : statusMeta.cardBorderClass
+                          } rounded-2xl shadow-xs overflow-hidden transition-colors`}
                         >
                           {/* Compact Collapsible Header Row */}
                           <button
@@ -934,6 +963,12 @@ export const AdminAnalyticsNotesView: React.FC = () => {
                                 <h4 className="font-bold text-[#0E2A47] dark:text-slate-100 text-sm sm:text-base truncate">
                                   {assign.servantName}
                                 </h4>
+                                {isOwn && (
+                                  <span className="inline-flex items-center gap-1 text-xs font-bold text-indigo-700 dark:text-indigo-300">
+                                    <UserCheck className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                                    <span>تكليفي الخاص</span>
+                                  </span>
+                                )}
                                 <span
                                   className={`inline-flex items-center gap-1 text-xs font-bold ${statusMeta.textClass}`}
                                 >
@@ -1165,8 +1200,48 @@ export const AdminAnalyticsNotesView: React.FC = () => {
                           )}
                         </article>
                       );
-                    }
-                  )}
+                    };
+
+                    return (
+                      <>
+                        {ownFilteredAssignments.length > 0 && (
+                          <div className="space-y-3" data-testid="own-assignments-section">
+                            <div className="flex items-center justify-between gap-2 px-1">
+                              <h4 className="text-xs sm:text-sm font-bold text-indigo-800 dark:text-indigo-300 flex items-center gap-1.5">
+                                <UserCheck className="w-4 h-4 shrink-0" aria-hidden="true" />
+                                <span>تكليفي وافتقادي الشخصي</span>
+                              </h4>
+                              <span className="text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400">
+                                {ownFilteredAssignments.length}
+                              </span>
+                            </div>
+                            <div className="space-y-3">
+                              {ownFilteredAssignments.map(renderAssignmentCard)}
+                            </div>
+                          </div>
+                        )}
+
+                        {otherFilteredAssignments.length > 0 && (
+                          <div className="space-y-3" data-testid="other-assignments-section">
+                            {ownFilteredAssignments.length > 0 && (
+                              <div className="flex items-center justify-between gap-2 px-1 pt-2 border-t border-slate-200/80 dark:border-slate-800">
+                                <h4 className="text-xs sm:text-sm font-bold text-slate-700 dark:text-slate-300 flex items-center gap-1.5">
+                                  <Users className="w-4 h-4 shrink-0 text-slate-500 dark:text-slate-400" aria-hidden="true" />
+                                  <span>متابعة تكليفات باقي الخدام</span>
+                                </h4>
+                                <span className="text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400">
+                                  {otherFilteredAssignments.length}
+                                </span>
+                              </div>
+                            )}
+                            <div className="space-y-3">
+                              {otherFilteredAssignments.map(renderAssignmentCard)}
+                            </div>
+                          </div>
+                        )}
+                      </>
+                    );
+                  })()}
                 </div>
               )}
             </>

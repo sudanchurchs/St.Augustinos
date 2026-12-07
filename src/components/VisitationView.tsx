@@ -4,6 +4,9 @@ import {
   Calendar,
   CheckCircle2,
   ChevronDown,
+  ChevronsDownUp,
+  ChevronsUpDown,
+  CircleDashed,
   Clock,
   Eye,
   EyeOff,
@@ -13,6 +16,7 @@ import {
   Pin,
   PinOff,
   RefreshCw,
+  RotateCcw,
   Search,
   Send,
   ShieldCheck,
@@ -36,6 +40,7 @@ import {
   buildWhatsAppUrl,
   convertSpecialDurationToDays,
   doesMemberMatchSector,
+  doesSpecialAssignmentBelongToUser,
   filterManualSelectableMembers,
   filterServantsForCombobox,
   formatSpecialDurationLabel,
@@ -47,9 +52,11 @@ import {
   getRandomEligiblePoolStats,
   getVisibleMembersForUser,
   isSpecialMemberPinned,
+  matchesArabicSearch,
   matchesMemberSearch,
   normalizeArabic,
   normalizeHolidayDateSet,
+  prioritizeUserSpecialAssignments,
   sortMembersUnvisitedFirst,
   SPECIAL_DURATION_UNIT_LABELS,
 } from '../utils/augustineLogic';
@@ -73,6 +80,48 @@ const getAttendanceStatusBadgeClasses = (
   }
   return 'bg-amber-100 text-amber-900 dark:bg-amber-950/60 dark:text-amber-300 border-amber-200 dark:border-amber-800';
 };
+
+type SpecialCardProgressStatus = 'not_started' | 'in_progress' | 'completed';
+type SpecialCardStatusFilter = 'all' | SpecialCardProgressStatus;
+
+const SPECIAL_STATUS_META: Record<
+  SpecialCardProgressStatus,
+  {
+    label: string;
+    textClass: string;
+    barClass: string;
+    cardBorderClass: string;
+    headerHoverClass: string;
+  }
+> = {
+  completed: {
+    label: 'مكتمل',
+    textClass: 'text-emerald-700 dark:text-emerald-400',
+    barClass: 'bg-emerald-500 dark:bg-emerald-400',
+    cardBorderClass: 'border-emerald-200/80 dark:border-emerald-900/70',
+    headerHoverClass: 'hover:bg-emerald-50/40 dark:hover:bg-emerald-950/20',
+  },
+  in_progress: {
+    label: 'جاري التنفيذ',
+    textClass: 'text-amber-700 dark:text-amber-400',
+    barClass: 'bg-amber-500 dark:bg-amber-400',
+    cardBorderClass: 'border-amber-200/80 dark:border-amber-900/60',
+    headerHoverClass: 'hover:bg-amber-50/40 dark:hover:bg-amber-950/20',
+  },
+  not_started: {
+    label: 'لم يبدأ',
+    textClass: 'text-slate-500 dark:text-slate-400',
+    barClass: 'bg-slate-400 dark:bg-slate-600',
+    cardBorderClass: 'border-slate-200/90 dark:border-slate-800',
+    headerHoverClass: 'hover:bg-slate-50/70 dark:hover:bg-slate-800/40',
+  },
+};
+
+function computeSpecialCardStatus(visited: number, total: number): SpecialCardProgressStatus {
+  if (total > 0 && visited >= total) return 'completed';
+  if (visited > 0) return 'in_progress';
+  return 'not_started';
+}
 
 export const VisitationView: React.FC = () => {
   const {
@@ -242,17 +291,120 @@ export const VisitationView: React.FC = () => {
   );
   const visitedCount = visibleMembers.length - unvisitedCount;
 
-  // Special assignments visible to current user (Admins see all; Servants ONLY see their own)
+  // Special assignments accordion + search & status filter state
+  const [expandedSpecialIds, setExpandedSpecialIds] = useState<Set<string>>(() => new Set());
+  const [specialListSearch, setSpecialListSearch] = useState('');
+  const deferredSpecialListSearch = useDeferredValue(specialListSearch);
+  const [specialStatusFilter, setSpecialStatusFilter] = useState<SpecialCardStatusFilter>('all');
+
+  // Special assignments visible to current user (Admins see all with their own FIRST; Servants ONLY see their own)
   const visibleSpecialAssignments = useMemo(() => {
     if (!currentUser) return [];
-    if (isAdmin) return specialAssignments;
-    const normCurrent = normalizeArabic(currentUser.fullName);
-    return specialAssignments.filter(
-      (a) =>
-        a.servantId === currentUser.id ||
-        normalizeArabic(a.servantName) === normCurrent
-    );
+    if (isAdmin) {
+      return prioritizeUserSpecialAssignments(specialAssignments, currentUser).ordered;
+    }
+    return specialAssignments.filter((a) => doesSpecialAssignmentBelongToUser(a, currentUser));
   }, [specialAssignments, isAdmin, currentUser]);
+
+  const computedSpecialAssignments = useMemo(() => {
+    const query = deferredSpecialListSearch.trim();
+    return visibleSpecialAssignments.map((assignment) => {
+      const doneCount = assignment.members.reduce((acc, m) => (m.isVisited ? acc + 1 : acc), 0);
+      const totalCount =
+        assignment.members.length > 0 ? assignment.members.length : assignment.assignedCount;
+      const progressPercent =
+        totalCount > 0 ? Math.round((doneCount / totalCount) * 100) : 0;
+      const status = computeSpecialCardStatus(doneCount, totalCount);
+      const isOwn = doesSpecialAssignmentBelongToUser(assignment, currentUser);
+      const matchedMemberIds = new Set<string>();
+      if (query) {
+        for (const item of assignment.members) {
+          if (matchesArabicSearch(item.memberName, query)) {
+            matchedMemberIds.add(item.memberId);
+          }
+        }
+      }
+      return {
+        assignment,
+        doneCount,
+        totalCount,
+        progressPercent,
+        status,
+        isOwn,
+        matchedMemberIds,
+      };
+    });
+  }, [visibleSpecialAssignments, currentUser, deferredSpecialListSearch]);
+
+  const specialStatusCounts = useMemo(() => {
+    const counts = {
+      all: computedSpecialAssignments.length,
+      not_started: 0,
+      in_progress: 0,
+      completed: 0,
+    };
+    for (const item of computedSpecialAssignments) {
+      counts[item.status] += 1;
+    }
+    return counts;
+  }, [computedSpecialAssignments]);
+
+  const filteredSpecialAssignments = useMemo(() => {
+    const query = deferredSpecialListSearch.trim();
+    return computedSpecialAssignments.filter((item) => {
+      if (specialStatusFilter !== 'all' && item.status !== specialStatusFilter) {
+        return false;
+      }
+      if (query) {
+        const hitServant = matchesArabicSearch(item.assignment.servantName, query);
+        const hitMember = item.matchedMemberIds.size > 0;
+        if (!hitServant && !hitMember) return false;
+      }
+      return true;
+    });
+  }, [computedSpecialAssignments, specialStatusFilter, deferredSpecialListSearch]);
+
+  const ownFilteredSpecialAssignments = useMemo(
+    () => filteredSpecialAssignments.filter((item) => item.isOwn),
+    [filteredSpecialAssignments]
+  );
+
+  const otherFilteredSpecialAssignments = useMemo(
+    () => filteredSpecialAssignments.filter((item) => !item.isOwn),
+    [filteredSpecialAssignments]
+  );
+
+  const allFilteredSpecialExpanded =
+    filteredSpecialAssignments.length > 0 &&
+    filteredSpecialAssignments.every((item) => expandedSpecialIds.has(item.assignment.id));
+
+  const toggleSpecialCardExpanded = (assignmentId: string) => {
+    setExpandedSpecialIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(assignmentId)) {
+        next.delete(assignmentId);
+      } else {
+        next.add(assignmentId);
+      }
+      return next;
+    });
+  };
+
+  const handleToggleAllSpecialCards = () => {
+    setExpandedSpecialIds((prev) => {
+      const next = new Set(prev);
+      if (allFilteredSpecialExpanded) {
+        for (const item of filteredSpecialAssignments) {
+          next.delete(item.assignment.id);
+        }
+      } else {
+        for (const item of filteredSpecialAssignments) {
+          next.add(item.assignment.id);
+        }
+      }
+      return next;
+    });
+  };
 
   const pinnedServantByMemberMap = useMemo(
     () => buildPinnedServantByMemberMap(specialAssignments),
@@ -1380,6 +1532,127 @@ export const VisitationView: React.FC = () => {
             </form>
           )}
 
+          {/* Special Assignments Toolbar (Search + Status Filter + Expand/Collapse All) */}
+          {visibleSpecialAssignments.length > 0 && (
+            <div className="bg-white dark:bg-slate-900 border border-slate-200/90 dark:border-slate-800 rounded-2xl p-5 shadow-sm space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h3 className="font-bold text-[#0E2A47] dark:text-slate-100 text-base">
+                    {isAdmin ? 'متابعة تكليفات الخدام الخاصة' : 'تكليف الافتقاد الخاص بك'}
+                  </h3>
+                  <p className="text-xs text-slate-500 dark:text-slate-400 mt-1 tabular-nums">
+                    إجمالي التكليفات:{' '}
+                    <strong className="font-mono text-[#0E2A47] dark:text-slate-200">
+                      {specialStatusCounts.all}
+                    </strong>{' '}
+                    · مكتمل:{' '}
+                    <strong className="font-mono text-emerald-700 dark:text-emerald-400">
+                      {specialStatusCounts.completed}
+                    </strong>{' '}
+                    · جاري التنفيذ:{' '}
+                    <strong className="font-mono text-amber-700 dark:text-amber-400">
+                      {specialStatusCounts.in_progress}
+                    </strong>{' '}
+                    · لم يبدأ:{' '}
+                    <strong className="font-mono text-slate-600 dark:text-slate-300">
+                      {specialStatusCounts.not_started}
+                    </strong>
+                  </p>
+                </div>
+
+                {filteredSpecialAssignments.length > 0 && (
+                  <button
+                    type="button"
+                    data-testid="visitation-toggle-all-assignments"
+                    onClick={handleToggleAllSpecialCards}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-bold bg-slate-100 hover:bg-slate-200/80 dark:bg-slate-800 dark:hover:bg-slate-700 text-[#0E2A47] dark:text-slate-100 border border-slate-200 dark:border-slate-700 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                  >
+                    {allFilteredSpecialExpanded ? (
+                      <>
+                        <ChevronsDownUp className="w-4 h-4" aria-hidden="true" />
+                        <span>طي الكل</span>
+                      </>
+                    ) : (
+                      <>
+                        <ChevronsUpDown className="w-4 h-4" aria-hidden="true" />
+                        <span>توسيع الكل</span>
+                      </>
+                    )}
+                  </button>
+                )}
+              </div>
+
+              <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 pt-3 border-t border-slate-100 dark:border-slate-800">
+                <div className="relative flex-1 max-w-md">
+                  <Search
+                    className="w-4 h-4 text-slate-400 absolute top-1/2 -translate-y-1/2 start-3 pointer-events-none"
+                    aria-hidden="true"
+                  />
+                  <input
+                    type="search"
+                    value={specialListSearch}
+                    onChange={(e) => setSpecialListSearch(e.target.value)}
+                    placeholder="بحث باسم الخادم أو المخدوم..."
+                    aria-label="بحث في التكليفات باسم الخادم أو المخدوم"
+                    data-testid="visitation-assignments-search"
+                    className="w-full ps-9 pe-3 py-2 text-xs sm:text-sm bg-[#FCF9F2]/70 dark:bg-slate-950 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 border border-slate-200 dark:border-slate-700 rounded-xl focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1E3A8A]"
+                  />
+                </div>
+
+                <div
+                  role="group"
+                  aria-label="تصفية التكليفات حسب حالة الإنجاز"
+                  className="flex flex-wrap items-center gap-1 p-1 bg-slate-100/90 dark:bg-slate-950 border border-slate-200/80 dark:border-slate-800 rounded-xl"
+                >
+                  {(
+                    [
+                      { id: 'all', label: 'الكل', count: specialStatusCounts.all },
+                      {
+                        id: 'not_started',
+                        label: 'لم يبدأ',
+                        count: specialStatusCounts.not_started,
+                      },
+                      {
+                        id: 'in_progress',
+                        label: 'جاري التنفيذ',
+                        count: specialStatusCounts.in_progress,
+                      },
+                      {
+                        id: 'completed',
+                        label: 'مكتمل',
+                        count: specialStatusCounts.completed,
+                      },
+                    ] as const
+                  ).map((opt) => {
+                    const isActive = specialStatusFilter === opt.id;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        data-testid={`visitation-status-filter-${opt.id}`}
+                        onClick={() => setSpecialStatusFilter(opt.id)}
+                        className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                          isActive
+                            ? 'bg-[#0E2A47] dark:bg-[#1E3A8A] text-white shadow-2xs'
+                            : 'text-slate-600 dark:text-slate-300 hover:text-[#0E2A47] dark:hover:text-white'
+                        }`}
+                      >
+                        <span>{opt.label}</span>
+                        <span
+                          className={`font-mono tabular-nums text-[11px] ${
+                            isActive ? 'text-blue-100' : 'text-slate-400 dark:text-slate-500'
+                          }`}
+                        >
+                          ({opt.count})
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            </div>
+          )}
+
           {/* Special Assignments List */}
           {visibleSpecialAssignments.length === 0 ? (
             <div className="bg-white dark:bg-slate-900 border border-indigo-100 dark:border-slate-800 rounded-2xl p-10 text-center space-y-2 shadow-sm">
@@ -1394,194 +1667,282 @@ export const VisitationView: React.FC = () => {
                   : 'عندما يقوم مسؤول الأسرة بتكليفك بمجموعة من المخدومين ستظهر تفاصيل التكليف والفترة هنا مباشرة.'}
               </p>
             </div>
+          ) : filteredSpecialAssignments.length === 0 ? (
+            <div className="bg-white dark:bg-slate-900 border border-slate-200/90 dark:border-slate-800 rounded-2xl p-10 text-center space-y-3 shadow-sm">
+              <p className="text-sm font-semibold text-slate-600 dark:text-slate-300">
+                لا توجد تكليفات مطابقة لخيارات البحث أو الفلترة الحالية.
+              </p>
+              <button
+                type="button"
+                onClick={() => {
+                  setSpecialListSearch('');
+                  setSpecialStatusFilter('all');
+                }}
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-bold bg-[#0E2A47] hover:bg-[#1E3A8A] text-white transition-colors cursor-pointer"
+              >
+                <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>إعادة ضبط الفلاتر</span>
+              </button>
+            </div>
           ) : (
-            <div className="space-y-4">
-              {visibleSpecialAssignments.map((assignment) => {
-                const doneCount = assignment.members.filter((m) => m.isVisited).length;
-                const progressPercent =
-                  assignment.assignedCount > 0
-                    ? Math.round((doneCount / assignment.assignedCount) * 100)
-                    : 0;
-                const isOpenDuration =
-                  Boolean(assignment.isOpenEnded) ||
-                  !assignment.durationDays ||
-                  assignment.durationDays <= 0;
-                const durationLabel = formatSpecialDurationLabel(assignment);
-                const isAddingHere = addingAssignmentId === assignment.id;
-                const isEditingDurationHere = editingDurationId === assignment.id;
+            <div className="space-y-5" data-testid="visitation-accordion-list">
+              {(() => {
+                const renderSpecialAccordionCard = (
+                  entry: (typeof filteredSpecialAssignments)[number]
+                ) => {
+                  const {
+                    assignment,
+                    doneCount,
+                    totalCount,
+                    progressPercent,
+                    status,
+                    isOwn,
+                    matchedMemberIds,
+                  } = entry;
+                  const statusMeta = SPECIAL_STATUS_META[status];
+                  const isOpenDuration =
+                    Boolean(assignment.isOpenEnded) ||
+                    !assignment.durationDays ||
+                    assignment.durationDays <= 0;
+                  const durationLabel = formatSpecialDurationLabel(assignment);
+                  const isAddingHere = addingAssignmentId === assignment.id;
+                  const isEditingDurationHere = editingDurationId === assignment.id;
+                  const isExpanded =
+                    expandedSpecialIds.has(assignment.id) || isAddingHere || isEditingDurationHere;
+                  const hasListSearch = Boolean(deferredSpecialListSearch.trim());
 
-                const pinnedMembersCount = assignment.members.filter((m) =>
-                  isSpecialMemberPinned(assignment, m)
-                ).length;
-                const allMembersPinned =
-                  assignment.members.length > 0 &&
-                  pinnedMembersCount === assignment.members.length;
-                const hasAnyPinned = pinnedMembersCount > 0;
+                  const pinnedMembersCount = assignment.members.filter((m) =>
+                    isSpecialMemberPinned(assignment, m)
+                  ).length;
+                  const allMembersPinned =
+                    assignment.members.length > 0 &&
+                    pinnedMembersCount === assignment.members.length;
+                  const hasAnyPinned = pinnedMembersCount > 0;
 
-                const existingIdsInCard = new Set(assignment.members.map((m) => m.memberId));
-                const addPoolResult = isAddingHere
-                  ? filterManualSelectableMembers({
-                      members,
-                      existingSpecialAssignments: specialAssignments,
-                      gender: assignment.gender,
-                      includeVisited: true,
-                      excludeMemberIds: existingIdsInCard,
-                      searchQuery: deferredAddSearch,
-                      showPinned: showPinnedInAddDrawer,
-                    })
-                  : { eligibleMembers: [], hiddenPinnedCount: 0, totalPinnedInPoolCount: 0 };
-                const addableMembers = addPoolResult.eligibleMembers;
+                  const existingIdsInCard = new Set(assignment.members.map((m) => m.memberId));
+                  const addPoolResult = isAddingHere
+                    ? filterManualSelectableMembers({
+                        members,
+                        existingSpecialAssignments: specialAssignments,
+                        gender: assignment.gender,
+                        includeVisited: true,
+                        excludeMemberIds: existingIdsInCard,
+                        searchQuery: deferredAddSearch,
+                        showPinned: showPinnedInAddDrawer,
+                      })
+                    : { eligibleMembers: [], hiddenPinnedCount: 0, totalPinnedInPoolCount: 0 };
+                  const addableMembers = addPoolResult.eligibleMembers;
 
-                return (
-                  <article
-                    key={assignment.id}
-                    data-testid={`special-assignment-card-${assignment.id}`}
-                    data-pinned={hasAnyPinned ? 'true' : 'false'}
-                    data-sector={assignment.gender}
-                    className={`bg-white dark:bg-slate-900 p-5 rounded-2xl shadow-sm border space-y-4 ${
-                      hasAnyPinned
-                        ? 'border-violet-300 dark:border-violet-800'
-                        : 'border-indigo-200/80 dark:border-slate-800'
-                    }`}
-                  >
-                    <div className="border-b border-slate-100 dark:border-slate-800 pb-3 flex justify-between items-start flex-wrap gap-3">
-                      <div className="space-y-1">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <h4 className="font-bold text-indigo-950 dark:text-indigo-200 text-base">
-                            الخادم المكلف: {assignment.servantName}
-                          </h4>
-                          <span
-                            className={`px-2 py-0.5 rounded text-[10px] font-bold ${
-                              assignment.gender === 'all'
-                                ? 'bg-amber-100 text-amber-900 dark:bg-amber-950/60 dark:text-amber-300'
-                                : assignment.gender === 'male'
-                                ? 'bg-indigo-100 text-indigo-800 dark:bg-indigo-950/60 dark:text-indigo-300'
-                                : 'bg-rose-100 text-rose-800 dark:bg-rose-950/60 dark:text-rose-300'
-                            }`}
-                          >
-                            {formatSpecialSectorLabel(assignment.gender)}
-                          </span>
-                          {hasAnyPinned && (
-                            <span
-                              data-testid="pinned-assignment-badge"
-                              className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-bold bg-violet-100 text-violet-900 dark:bg-violet-950/70 dark:text-violet-200 border border-violet-300/80 dark:border-violet-700"
-                            >
-                              <Pin className="w-3 h-3 shrink-0" aria-hidden="true" />
-                              <span>
-                                {allMembersPinned
-                                  ? 'مثبّت مع الخادم'
-                                  : `مثبّت جزئياً (${pinnedMembersCount} من ${assignment.members.length})`}
+                  return (
+                    <article
+                      key={assignment.id}
+                      data-testid={`special-assignment-card-${assignment.id}`}
+                      data-pinned={hasAnyPinned ? 'true' : 'false'}
+                      data-sector={assignment.gender}
+                      data-own-assignment={isOwn ? 'true' : 'false'}
+                      className={`bg-white dark:bg-slate-900 rounded-2xl shadow-xs border overflow-hidden transition-colors ${
+                        isOwn
+                          ? 'border-indigo-300/90 dark:border-indigo-700/80 ring-1 ring-indigo-200/60 dark:ring-indigo-900/50'
+                          : hasAnyPinned
+                          ? 'border-violet-300/90 dark:border-violet-800'
+                          : statusMeta.cardBorderClass
+                      }`}
+                    >
+                      {/* Compact Collapsible Accordion Header */}
+                      <button
+                        type="button"
+                        aria-expanded={isExpanded}
+                        aria-controls={`visitation-card-body-${assignment.id}`}
+                        data-testid={`visitation-accordion-trigger-${assignment.id}`}
+                        onClick={() => toggleSpecialCardExpanded(assignment.id)}
+                        className={`w-full text-start px-5 py-4 flex flex-col md:flex-row md:items-center justify-between gap-4 transition-colors duration-150 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[#1E3A8A] ${statusMeta.headerHoverClass}`}
+                      >
+                        <div className="min-w-0 flex-1 space-y-1">
+                          <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
+                            <h4 className="font-bold text-[#0E2A47] dark:text-slate-100 text-sm sm:text-base truncate">
+                              {assignment.servantName}
+                            </h4>
+                            {isOwn && isAdmin && (
+                              <span className="inline-flex items-center gap-1 text-xs font-bold text-indigo-700 dark:text-indigo-300">
+                                <UserCheck className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                                <span>تكليفي الخاص</span>
                               </span>
-                            </span>
-                          )}
-                        </div>
-                        <p className="text-xs text-slate-500 dark:text-slate-400 flex flex-wrap items-center gap-1.5">
-                          {isOpenDuration ? (
-                            <InfinityIcon
-                              className="w-4 h-4 text-violet-600 dark:text-violet-400 shrink-0"
-                              aria-hidden="true"
-                            />
-                          ) : (
-                            <Clock className="w-3.5 h-3.5 text-indigo-500 shrink-0" aria-hidden="true" />
-                          )}
-                          <span>
-                            المدة:{' '}
-                            <strong
-                              className={
-                                isOpenDuration
-                                  ? 'text-violet-800 dark:text-violet-300'
-                                  : 'text-[#0E2A47] dark:text-slate-200'
-                              }
+                            )}
+                            <span
+                              className={`inline-flex items-center gap-1 text-xs font-bold ${statusMeta.textClass}`}
                             >
-                              {durationLabel}
-                            </strong>{' '}
-                            (بدءاً من{' '}
-                            <span dir="ltr" className="font-mono inline-block">
+                              {status === 'completed' ? (
+                                <CheckCircle2 className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                              ) : status === 'in_progress' ? (
+                                <Clock className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                              ) : (
+                                <CircleDashed className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                              )}
+                              <span>{statusMeta.label}</span>
+                            </span>
+                            {hasAnyPinned && (
+                              <span
+                                data-testid="pinned-assignment-badge"
+                                className="inline-flex items-center gap-1 text-xs font-semibold text-violet-700 dark:text-violet-300"
+                              >
+                                <span
+                                  className="text-slate-300 dark:text-slate-700"
+                                  aria-hidden="true"
+                                >
+                                  ·
+                                </span>
+                                <Pin className="w-3 h-3 shrink-0" aria-hidden="true" />
+                                <span>
+                                  {allMembersPinned
+                                    ? 'مثبّت مع الخادم'
+                                    : `مثبّت جزئياً (${pinnedMembersCount} من ${assignment.members.length})`}
+                                </span>
+                              </span>
+                            )}
+                          </div>
+
+                          <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-slate-500 dark:text-slate-400">
+                            <span>{formatSpecialSectorLabel(assignment.gender)}</span>
+                            <span aria-hidden="true">·</span>
+                            <span className="tabular-nums">
+                              المكلف بهم:{' '}
+                              <strong className="font-mono text-slate-700 dark:text-slate-200">
+                                {totalCount}
+                              </strong>{' '}
+                              مخدوم
+                            </span>
+                            <span aria-hidden="true">·</span>
+                            <span className="inline-flex items-center gap-1">
+                              {isOpenDuration && (
+                                <InfinityIcon
+                                  className="w-3.5 h-3.5 text-violet-600 dark:text-violet-400 shrink-0"
+                                  aria-hidden="true"
+                                />
+                              )}
+                              <span>{durationLabel}</span>
+                            </span>
+                            <span aria-hidden="true">·</span>
+                            <span dir="ltr" className="font-mono tabular-nums">
                               {assignment.startDate}
                             </span>
-                            )
-                          </span>
-                        </p>
-                      </div>
-
-                      <div className="flex flex-wrap items-center gap-2">
-                        {isAdmin && (
-                          <>
-                            <button
-                              type="button"
-                              data-testid={`add-members-btn-${assignment.id}`}
-                              onClick={() => openAddMembersForCard(assignment.id)}
-                              className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl text-xs font-bold border transition-colors cursor-pointer ${
-                                isAddingHere
-                                  ? 'bg-indigo-700 text-white border-indigo-700'
-                                  : 'bg-indigo-50 dark:bg-indigo-950/50 text-indigo-800 dark:text-indigo-200 border-indigo-200 dark:border-indigo-800 hover:bg-indigo-100'
-                              }`}
-                            >
-                              <UserPlus className="w-3.5 h-3.5" aria-hidden="true" />
-                              <span>إضافة مخدومين</span>
-                            </button>
-
-                            <button
-                              type="button"
-                              data-testid={`edit-duration-btn-${assignment.id}`}
-                              onClick={() => openEditDurationForCard(assignment)}
-                              className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl text-xs font-bold border transition-colors cursor-pointer ${
-                                isEditingDurationHere
-                                  ? 'bg-[#0E2A47] text-white border-[#0E2A47]'
-                                  : 'bg-amber-50 dark:bg-slate-800 text-[#0E2A47] dark:text-amber-200 border-amber-200/80 dark:border-slate-700 hover:bg-amber-100'
-                              }`}
-                            >
-                              <Clock className="w-3.5 h-3.5" aria-hidden="true" />
-                              <span>تعديل المدة</span>
-                            </button>
-
-                            <button
-                              type="button"
-                              data-testid={`toggle-pin-btn-${assignment.id}`}
-                              onClick={() => toggleSpecialAssignmentPinned(assignment.id)}
-                              className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl text-xs font-bold border transition-colors cursor-pointer ${
-                                assignment.isPinned
-                                  ? 'bg-violet-50 dark:bg-violet-950/50 text-violet-800 dark:text-violet-200 border-violet-300 dark:border-violet-700 hover:bg-violet-100'
-                                  : 'bg-slate-50 dark:bg-slate-800 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:border-violet-400'
-                              }`}
-                            >
-                              {assignment.isPinned ? (
-                                <>
-                                  <PinOff className="w-3.5 h-3.5" aria-hidden="true" />
-                                  <span>إلغاء التثبيت</span>
-                                </>
-                              ) : (
-                                <>
-                                  <Pin className="w-3.5 h-3.5" aria-hidden="true" />
-                                  <span>تثبيت للخادم</span>
-                                </>
-                              )}
-                            </button>
-                          </>
-                        )}
-
-                        <div className="text-center bg-indigo-50 dark:bg-indigo-950/60 px-3.5 py-1.5 rounded-xl border border-indigo-200 dark:border-indigo-800">
-                          <span className="text-[11px] text-indigo-900 dark:text-indigo-200 block font-bold">
-                            اكتمل <span className="font-mono">{doneCount}</span> من{' '}
-                            <span className="font-mono">{assignment.assignedCount}</span>
-                          </span>
-                          <span className="text-lg font-extrabold font-mono tabular-nums text-indigo-700 dark:text-indigo-300">
-                            {progressPercent}%
-                          </span>
+                            {hasListSearch && matchedMemberIds.size > 0 && (
+                              <>
+                                <span aria-hidden="true">·</span>
+                                <span className="font-bold text-indigo-700 dark:text-indigo-300 tabular-nums">
+                                  مطابق في المخدومين ({matchedMemberIds.size})
+                                </span>
+                              </>
+                            )}
+                          </div>
                         </div>
 
-                        {isAdmin && (
-                          <button
-                            type="button"
-                            onClick={() => deleteSpecialAssignment(assignment.id)}
-                            aria-label={`حذف تكليف ${assignment.servantName}`}
-                            className="p-2 rounded-xl text-slate-400 hover:text-red-600 hover:bg-red-50 dark:hover:bg-red-950/40 transition-colors cursor-pointer"
-                          >
-                            <Trash2 className="w-4 h-4" aria-hidden="true" />
-                          </button>
-                        )}
-                      </div>
-                    </div>
+                        <div className="flex items-center gap-4 shrink-0 md:w-72">
+                          <div className="flex-1 space-y-1.5">
+                            <div className="flex items-center justify-between text-xs tabular-nums">
+                              <span className="font-mono font-bold text-[#0E2A47] dark:text-slate-100">
+                                {doneCount}/{totalCount}
+                              </span>
+                              <span className={`font-mono font-bold ${statusMeta.textClass}`}>
+                                {progressPercent}%
+                              </span>
+                            </div>
+                            <div
+                              className="w-full h-2 bg-slate-200/90 dark:bg-slate-800 rounded-full overflow-hidden"
+                              role="progressbar"
+                              aria-valuenow={progressPercent}
+                              aria-valuemin={0}
+                              aria-valuemax={100}
+                              aria-label={`نسبة إنجاز ${assignment.servantName}`}
+                            >
+                              <div
+                                className={`h-full rounded-full transition-[width] duration-200 ${statusMeta.barClass}`}
+                                style={{ width: `${progressPercent}%` }}
+                              />
+                            </div>
+                          </div>
+
+                          <ChevronDown
+                            className={`w-5 h-5 text-slate-400 dark:text-slate-500 shrink-0 transition-transform duration-200 ${
+                              isExpanded ? 'rotate-180 text-[#0E2A47] dark:text-slate-200' : ''
+                            }`}
+                            aria-hidden="true"
+                          />
+                        </div>
+                      </button>
+
+                      {/* Expanded Body: Preserves ALL existing admin buttons, drawers, and member actions */}
+                      {isExpanded && (
+                        <div
+                          id={`visitation-card-body-${assignment.id}`}
+                          data-testid={`visitation-accordion-content-${assignment.id}`}
+                          className="border-t border-slate-100 dark:border-slate-800 p-5 space-y-4 bg-[#FCF9F2]/35 dark:bg-slate-950/35"
+                        >
+                          {isAdmin && (
+                            <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-slate-100 dark:border-slate-800">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <button
+                                  type="button"
+                                  data-testid={`add-members-btn-${assignment.id}`}
+                                  onClick={() => openAddMembersForCard(assignment.id)}
+                                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold border transition-colors cursor-pointer whitespace-nowrap ${
+                                    isAddingHere
+                                      ? 'bg-indigo-700 text-white border-indigo-700'
+                                      : 'bg-indigo-50 dark:bg-indigo-950/50 text-indigo-800 dark:text-indigo-200 border-indigo-200 dark:border-indigo-800 hover:bg-indigo-100'
+                                  }`}
+                                >
+                                  <UserPlus className="w-3.5 h-3.5" aria-hidden="true" />
+                                  <span>إضافة مخدومين</span>
+                                </button>
+
+                                <button
+                                  type="button"
+                                  data-testid={`edit-duration-btn-${assignment.id}`}
+                                  onClick={() => openEditDurationForCard(assignment)}
+                                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold border transition-colors cursor-pointer whitespace-nowrap ${
+                                    isEditingDurationHere
+                                      ? 'bg-[#0E2A47] text-white border-[#0E2A47]'
+                                      : 'bg-amber-50 dark:bg-slate-800 text-[#0E2A47] dark:text-amber-200 border-amber-200/80 dark:border-slate-700 hover:bg-amber-100'
+                                  }`}
+                                >
+                                  <Clock className="w-3.5 h-3.5" aria-hidden="true" />
+                                  <span>تعديل المدة</span>
+                                </button>
+
+                                <button
+                                  type="button"
+                                  data-testid={`toggle-pin-btn-${assignment.id}`}
+                                  onClick={() => toggleSpecialAssignmentPinned(assignment.id)}
+                                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold border transition-colors cursor-pointer whitespace-nowrap ${
+                                    assignment.isPinned
+                                      ? 'bg-violet-50 dark:bg-violet-950/50 text-violet-800 dark:text-violet-200 border-violet-300 dark:border-violet-700 hover:bg-violet-100'
+                                      : 'bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:border-violet-400'
+                                  }`}
+                                >
+                                  {assignment.isPinned ? (
+                                    <>
+                                      <PinOff className="w-3.5 h-3.5" aria-hidden="true" />
+                                      <span>إلغاء التثبيت</span>
+                                    </>
+                                  ) : (
+                                    <>
+                                      <Pin className="w-3.5 h-3.5" aria-hidden="true" />
+                                      <span>تثبيت للخادم</span>
+                                    </>
+                                  )}
+                                </button>
+                              </div>
+
+                              <button
+                                type="button"
+                                onClick={() => deleteSpecialAssignment(assignment.id)}
+                                aria-label={`حذف تكليف ${assignment.servantName}`}
+                                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl text-xs font-bold text-slate-500 dark:text-slate-400 hover:text-red-600 dark:hover:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/40 transition-colors cursor-pointer whitespace-nowrap"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                                <span>حذف التكليف</span>
+                              </button>
+                            </div>
+                          )}
 
                     {/* Inline Edit Duration Drawer (Admin only) */}
                     {isAdmin && isEditingDurationHere && (
@@ -1891,14 +2252,6 @@ export const VisitationView: React.FC = () => {
                       </div>
                     )}
 
-                    {/* Progress Bar */}
-                    <div className="w-full bg-slate-200 dark:bg-slate-800 rounded-full h-2 overflow-hidden">
-                      <div
-                        className="bg-gradient-to-l from-emerald-500 to-indigo-600 h-2 rounded-full transition-all duration-300"
-                        style={{ width: `${progressPercent}%` }}
-                      />
-                    </div>
-
                     {/* Assigned Members */}
                     <div className="space-y-2.5">
                       <p className="text-xs font-bold text-slate-600 dark:text-slate-400">
@@ -1937,14 +2290,19 @@ export const VisitationView: React.FC = () => {
                               })
                             : [];
 
+                        const isSearchMatch =
+                          hasListSearch && matchedMemberIds.has(item.memberId);
+
                         return (
                           <div
                             key={item.memberId}
                             data-member-pinned={isItemPinned ? 'true' : 'false'}
                             className={`p-3 rounded-xl border transition-all space-y-2 ${
-                              item.isVisited
+                              isSearchMatch
+                                ? 'bg-indigo-50/75 dark:bg-indigo-950/40 border-indigo-300 dark:border-indigo-700'
+                                : item.isVisited
                                 ? 'bg-emerald-50/80 dark:bg-emerald-950/30 border-emerald-300 dark:border-emerald-800'
-                                : 'bg-slate-50/80 dark:bg-slate-950 border-slate-200 dark:border-slate-800'
+                                : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-800'
                             }`}
                           >
                             <div className="flex justify-between items-center flex-wrap gap-3">
@@ -2258,9 +2616,64 @@ export const VisitationView: React.FC = () => {
                         );
                       })}
                     </div>
-                  </article>
+                        </div>
+                      )}
+                    </article>
+                  );
+                };
+
+                return (
+                  <>
+                    {isAdmin && ownFilteredSpecialAssignments.length > 0 && (
+                      <div className="space-y-3" data-testid="visitation-own-assignments-section">
+                        <div className="flex items-center justify-between gap-2 px-1">
+                          <h4 className="text-xs sm:text-sm font-bold text-indigo-800 dark:text-indigo-300 flex items-center gap-1.5">
+                            <UserCheck className="w-4 h-4 shrink-0" aria-hidden="true" />
+                            <span>تكليفي وافتقادي الشخصي</span>
+                          </h4>
+                          <span className="text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400">
+                            {ownFilteredSpecialAssignments.length}
+                          </span>
+                        </div>
+                        <div className="space-y-3">
+                          {ownFilteredSpecialAssignments.map(renderSpecialAccordionCard)}
+                        </div>
+                      </div>
+                    )}
+
+                    {(!isAdmin
+                      ? filteredSpecialAssignments
+                      : otherFilteredSpecialAssignments
+                    ).length > 0 && (
+                      <div
+                        className="space-y-3"
+                        data-testid="visitation-other-assignments-section"
+                      >
+                        {isAdmin && ownFilteredSpecialAssignments.length > 0 && (
+                          <div className="flex items-center justify-between gap-2 px-1 pt-2 border-t border-slate-200/80 dark:border-slate-800">
+                            <h4 className="text-xs sm:text-sm font-bold text-slate-700 dark:text-slate-300 flex items-center gap-1.5">
+                              <Users
+                                className="w-4 h-4 shrink-0 text-slate-500 dark:text-slate-400"
+                                aria-hidden="true"
+                              />
+                              <span>متابعة تكليفات باقي الخدام</span>
+                            </h4>
+                            <span className="text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400">
+                              {otherFilteredSpecialAssignments.length}
+                            </span>
+                          </div>
+                        )}
+                        <div className="space-y-3">
+                          {(isAdmin
+                            ? otherFilteredSpecialAssignments
+                            : filteredSpecialAssignments
+                          ).map(renderSpecialAccordionCard)}
+                        </div>
+                      </div>
+                    )}
+                  </>
                 );
-              })}
+              })()}
             </div>
           )}
         </div>
@@ -2269,12 +2682,12 @@ export const VisitationView: React.FC = () => {
       {/* Confirm Reset Cycle Modal */}
       {confirmResetCycle && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/65"
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 pb-[calc(1rem+env(safe-area-inset-bottom))] bg-slate-950/65"
           role="dialog"
           aria-modal="true"
           aria-label="تأكيد بدء دورة افتقاد جديدة"
         >
-          <div className="bg-white dark:bg-slate-900 border border-amber-200 dark:border-slate-700 rounded-2xl max-w-md w-full p-6 shadow-2xl space-y-4">
+          <div className="bg-white dark:bg-slate-900 border border-amber-200 dark:border-slate-700 rounded-2xl max-w-md w-full p-6 shadow-2xl space-y-4 max-h-[90dvh] overflow-y-auto">
             <div className="flex items-start justify-between gap-3">
               <h3 className="text-base font-bold text-[#0E2A47] dark:text-slate-100">
                 بدء دورة افتقاد جديدة؟

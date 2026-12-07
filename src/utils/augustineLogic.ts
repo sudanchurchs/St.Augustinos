@@ -2701,6 +2701,56 @@ export function filterManualSelectableMembers(params: {
 }
 
 /**
+ * Determines whether a Special Visitation Assignment belongs to the given user
+ * (matching by servantId or Arabic-normalized fullName, consistent with VisitationView).
+ */
+export function doesSpecialAssignmentBelongToUser(
+  assignment: Pick<SpecialVisitationAssignment, 'servantId' | 'servantName'>,
+  user: Pick<UserAccount, 'id' | 'fullName'> | null | undefined
+): boolean {
+  if (!user) return false;
+  if (user.id && assignment.servantId && assignment.servantId === user.id) {
+    return true;
+  }
+  const normUser = normalizeArabic(user.fullName);
+  const normAssign = normalizeArabic(assignment.servantName);
+  return Boolean(normUser && normAssign && normUser === normAssign);
+}
+
+/**
+ * Partitions and orders Special Visitation Assignments so the logged-in admin/user's
+ * own assignments always appear FIRST, followed by all other servants' assignments
+ * in their original relative order (without mutating the input array).
+ */
+export function prioritizeUserSpecialAssignments<
+  T extends Pick<SpecialVisitationAssignment, 'servantId' | 'servantName'>,
+>(
+  assignments: T[],
+  user: Pick<UserAccount, 'id' | 'fullName'> | null | undefined
+): {
+  ordered: T[];
+  ownAssignments: T[];
+  otherAssignments: T[];
+} {
+  const ownAssignments: T[] = [];
+  const otherAssignments: T[] = [];
+
+  for (const assign of assignments) {
+    if (doesSpecialAssignmentBelongToUser(assign, user)) {
+      ownAssignments.push(assign);
+    } else {
+      otherAssignments.push(assign);
+    }
+  }
+
+  return {
+    ordered: [...ownAssignments, ...otherAssignments],
+    ownAssignments,
+    otherAssignments,
+  };
+}
+
+/**
  * Selects eligible unvisited members for a Special Visitation Assignment:
  * - Manual mode: allows picking any sector-matching member (even if pinned elsewhere,
  *   so admins can freely reassign/transfer pinned members).

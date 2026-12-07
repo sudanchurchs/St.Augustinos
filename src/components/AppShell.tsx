@@ -74,13 +74,13 @@ const ToastStack: React.FC = React.memo(() => {
   return (
     <div
       aria-live="polite"
-      className="fixed bottom-4 end-4 z-50 flex flex-col gap-2 max-w-sm no-print"
+      className="fixed bottom-[calc(1rem+env(safe-area-inset-bottom))] inset-x-3 sm:inset-x-auto sm:end-4 z-50 flex flex-col gap-2 sm:max-w-sm no-print pointer-events-none"
     >
       {toasts.map((toast) => (
         <div
           key={toast.id}
           role="status"
-          className={`flex items-center justify-between gap-3 px-4 py-3 rounded-xl shadow-lg border text-xs font-semibold transition-colors ${
+          className={`pointer-events-auto flex items-center justify-between gap-3 px-4 py-3 rounded-xl shadow-lg border text-xs font-semibold transition-colors ${
             toast.tone === 'success'
               ? 'bg-emerald-700 text-white border-emerald-600'
               : toast.tone === 'error'
@@ -217,8 +217,9 @@ export const AppShell: React.FC<AppShellProps> = ({ children }) => {
   const handleNavClick = (tab: TabId) => {
     setActiveTab(tab);
     setMobileMenuOpen(false);
-    // Reset main scroll pane cleanly to top on tab switch
+    // Reset both desktop scroll pane and mobile document scroll cleanly to top on tab switch
     mainScrollRef.current?.scrollTo({ top: 0 });
+    window.scrollTo({ top: 0 });
   };
 
   const SidebarContent = (
@@ -299,7 +300,7 @@ export const AppShell: React.FC<AppShellProps> = ({ children }) => {
       </nav>
 
       {/* Current User Footer */}
-      <div className="p-4 border-t border-white/10 bg-black/15 space-y-3">
+      <div className="p-4 pb-[calc(1rem+env(safe-area-inset-bottom))] border-t border-white/10 bg-black/15 space-y-3 shrink-0">
         <div>
           <p className="text-sm font-bold text-white truncate">{currentUser.fullName}</p>
           <p className="text-xs text-blue-200/85 mt-0.5">
@@ -346,12 +347,12 @@ export const AppShell: React.FC<AppShellProps> = ({ children }) => {
   );
 
   return (
-    <div className="h-screen overflow-hidden flex bg-[#FCF9F2] dark:bg-slate-950 text-slate-900 dark:text-slate-100 print:h-auto print:overflow-visible">
+    <div className="min-h-[100dvh] lg:h-[100dvh] lg:overflow-hidden flex bg-[#FCF9F2] dark:bg-slate-950 text-slate-900 dark:text-slate-100 print:h-auto print:overflow-visible">
       {/* Desktop Sidebar (independent scroll container) */}
       <aside
         ref={desktopSidebarRef}
         data-testid="desktop-sidebar"
-        className="hidden lg:block w-[272px] shrink-0 h-screen overflow-hidden overscroll-contain no-print shadow-xl shadow-slate-900/10"
+        className="hidden lg:block w-[272px] shrink-0 lg:h-[100dvh] overflow-hidden overscroll-contain no-print shadow-xl shadow-slate-900/10"
       >
         {SidebarContent}
       </aside>
@@ -361,7 +362,7 @@ export const AppShell: React.FC<AppShellProps> = ({ children }) => {
         <div
           ref={mobileDrawerOverlayRef}
           data-testid="mobile-sidebar-drawer"
-          className="fixed inset-0 z-50 lg:hidden flex no-print overscroll-contain"
+          className="fixed inset-0 z-50 lg:hidden flex h-[100dvh] no-print overscroll-contain"
           role="dialog"
           aria-modal="true"
           aria-label="القائمة الجانبية"
@@ -384,11 +385,11 @@ export const AppShell: React.FC<AppShellProps> = ({ children }) => {
         </div>
       )}
 
-      {/* Main Content (independent scrollable viewport) */}
+      {/* Main Content (native full-page scroll on mobile so dynamic browser bars never clip bottom items; independent scroll pane on desktop) */}
       <div
         ref={mainScrollRef}
         data-testid="main-scroll-container"
-        className="flex-1 min-w-0 flex flex-col h-screen overflow-y-auto overscroll-contain print:h-auto print:overflow-visible"
+        className="flex-1 min-w-0 flex flex-col min-h-[100dvh] lg:h-[100dvh] lg:overflow-y-auto overscroll-contain print:h-auto print:overflow-visible"
       >
         <header className="sticky top-0 z-30 h-15 px-4 sm:px-6 bg-white dark:bg-slate-900 border-b border-amber-200/70 dark:border-slate-800 flex items-center justify-between gap-4 no-print">
           <div className="flex items-center gap-3 min-w-0">
@@ -445,7 +446,7 @@ export const AppShell: React.FC<AppShellProps> = ({ children }) => {
           </div>
         </div>
 
-        <main className="flex-1 p-4 sm:p-6 lg:p-8 max-w-[1440px] w-full mx-auto">
+        <main className="flex-1 px-3.5 pt-4 pb-[calc(6rem+env(safe-area-inset-bottom))] sm:px-6 sm:pt-6 sm:pb-16 lg:p-8 lg:pb-12 max-w-[1440px] w-full mx-auto">
           {children}
         </main>
       </div>

@@ -23,6 +23,7 @@ import {
   countSkippedHolidaysBetween,
   DEFAULT_CLOUD_WEB_APP_URL,
   doesMemberMatchSector,
+  doesSpecialAssignmentBelongToUser,
   evaluateAutoNotificationResponse,
   NEW_MEMBER_WHATSAPP_RECIPIENTS,
   TELEGRAM_BOT_URL,
@@ -53,6 +54,7 @@ import {
   getExactAbsenceDayRange,
   getLatestAttendanceDate,
   getPendingServantRegistrations,
+  prioritizeUserSpecialAssignments,
   getTrueUTCDate,
   getUpcomingBirthdays,
   getVisibleMembersForUser,
@@ -2012,6 +2014,66 @@ test('filterManualSelectableMembers hides pinned members by default, reveals the
   assert.deepEqual(afterUnpin.eligibleMembers.map((m) => m.id), ['b2', 'b3']);
   assert.equal(afterUnpin.hiddenPinnedCount, 1);
   assert.equal(afterUnpin.totalPinnedInPoolCount, 1);
+});
+
+test('prioritizeUserSpecialAssignments places logged-in admin assignments strictly first by ID or normalized Arabic name', () => {
+  const mkAssign = (
+    id: string,
+    servantName: string,
+    servantId?: string
+  ): SpecialVisitationAssignment => ({
+    id,
+    servantId,
+    servantName,
+    gender: 'all',
+    assignedCount: 1,
+    durationDays: 7,
+    startDate: '2026-12-01',
+    createdAtUTC: '2026-12-01T10:00:00Z',
+    members: [],
+  });
+
+  const adminUser = { id: 'admin-42', fullName: 'أبانوب مجدي كامل' };
+  const list: SpecialVisitationAssignment[] = [
+    mkAssign('sa-1', 'كيرلس هاني', 'srv-1'),
+    mkAssign('sa-2', 'مريم عادل', 'srv-2'),
+    mkAssign('sa-admin-by-name', 'ابانوب مجدي كامل'), // no servantId, normalized hamza match
+    mkAssign('sa-3', 'بيشوي سامي', 'srv-3'),
+    mkAssign('sa-admin-by-id', 'أبانوب مجدي (اسم قديم)', 'admin-42'), // exact servantId match
+  ];
+
+  assert.equal(doesSpecialAssignmentBelongToUser(list[0], adminUser), false);
+  assert.equal(doesSpecialAssignmentBelongToUser(list[2], adminUser), true);
+  assert.equal(doesSpecialAssignmentBelongToUser(list[4], adminUser), true);
+  assert.equal(doesSpecialAssignmentBelongToUser(list[2], null), false);
+
+  const res = prioritizeUserSpecialAssignments(list, adminUser);
+  assert.deepEqual(
+    res.ownAssignments.map((a) => a.id),
+    ['sa-admin-by-name', 'sa-admin-by-id']
+  );
+  assert.deepEqual(
+    res.otherAssignments.map((a) => a.id),
+    ['sa-1', 'sa-2', 'sa-3']
+  );
+  assert.deepEqual(
+    res.ordered.map((a) => a.id),
+    ['sa-admin-by-name', 'sa-admin-by-id', 'sa-1', 'sa-2', 'sa-3']
+  );
+  // Original array must not be mutated
+  assert.deepEqual(
+    list.map((a) => a.id),
+    ['sa-1', 'sa-2', 'sa-admin-by-name', 'sa-3', 'sa-admin-by-id']
+  );
+
+  // Admin with no personal assignment keeps all others intact
+  const noOwn = prioritizeUserSpecialAssignments(list, { id: 'admin-99', fullName: 'مسؤول آخر' });
+  assert.equal(noOwn.ownAssignments.length, 0);
+  assert.equal(noOwn.otherAssignments.length, 5);
+  assert.deepEqual(
+    noOwn.ordered.map((a) => a.id),
+    list.map((a) => a.id)
+  );
 });
 
 

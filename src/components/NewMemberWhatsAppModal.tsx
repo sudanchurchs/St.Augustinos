@@ -54,13 +54,13 @@ export const NewMemberWhatsAppModal: React.FC = React.memo(() => {
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/65 no-print"
+      className="fixed inset-0 z-50 flex items-center justify-center p-4 pb-[calc(1rem+env(safe-area-inset-bottom))] bg-slate-950/65 no-print"
       role="dialog"
       aria-modal="true"
       aria-labelledby="new-member-whatsapp-title"
       data-testid="new-member-whatsapp-modal"
     >
-      <div className="w-full max-w-lg bg-white dark:bg-slate-900 border border-emerald-200 dark:border-slate-700 rounded-2xl shadow-2xl overflow-hidden max-h-[92vh] flex flex-col">
+      <div className="w-full max-w-lg bg-white dark:bg-slate-900 border border-emerald-200 dark:border-slate-700 rounded-2xl shadow-2xl overflow-hidden max-h-[90dvh] flex flex-col">
         {/* Header */}
         <div className="bg-gradient-to-l from-[#0E2A47] via-[#134E4A] to-[#15803D] text-white px-5 py-4 flex items-center justify-between gap-3 shrink-0">
           <div className="flex items-center gap-3 min-w-0">
