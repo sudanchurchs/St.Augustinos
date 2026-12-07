@@ -47,7 +47,7 @@ var TELEGRAM_CHAT_IDS = [];
 // رابط Web App الخاص بمشروعك (محفوظ مسبقاً):
 var WEB_APP_URL = 'https://script.google.com/macros/s/AKfycbwa52cb5kJIOhtEI2Us07KZYuT7JCK00jU5xUSkBATMt6pbTUPIq3j4qN3Un0Ujtm7A/exec';
 var TELEGRAM_SUBS_SHEET = 'مشتركي التليجرام';
-var BOT_SCRIPT_VERSION = 'v9-greenapi-whatsapp';
+var BOT_SCRIPT_VERSION = 'v10-greenapi-welcome';
 var BOT_LITE_CACHE_KEY = 'tg_bot_lite_v2';
 var BOT_SUBS_CACHE_KEY = 'tg_subs_v2';
 var BOT_TRACE_CACHE_KEY = 'tg_trace_v5';
@@ -59,8 +59,15 @@ var BOT_TRACE_CACHE_KEY = 'tg_trace_v5';
 var GREEN_API_ID_INSTANCE = '';      // مثال: '7105123456'
 var GREEN_API_TOKEN_INSTANCE = '';   // مثال: 'a1b2c3d4e5f6...'
 var GREEN_API_URL = '';              // اختياري: اتركه فارغاً أو ضع apiUrl الظاهر بجانب القيمتين
-// أرقام الواتساب المستقبِلة (برمز الدولة بدون +) أو معرّف جروب ينتهي بـ @g.us (حتى 3 محادثات في الخطة المجانية):
+// أرقام الواتساب المستقبِلة لإشعارات المسؤولين (برمز الدولة بدون +) أو معرّف جروب ينتهي بـ @g.us:
 var AUTO_WHATSAPP_RECIPIENTS = ['249911382966'];
+
+// =========================================================================
+// 2.5) رسالة الترحيب التلقائية للمخدوم الجديد عبر GREEN-API مع رابط قروب الأسرة
+// =========================================================================
+// ملاحظة: خطة GREEN-API المجانية (Developer) تسمح بـ 3 محادثات فقط، ولإرسال الترحيب لكل مخدوم جديد بلا حدود ستحتاج الترقية أو استهلاك حصة المحادثات.
+var SEND_WELCOME_TO_NEW_MEMBER = true;
+var FAMILY_WHATSAPP_GROUP_LINK = ''; // ضع هنا رابط قروب واتساب الأسرة (مثال: 'https://chat.whatsapp.com/XXXX')
 
 // بدائل اختيارية (CallMeBot / UltraMsg):
 var CALLMEBOT_TARGETS = [
@@ -836,8 +843,60 @@ function formatGreenApiChatId_(recipient) {
   var raw = String(recipient || '').trim();
   if (!raw) return '';
   if (raw.indexOf('@') !== -1) return raw;
+  // تحويل الأرقام العربية إلى إنجليزية إن وُجدت
+  raw = raw
+    .replace(/[\\u0660-\\u0669]/g, function (d) { return String(d.charCodeAt(0) - 0x0660); })
+    .replace(/[\\u06F0-\\u06F9]/g, function (d) { return String(d.charCodeAt(0) - 0x06F0); });
   var digits = raw.replace(/\\D/g, '');
-  return digits ? digits + '@c.us' : '';
+  if (!digits) return '';
+  if (digits.indexOf('00') === 0) digits = digits.slice(2);
+  // رقم مصري محلي يبدأ بـ 01 (11 رقم) -> 201...
+  if (digits.length === 11 && digits.indexOf('01') === 0) {
+    digits = '2' + digits;
+  } else if (digits.length === 10 && digits.indexOf('1') === 0) {
+    digits = '20' + digits;
+  } else if (digits.length === 10 && (digits.indexOf('09') === 0 || digits.indexOf('01') === 0)) {
+    // رقم سوداني محلي يبدأ بـ 09 أو 01 (10 أرقام) -> 249...
+    digits = '249' + digits.slice(1);
+  }
+  return digits.length >= 8 ? digits + '@c.us' : '';
+}
+
+function sendSingleGreenApiMessage_(chatId, message) {
+  var idInst = String(GREEN_API_ID_INSTANCE || '').trim();
+  var tokenInst = String(GREEN_API_TOKEN_INSTANCE || '').trim();
+  if (!idInst || !tokenInst || !chatId || !message) {
+    return { ok: false, error: 'missing_config_or_chatId' };
+  }
+  var baseUrls = resolveGreenApiBaseUrls_(idInst);
+  var lastErr = '';
+  for (var u = 0; u < baseUrls.length; u++) {
+    try {
+      var endpoint =
+        baseUrls[u] +
+        '/waInstance' +
+        encodeURIComponent(idInst) +
+        '/sendMessage/' +
+        encodeURIComponent(tokenInst);
+      var res = UrlFetchApp.fetch(endpoint, {
+        method: 'post',
+        contentType: 'application/json',
+        muteHttpExceptions: true,
+        payload: JSON.stringify({
+          chatId: chatId,
+          message: message
+        })
+      });
+      var code = res.getResponseCode();
+      if (code >= 200 && code < 300) {
+        return { ok: true, error: '' };
+      }
+      lastErr = 'HTTP ' + code + ' ' + String(res.getContentText() || '').slice(0, 120);
+    } catch (errG) {
+      lastErr = String(errG);
+    }
+  }
+  return { ok: false, error: lastErr };
 }
 
 function sendViaGreenApi_(message) {
@@ -845,49 +904,45 @@ function sendViaGreenApi_(message) {
   var tokenInst = String(GREEN_API_TOKEN_INSTANCE || '').trim();
   if (!idInst || !tokenInst) return { sent: 0, errors: [] };
 
-  var baseUrls = resolveGreenApiBaseUrls_(idInst);
   var sentCount = 0;
   var errors = [];
 
   for (var i = 0; i < AUTO_WHATSAPP_RECIPIENTS.length; i++) {
     var chatId = formatGreenApiChatId_(AUTO_WHATSAPP_RECIPIENTS[i]);
     if (!chatId) continue;
-
-    var delivered = false;
-    var lastErr = '';
-    for (var u = 0; u < baseUrls.length; u++) {
-      try {
-        var endpoint =
-          baseUrls[u] +
-          '/waInstance' +
-          encodeURIComponent(idInst) +
-          '/sendMessage/' +
-          encodeURIComponent(tokenInst);
-        var res = UrlFetchApp.fetch(endpoint, {
-          method: 'post',
-          contentType: 'application/json',
-          muteHttpExceptions: true,
-          payload: JSON.stringify({
-            chatId: chatId,
-            message: message
-          })
-        });
-        var code = res.getResponseCode();
-        if (code >= 200 && code < 300) {
-          sentCount++;
-          delivered = true;
-          break;
-        }
-        lastErr = 'HTTP ' + code + ' ' + String(res.getContentText() || '').slice(0, 120);
-      } catch (errG) {
-        lastErr = String(errG);
-      }
-    }
-    if (!delivered) {
-      errors.push('greenapi:' + chatId + ':' + lastErr);
-    }
+    var r = sendSingleGreenApiMessage_(chatId, message);
+    if (r.ok) sentCount++;
+    else errors.push('greenapi:' + chatId + ':' + r.error);
   }
   return { sent: sentCount, errors: errors };
+}
+
+function buildNewMemberWelcomeMessage_(memberName) {
+  var cleanName = String(memberName || '').trim() || 'صديقنا';
+  var groupLink = String(FAMILY_WHATSAPP_GROUP_LINK || '').trim();
+  var baseMsg =
+    'أهلاً بيك يا ' +
+    cleanName +
+    ' معانا في أسرة القديس أغسطينوس، لو حابب تدخل القروب وتكون معانا ادخل من اللينك ده';
+  return groupLink ? baseMsg + ':\\n' + groupLink : baseMsg;
+}
+
+function sendWelcomeToNewMemberViaGreenApi_(memberName, memberPhone) {
+  if (!SEND_WELCOME_TO_NEW_MEMBER) return { sent: false, skipped: 'disabled' };
+  var idInst = String(GREEN_API_ID_INSTANCE || '').trim();
+  var tokenInst = String(GREEN_API_TOKEN_INSTANCE || '').trim();
+  if (!idInst || !tokenInst) return { sent: false, skipped: 'missing_greenapi_config' };
+
+  var chatId = formatGreenApiChatId_(memberPhone);
+  if (!chatId) return { sent: false, skipped: 'invalid_member_phone' };
+
+  var welcomeText = buildNewMemberWelcomeMessage_(memberName);
+  var res = sendSingleGreenApiMessage_(chatId, welcomeText);
+  return {
+    sent: res.ok,
+    chatId: chatId,
+    error: res.error || ''
+  };
 }
 
 // شغّل هذه الدالة من زر Run لتجربة إرسال رسالة واتساب فورية عبر GREEN-API والتأكد من نجاح الربط
@@ -1102,16 +1157,30 @@ function doPost(e) {
     ).setMimeType(ContentService.MimeType.JSON);
   }
 
-  // 0) إرسال إشعار تلقائي إجباري عند إضافة مخدوم جديد (تليجرام + واتساب) — يجب فحصه أولاً لأن به حقل message نصي!
+  // 0) إرسال إشعار تلقائي إجباري عند إضافة مخدوم جديد (تليجرام + واتساب) + رسالة ترحيب تلقائية للمخدوم الجديد
   if (quickParse && quickParse.action === 'notify_new_member') {
     try {
       var notifyRes = sendAutoNotifications_(quickParse.message || '');
+      var welcomeRes = { sent: false, skipped: 'not_attempted' };
+      try {
+        welcomeRes = sendWelcomeToNewMemberViaGreenApi_(
+          quickParse.memberName || '',
+          quickParse.phone || ''
+        );
+      } catch (wErr) {
+        welcomeRes = { sent: false, error: String(wErr) };
+      }
+      notifyRes.welcomeSent = Boolean(welcomeRes && welcomeRes.sent);
+      notifyRes.welcomeResult = welcomeRes;
       recordBotTrace_({
         kind: 'notify',
         input: String(quickParse.memberName || 'new_member'),
         matched: 'notify_new_member',
-        ok: !!(notifyRes && notifyRes.telegramSent > 0),
-        err: notifyRes && notifyRes.errors && notifyRes.errors.length ? notifyRes.errors.join('; ') : ''
+        ok: !!(notifyRes && (notifyRes.telegramSent > 0 || notifyRes.whatsappSent > 0)),
+        err: [
+          notifyRes && notifyRes.errors && notifyRes.errors.length ? notifyRes.errors.join('; ') : '',
+          welcomeRes && welcomeRes.error ? 'welcome:' + welcomeRes.error : ''
+        ].filter(Boolean).join(' | ')
       });
       return ContentService.createTextOutput(
         JSON.stringify(notifyRes)
