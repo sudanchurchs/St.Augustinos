@@ -30,6 +30,7 @@ import {
   extractCloudPingLastUpdated,
   filterMembersByAbsenceDuration,
   filterMembersByExactAbsenceBucket,
+  filterManualSelectableMembers,
   filterServantsForCombobox,
   findDatabaseSheetName,
   findDuplicateMember,
@@ -1955,6 +1956,64 @@ test('Auto-generation strictly excludes pinned & already-assigned members; pinne
   const afterManualStrip = removeMembersFromOtherAssignments(transferredLast.assignments, new Set(['b2']));
   assert.equal(afterManualStrip.some((a) => a.servantId === 'srv-c'), false);
 });
+
+test('filterManualSelectableMembers hides pinned members by default, reveals them on unpin, and supports explicit showPinned toggle', () => {
+  const boys: Member[] = [
+    { id: 'b1', fullName: 'أبانوب سامي جرجس', phone: '+201011111111', birthDate: '2001-01-01', gender: 'male', isVisited: false },
+    { id: 'b2', fullName: 'كيرلس هاني فوزي', phone: '+201022222222', birthDate: '2001-02-02', gender: 'male', isVisited: false },
+    { id: 'b3', fullName: 'جورج ماهر شكري', phone: '+201033333333', birthDate: '2001-03-03', gender: 'male', isVisited: false },
+  ];
+  const spA: SpecialVisitationAssignment = {
+    id: 'sp-a',
+    servantId: 'srv-a',
+    servantName: 'خادم أول',
+    gender: 'male',
+    assignedCount: 2,
+    durationDays: 0,
+    isOpenEnded: true,
+    isPinned: true,
+    startDate: '2026-12-01',
+    createdAtUTC: '2026-12-01T10:00:00Z',
+    members: [
+      { memberId: 'b1', memberName: boys[0].fullName, phone: boys[0].phone, isVisited: false, isPinned: true },
+      { memberId: 'b2', memberName: boys[1].fullName, phone: boys[1].phone, isVisited: false, isPinned: true },
+    ],
+  };
+
+  // 1. Default (showPinned = false): pinned b1 & b2 are HIDDEN; only unpinned b3 appears
+  const hiddenDefault = filterManualSelectableMembers({
+    members: boys,
+    existingSpecialAssignments: [spA],
+    gender: 'male',
+  });
+  assert.deepEqual(hiddenDefault.eligibleMembers.map((m) => m.id), ['b3']);
+  assert.equal(hiddenDefault.hiddenPinnedCount, 2);
+  assert.equal(hiddenDefault.totalPinnedInPoolCount, 2);
+
+  // 2. When admin toggles showPinned = true: ALL 3 appear (b1, b2, b3), hiddenPinnedCount = 0
+  const shownExplicit = filterManualSelectableMembers({
+    members: boys,
+    existingSpecialAssignments: [spA],
+    gender: 'male',
+    showPinned: true,
+  });
+  assert.deepEqual(shownExplicit.eligibleMembers.map((m) => m.id), ['b1', 'b2', 'b3']);
+  assert.equal(shownExplicit.hiddenPinnedCount, 0);
+  assert.equal(shownExplicit.totalPinnedInPoolCount, 2);
+
+  // 3. After unpinning b2 individually: b2 IMMEDIATELY reappears even with showPinned = false while b1 stays hidden!
+  const { updated: spAAfterUnpin } = toggleMemberPinnedInSpecialAssignment(spA, 'b2');
+  const afterUnpin = filterManualSelectableMembers({
+    members: boys,
+    existingSpecialAssignments: [spAAfterUnpin],
+    gender: 'male',
+    showPinned: false,
+  });
+  assert.deepEqual(afterUnpin.eligibleMembers.map((m) => m.id), ['b2', 'b3']);
+  assert.equal(afterUnpin.hiddenPinnedCount, 1);
+  assert.equal(afterUnpin.totalPinnedInPoolCount, 1);
+});
+
 
 
 

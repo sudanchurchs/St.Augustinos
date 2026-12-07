@@ -2639,6 +2639,67 @@ export function getRandomEligiblePoolStats(params: {
   return { eligibleCount, pinnedExcludedCount, assignedExcludedCount };
 }
 
+export interface ManualSelectablePoolResult {
+  eligibleMembers: Member[];
+  hiddenPinnedCount: number;
+  totalPinnedInPoolCount: number;
+}
+
+/**
+ * Filters members for manual Special Visitation pickers:
+ * - By default (showPinned = false), members currently pinned to ANY servant are hidden
+ *   from the manual list (remaining safely pinned with their servant) and automatically
+ *   reappear the moment their pin is removed.
+ * - When showPinned = true, pinned members are shown alongside unpinned members so the
+ *   admin can intentionally view or reassign them.
+ */
+export function filterManualSelectableMembers(params: {
+  members: Member[];
+  existingSpecialAssignments: SpecialVisitationAssignment[];
+  gender: SpecialAssignmentSector;
+  includeVisited?: boolean;
+  excludeMemberIds?: Iterable<string>;
+  searchQuery?: string;
+  showPinned?: boolean;
+}): ManualSelectablePoolResult {
+  const {
+    members,
+    existingSpecialAssignments,
+    gender,
+    includeVisited = false,
+    excludeMemberIds,
+    searchQuery = '',
+    showPinned = false,
+  } = params;
+
+  const excludedSet = new Set(excludeMemberIds ?? []);
+  const pinnedMap = buildPinnedServantByMemberMap(existingSpecialAssignments);
+
+  const eligibleMembers: Member[] = [];
+  let hiddenPinnedCount = 0;
+  let totalPinnedInPoolCount = 0;
+
+  for (const m of members) {
+    if (!doesMemberMatchSector(m.gender, gender)) continue;
+    if (!includeVisited && m.isVisited) continue;
+    if (excludedSet.has(m.id)) continue;
+
+    const isPinned = pinnedMap.has(m.id);
+    if (isPinned) {
+      totalPinnedInPoolCount += 1;
+      if (!showPinned) {
+        hiddenPinnedCount += 1;
+        continue;
+      }
+    }
+
+    if (searchQuery && !matchesMemberSearch(m, searchQuery)) continue;
+    eligibleMembers.push(m);
+  }
+
+  return { eligibleMembers, hiddenPinnedCount, totalPinnedInPoolCount };
+}
+
 /**
  * Selects eligible unvisited members for a Special Visitation Assignment:
  * - Manual mode: allows picking any sector-matching member (even if pinned elsewhere,

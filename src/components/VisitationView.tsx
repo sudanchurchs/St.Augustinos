@@ -5,6 +5,8 @@ import {
   CheckCircle2,
   ChevronDown,
   Clock,
+  Eye,
+  EyeOff,
   Infinity as InfinityIcon,
   MessageSquareText,
   Phone,
@@ -34,6 +36,7 @@ import {
   buildWhatsAppUrl,
   convertSpecialDurationToDays,
   doesMemberMatchSector,
+  filterManualSelectableMembers,
   filterServantsForCombobox,
   formatSpecialDurationLabel,
   formatSpecialSectorLabel,
@@ -116,6 +119,7 @@ export const VisitationView: React.FC = () => {
   const [customDurationUnit, setCustomDurationUnit] = useState<SpecialDurationUnit>('week');
   const [pinAssignment, setPinAssignment] = useState(false);
   const [useManualPick, setUseManualPick] = useState(false);
+  const [showPinnedInManual, setShowPinnedInManual] = useState(false);
   const [manualSelectedIds, setManualSelectedIds] = useState<string[]>([]);
   const [manualSearch, setManualSearch] = useState('');
   const deferredManualSearch = useDeferredValue(manualSearch);
@@ -123,6 +127,7 @@ export const VisitationView: React.FC = () => {
   // Inline "Add more members" panel per assignment card (Admin only)
   const [addingAssignmentId, setAddingAssignmentId] = useState<string | null>(null);
   const [addMode, setAddMode] = useState<'manual' | 'random'>('manual');
+  const [showPinnedInAddDrawer, setShowPinnedInAddDrawer] = useState(false);
   const [addSearch, setAddSearch] = useState('');
   const deferredAddSearch = useDeferredValue(addSearch);
   const [addSelectedIds, setAddSelectedIds] = useState<string[]>([]);
@@ -281,21 +286,50 @@ export const VisitationView: React.FC = () => {
   );
 
   // Manual pick pool for Special Assignment:
-  // Supports 'all' (boys + girls together) when assigning to an Admin, or single gender otherwise.
-  const manualEligibleMembers = useMemo(() => {
-    const alreadyInTargetPinned = new Set(
+  // By default hides members pinned to any servant (still safely preserved with their servant),
+  // with an explicit Show/Hide toggle button so the admin decides whether to view them.
+  const manualPoolResult = useMemo(() => {
+    const alreadyInTargetPinned =
       pinAssignment && existingPinnedForFormServant
         ? existingPinnedForFormServant.members.map((m) => m.memberId)
-        : []
-    );
-    return members.filter(
-      (m) =>
-        doesMemberMatchSector(m.gender, specialGender) &&
-        (pinAssignment || !m.isVisited) &&
-        !alreadyInTargetPinned.has(m.id) &&
-        matchesMemberSearch(m, deferredManualSearch)
-    );
-  }, [members, specialGender, pinAssignment, existingPinnedForFormServant, deferredManualSearch]);
+        : [];
+    return filterManualSelectableMembers({
+      members,
+      existingSpecialAssignments: specialAssignments,
+      gender: specialGender,
+      includeVisited: pinAssignment,
+      excludeMemberIds: alreadyInTargetPinned,
+      searchQuery: deferredManualSearch,
+      showPinned: showPinnedInManual,
+    });
+  }, [
+    members,
+    specialAssignments,
+    specialGender,
+    pinAssignment,
+    existingPinnedForFormServant,
+    deferredManualSearch,
+    showPinnedInManual,
+  ]);
+
+  const manualEligibleMembers = manualPoolResult.eligibleMembers;
+
+  // When pinned members are hidden, drop any pinned IDs from manual selection automatically
+  useEffect(() => {
+    if (showPinnedInManual) return;
+    setManualSelectedIds((prev) => {
+      const filtered = prev.filter((id) => !pinnedServantByMemberMap.has(id));
+      return filtered.length === prev.length ? prev : filtered;
+    });
+  }, [showPinnedInManual, pinnedServantByMemberMap]);
+
+  useEffect(() => {
+    if (showPinnedInAddDrawer) return;
+    setAddSelectedIds((prev) => {
+      const filtered = prev.filter((id) => !pinnedServantByMemberMap.has(id));
+      return filtered.length === prev.length ? prev : filtered;
+    });
+  }, [showPinnedInAddDrawer, pinnedServantByMemberMap]);
 
   if (!currentUser) return null;
 
@@ -454,6 +488,7 @@ export const VisitationView: React.FC = () => {
     setEditingDurationId(null);
     setAddingAssignmentId(assignmentId);
     setAddMode('manual');
+    setShowPinnedInAddDrawer(false);
     setAddSearch('');
     setAddSelectedIds([]);
     setAddRandomCount('3');
@@ -1185,20 +1220,74 @@ export const VisitationView: React.FC = () => {
 
               {/* Optional Manual Picker */}
               {useManualPick && (
-                <div className="bg-white dark:bg-slate-950 p-3.5 rounded-xl border border-indigo-200/80 dark:border-slate-800 space-y-3">
+                <div
+                  data-testid="manual-picker-panel"
+                  className="bg-white dark:bg-slate-950 p-3.5 rounded-xl border border-indigo-200/80 dark:border-slate-800 space-y-3"
+                >
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <span className="text-xs font-bold text-indigo-950 dark:text-indigo-200 flex items-center gap-1.5">
                       <Users className="w-3.5 h-3.5" aria-hidden="true" />
                       اختر المخدومين ({manualSelectedIds.length} محدد من {manualEligibleMembers.length}):
                     </span>
-                    <input
-                      type="search"
-                      value={manualSearch}
-                      onChange={(e) => setManualSearch(e.target.value)}
-                      placeholder="تصفية الأسماء..."
-                      className="px-3 py-1 text-xs bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg"
-                    />
+                    <div className="flex flex-wrap items-center gap-2">
+                      {manualPoolResult.totalPinnedInPoolCount > 0 && (
+                        <button
+                          type="button"
+                          data-testid="toggle-show-pinned-manual"
+                          aria-pressed={showPinnedInManual}
+                          onClick={() => setShowPinnedInManual((prev) => !prev)}
+                          className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-bold border transition-colors cursor-pointer ${
+                            showPinnedInManual
+                              ? 'bg-violet-700 text-white border-violet-700 hover:bg-violet-800'
+                              : 'bg-violet-50 dark:bg-violet-950/60 text-violet-900 dark:text-violet-200 border-violet-300 dark:border-violet-700 hover:bg-violet-100'
+                          }`}
+                        >
+                          {showPinnedInManual ? (
+                            <>
+                              <EyeOff className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                              <span>
+                                إخفاء المثبّتين ({manualPoolResult.totalPinnedInPoolCount})
+                              </span>
+                            </>
+                          ) : (
+                            <>
+                              <Eye className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                              <span>
+                                إظهار المثبّتين ({manualPoolResult.hiddenPinnedCount} مخفي)
+                              </span>
+                            </>
+                          )}
+                        </button>
+                      )}
+                      <input
+                        type="search"
+                        value={manualSearch}
+                        onChange={(e) => setManualSearch(e.target.value)}
+                        placeholder="تصفية الأسماء..."
+                        className="px-3 py-1 text-xs bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg"
+                      />
+                    </div>
                   </div>
+                  {!showPinnedInManual && manualPoolResult.hiddenPinnedCount > 0 && (
+                    <p
+                      data-testid="manual-hidden-pinned-notice"
+                      className="text-[11px] font-semibold text-violet-800 dark:text-violet-300 bg-violet-50/80 dark:bg-violet-950/40 border border-violet-200/80 dark:border-violet-800 rounded-lg px-2.5 py-1.5 flex items-center gap-1.5"
+                    >
+                      <Pin className="w-3 h-3 shrink-0" aria-hidden="true" />
+                      <span>
+                        تم إخفاء{' '}
+                        <strong className="font-mono">{manualPoolResult.hiddenPinnedCount}</strong>{' '}
+                        مخدوم مثبّت مع خدام آخرين (محفوظون مع خدامهم ويظهرون هنا تلقائياً عند إلغاء التثبيت، أو اضغط «إظهار المثبّتين» لعرضهم).
+                      </span>
+                    </p>
+                  )}
+                  {manualEligibleMembers.length === 0 ? (
+                    <p className="text-xs text-slate-500 dark:text-slate-400 text-center py-4">
+                      {manualPoolResult.hiddenPinnedCount > 0
+                        ? 'جميع المخدومين المتاحين في هذا القطاع مثبّتون حالياً مع خدام آخرين (اضغط «إظهار المثبّتين» أو ألغِ التثبيت من بطاقة الخادم ليظهروا هنا).'
+                        : 'لا يوجد مخدومون مطابقون لخيارات البحث في هذا القطاع.'}
+                    </p>
+                  ) : (
                   <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2 max-h-52 overflow-y-auto p-1">
                     {manualEligibleMembers.map((m) => {
                       const checked = manualSelectedIds.includes(m.id);
@@ -1270,6 +1359,7 @@ export const VisitationView: React.FC = () => {
                       );
                     })}
                   </div>
+                  )}
                 </div>
               )}
 
@@ -1329,14 +1419,18 @@ export const VisitationView: React.FC = () => {
                 const hasAnyPinned = pinnedMembersCount > 0;
 
                 const existingIdsInCard = new Set(assignment.members.map((m) => m.memberId));
-                const addableMembers = isAddingHere
-                  ? members.filter(
-                      (m) =>
-                        doesMemberMatchSector(m.gender, assignment.gender) &&
-                        !existingIdsInCard.has(m.id) &&
-                        matchesMemberSearch(m, deferredAddSearch)
-                    )
-                  : [];
+                const addPoolResult = isAddingHere
+                  ? filterManualSelectableMembers({
+                      members,
+                      existingSpecialAssignments: specialAssignments,
+                      gender: assignment.gender,
+                      includeVisited: true,
+                      excludeMemberIds: existingIdsInCard,
+                      searchQuery: deferredAddSearch,
+                      showPinned: showPinnedInAddDrawer,
+                    })
+                  : { eligibleMembers: [], hiddenPinnedCount: 0, totalPinnedInPoolCount: 0 };
+                const addableMembers = addPoolResult.eligibleMembers;
 
                 return (
                   <article
@@ -1610,14 +1704,47 @@ export const VisitationView: React.FC = () => {
                                 aria-label="بحث عن مخدوم لإضافته للخادم"
                                 className="flex-1 min-w-[200px] px-3 py-1.5 text-xs bg-white dark:bg-slate-900 border border-indigo-200 dark:border-slate-700 rounded-lg"
                               />
-                              <span className="text-[11px] font-bold text-indigo-800 dark:text-indigo-300">
-                                محدد: <span className="font-mono">{addSelectedIds.length}</span>
-                              </span>
+                              <div className="flex flex-wrap items-center gap-2">
+                                {addPoolResult.totalPinnedInPoolCount > 0 && (
+                                  <button
+                                    type="button"
+                                    data-testid="toggle-show-pinned-add"
+                                    aria-pressed={showPinnedInAddDrawer}
+                                    onClick={() => setShowPinnedInAddDrawer((prev) => !prev)}
+                                    className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-bold border transition-colors cursor-pointer ${
+                                      showPinnedInAddDrawer
+                                        ? 'bg-violet-700 text-white border-violet-700 hover:bg-violet-800'
+                                        : 'bg-violet-50 dark:bg-violet-950/60 text-violet-900 dark:text-violet-200 border-violet-300 dark:border-violet-700 hover:bg-violet-100'
+                                    }`}
+                                  >
+                                    {showPinnedInAddDrawer ? (
+                                      <>
+                                        <EyeOff className="w-3 h-3 shrink-0" aria-hidden="true" />
+                                        <span>
+                                          إخفاء المثبّتين ({addPoolResult.totalPinnedInPoolCount})
+                                        </span>
+                                      </>
+                                    ) : (
+                                      <>
+                                        <Eye className="w-3 h-3 shrink-0" aria-hidden="true" />
+                                        <span>
+                                          إظهار المثبّتين ({addPoolResult.hiddenPinnedCount} مخفي)
+                                        </span>
+                                      </>
+                                    )}
+                                  </button>
+                                )}
+                                <span className="text-[11px] font-bold text-indigo-800 dark:text-indigo-300">
+                                  محدد: <span className="font-mono">{addSelectedIds.length}</span>
+                                </span>
+                              </div>
                             </div>
 
                             {addableMembers.length === 0 ? (
                               <p className="text-xs text-slate-500 dark:text-slate-400 text-center py-3">
-                                لا يوجد مخدومون إضافيون متاحون في هذا القطاع.
+                                {addPoolResult.hiddenPinnedCount > 0
+                                  ? `تم إخفاء ${addPoolResult.hiddenPinnedCount} مخدوم مثبّت مع خدام آخرين (اضغط «إظهار المثبّتين» أو ألغِ تثبيتهم ليظهروا هنا).`
+                                  : 'لا يوجد مخدومون إضافيون متاحون في هذا القطاع.'}
                               </p>
                             ) : (
                               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2 max-h-52 overflow-y-auto p-0.5">
