@@ -403,49 +403,34 @@ export const AbsenceTrackingView: React.FC = () => {
               : 'لا يوجد مخدومون مطابقون لهذه المدة المحددة.'}
           </div>
         ) : (
-          <div className="overflow-x-auto">
-            <table className="w-full text-sm border-collapse">
-              <thead>
-                <tr className="bg-amber-50/70 dark:bg-slate-950/70 border-b border-amber-200/70 dark:border-slate-800 text-xs font-bold text-[#0E2A47] dark:text-amber-200">
-                  <th className="py-3.5 px-4 text-start">#</th>
-                  <th className="py-3.5 px-4 text-start">الاسم والقطاع</th>
-                  <th className="py-3.5 px-4 text-start">رقم التليفون</th>
-                  <th className="py-3.5 px-4 text-start">آخر حضور مسجل</th>
-                  <th className="py-3.5 px-4 text-center">مدة الغياب</th>
-                  <th className="py-3.5 px-4 text-end">تواصل وإجراء رعوي</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                {rowsSlice.visibleItems.map(
-                  ({ member: m, lastDateUTC, daysAbsent, weeksAbsent, skippedHolidaysCount }, idx) => {
-                    const isNeverAttended = daysAbsent === null;
-                    const isVeryLong = daysAbsent !== null && daysAbsent >= 28;
-                    const isWarning = daysAbsent !== null && daysAbsent >= 14 && daysAbsent < 28;
-                    const hasValidPhone = Boolean(m.phone && m.phone !== '—');
-                    const pastoralMessage = `سلام ونعمة يا ${m.fullName.split(' ')[0]}، وحشتنا جداً في أسرة القديس أغسطينوس للشباب الجامعي والخريجين! بنطمن عليك ونتمنى نشوفك في الاجتماع القادم.`;
+          <div>
+            <ul className="divide-y divide-slate-100 dark:divide-slate-800">
+              {rowsSlice.visibleItems.map(
+                ({ member: m, lastDateUTC, daysAbsent, weeksAbsent, skippedHolidaysCount }, idx) => {
+                  const isNeverAttended = daysAbsent === null;
+                  const isVeryLong = daysAbsent !== null && daysAbsent >= 28;
+                  const isWarning = daysAbsent !== null && daysAbsent >= 14 && daysAbsent < 28;
+                  const hasValidPhone = Boolean(m.phone && m.phone !== '—');
+                  const pastoralMessage = `سلام ونعمة يا ${m.fullName.split(' ')[0]}، وحشتنا جداً في أسرة القديس أغسطينوس للشباب الجامعي والخريجين! بنطمن عليك ونتمنى نشوفك في الاجتماع القادم.`;
 
-                    return (
-                      <tr
-                        key={m.id}
-                        className="hover:bg-amber-50/30 dark:hover:bg-slate-800/40 transition-colors"
-                      >
-                        <td className="py-3 px-4 font-mono tabular-nums text-xs text-slate-400">
-                          {idx + 1}
-                        </td>
-
-                        <td className="py-3 px-4">
-                          <div className="flex flex-wrap items-center gap-2">
-                            <p className="font-bold text-[#0E2A47] dark:text-slate-100">
-                              {m.fullName}
-                            </p>
-                            {m.isVisited && (
-                              <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300">
-                                تم افتقاده
-                              </span>
-                            )}
-                          </div>
+                  return (
+                    <li
+                      key={m.id}
+                      className="px-4 sm:px-5 py-3.5 flex flex-col gap-2.5 hover:bg-amber-50/30 dark:hover:bg-slate-800/40 transition-colors"
+                    >
+                      <div className="min-w-0 space-y-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <p
+                            data-testid={`absence-member-name-${m.id}`}
+                            className="font-bold text-sm text-[#0E2A47] dark:text-slate-100"
+                          >
+                            <span className="font-mono tabular-nums text-slate-400 me-1.5">
+                              {idx + 1}.
+                            </span>
+                            {m.fullName}
+                          </p>
                           <span
-                            className={`inline-block mt-0.5 px-2 py-0.5 rounded text-[10px] font-bold ${
+                            className={`px-2 py-0.5 rounded text-[10px] font-bold ${
                               m.gender === 'male'
                                 ? 'bg-indigo-100 text-indigo-800 dark:bg-indigo-950/60 dark:text-indigo-300'
                                 : 'bg-rose-100 text-rose-800 dark:bg-rose-950/60 dark:text-rose-300'
@@ -453,112 +438,117 @@ export const AbsenceTrackingView: React.FC = () => {
                           >
                             {m.gender === 'male' ? 'شباب' : 'شابات'}
                           </span>
-                        </td>
-
-                        <td className="py-3 px-4 font-mono tabular-nums text-xs text-slate-700 dark:text-slate-300 whitespace-nowrap">
-                          {m.phone}
-                        </td>
-
-                        <td className="py-3 px-4 font-mono tabular-nums text-xs text-slate-600 dark:text-slate-300 whitespace-nowrap">
-                          {lastDateUTC || 'لم يحضروا بعد'}
-                        </td>
-
-                        <td className="py-3 px-4 text-center whitespace-nowrap">
-                          <div className="inline-flex flex-col items-center gap-1">
-                            <span
-                              className={`inline-flex items-center px-2.5 py-1 rounded-lg text-xs font-extrabold tabular-nums ${
-                                isNeverAttended
-                                  ? 'bg-slate-200 text-slate-700 dark:bg-slate-800 dark:text-slate-200'
-                                  : isVeryLong
-                                  ? 'bg-red-100 text-red-700 dark:bg-red-950/60 dark:text-red-300'
-                                  : isWarning
-                                  ? 'bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300'
-                                  : 'bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300'
-                              }`}
-                            >
-                              {isNeverAttended ? (
-                                'لم يحضروا بعد'
-                              ) : (
-                                <>
-                                  <span className="font-mono">{daysAbsent}</span>&nbsp;يوم
-                                  {weeksAbsent !== null && weeksAbsent > 0 && (
-                                    <>
-                                      &nbsp;(<span className="font-mono">{weeksAbsent}</span>&nbsp;
-                                      {weeksAbsent === 1 ? 'أسبوع' : 'أسابيع'})
-                                    </>
-                                  )}
-                                </>
-                              )}
+                          {m.isVisited && (
+                            <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300">
+                              تم افتقاده
                             </span>
-                            {skippedHolidaysCount !== undefined && skippedHolidaysCount > 0 && (
-                              <span className="text-[10px] font-bold text-violet-700 dark:text-violet-300">
-                                تم تخطي {skippedHolidaysCount}{' '}
-                                {skippedHolidaysCount === 1 ? 'إجازة' : 'إجازات'}
-                              </span>
-                            )}
-                          </div>
-                        </td>
-
-                        <td className="py-3 px-4">
-                          <div className="flex items-center justify-end gap-1.5 flex-wrap">
-                            {hasValidPhone ? (
-                              <>
-                                <a
-                                  href={`tel:${m.phone}`}
-                                  aria-label={`اتصال بـ ${m.fullName}`}
-                                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 hover:bg-indigo-100 text-xs font-bold transition-colors whitespace-nowrap"
-                                >
-                                  <Phone className="w-3.5 h-3.5" aria-hidden="true" />
-                                  <span>اتصال</span>
-                                </a>
-                                <a
-                                  href={buildWhatsAppUrl(m.phone, pastoralMessage)}
-                                  target="_blank"
-                                  rel="noopener noreferrer"
-                                  aria-label={`واتساب ${m.fullName}`}
-                                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#25D366]/15 dark:bg-[#25D366]/20 text-[#128C7E] dark:text-[#4ADE80] hover:bg-[#25D366]/25 text-xs font-bold transition-colors whitespace-nowrap"
-                                >
-                                  <WhatsAppIcon className="w-3.5 h-3.5 shrink-0" />
-                                  <span>واتساب</span>
-                                </a>
-                              </>
+                          )}
+                          <span
+                            className={`inline-flex items-center px-2.5 py-0.5 rounded-lg text-[11px] font-extrabold tabular-nums ${
+                              isNeverAttended
+                                ? 'bg-slate-200 text-slate-700 dark:bg-slate-800 dark:text-slate-200'
+                                : isVeryLong
+                                ? 'bg-red-100 text-red-700 dark:bg-red-950/60 dark:text-red-300'
+                                : isWarning
+                                ? 'bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300'
+                                : 'bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300'
+                            }`}
+                          >
+                            {isNeverAttended ? (
+                              'لم يحضروا بعد'
                             ) : (
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  pushToast(
-                                    `لا يوجد رقم هاتف مسجل للمخدوم ${m.fullName} في قاعدة البيانات`,
-                                    'warning'
-                                  )
-                                }
-                                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-400 text-xs font-semibold cursor-pointer whitespace-nowrap"
-                              >
-                                <Phone className="w-3.5 h-3.5" aria-hidden="true" />
-                                <span>بدون رقم</span>
-                              </button>
+                              <>
+                                <span className="font-mono">{daysAbsent}</span>&nbsp;يوم
+                                {weeksAbsent !== null && weeksAbsent > 0 && (
+                                  <>
+                                    &nbsp;(<span className="font-mono">{weeksAbsent}</span>&nbsp;
+                                    {weeksAbsent === 1 ? 'أسبوع' : 'أسابيع'})
+                                  </>
+                                )}
+                              </>
                             )}
+                          </span>
+                          {skippedHolidaysCount !== undefined && skippedHolidaysCount > 0 && (
+                            <span className="text-[10px] font-bold text-violet-700 dark:text-violet-300">
+                              تم تخطي {skippedHolidaysCount}{' '}
+                              {skippedHolidaysCount === 1 ? 'إجازة' : 'إجازات'}
+                            </span>
+                          )}
+                        </div>
 
-                            <button
-                              type="button"
-                              onClick={() => markMemberVisited(m.id)}
-                              disabled={m.isVisited}
-                              className={`inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-bold rounded-lg transition-colors whitespace-nowrap ${
-                                m.isVisited
-                                  ? 'bg-emerald-100 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 cursor-default'
-                                  : 'bg-emerald-600 hover:bg-emerald-700 text-white cursor-pointer shadow-xs'
-                              }`}
+                        <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-xs text-slate-500 dark:text-slate-400">
+                          <span dir="ltr" className="inline-block font-mono tabular-nums text-slate-700 dark:text-slate-300">
+                            {m.phone || '—'}
+                          </span>
+                          <span>
+                            آخر حضور:{' '}
+                            <span className="font-mono tabular-nums text-slate-600 dark:text-slate-300">
+                              {lastDateUTC || 'لم يحضروا بعد'}
+                            </span>
+                          </span>
+                        </div>
+                      </div>
+
+                      <div
+                        data-testid={`absence-member-actions-${m.id}`}
+                        className="flex flex-wrap items-center gap-1.5 sm:gap-2 pt-2 border-t border-slate-100/80 dark:border-slate-800/80"
+                      >
+                        {hasValidPhone ? (
+                          <>
+                            <a
+                              href={`tel:${m.phone}`}
+                              aria-label={`اتصال بـ ${m.fullName}`}
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 hover:bg-indigo-100 text-xs font-bold transition-colors whitespace-nowrap"
                             >
-                              <Check className="w-3.5 h-3.5 stroke-[3]" aria-hidden="true" />
-                              <span>{m.isVisited ? 'تم الافتقاد ✓' : 'تم الافتقاد'}</span>
-                            </button>
-                          </div>
-                        </td>
-                      </tr>
-                    );
-                  }
-                )}
-              </tbody>
-            </table>
+                              <Phone className="w-3.5 h-3.5" aria-hidden="true" />
+                              <span>اتصال</span>
+                            </a>
+                            <a
+                              href={buildWhatsAppUrl(m.phone, pastoralMessage)}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              aria-label={`واتساب ${m.fullName}`}
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#25D366]/15 dark:bg-[#25D366]/20 text-[#128C7E] dark:text-[#4ADE80] hover:bg-[#25D366]/25 text-xs font-bold transition-colors whitespace-nowrap"
+                            >
+                              <WhatsAppIcon className="w-3.5 h-3.5 shrink-0" />
+                              <span>واتساب</span>
+                            </a>
+                          </>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              pushToast(
+                                `لا يوجد رقم هاتف مسجل للمخدوم ${m.fullName} في قاعدة البيانات`,
+                                'warning'
+                              )
+                            }
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-400 text-xs font-semibold cursor-pointer whitespace-nowrap"
+                          >
+                            <Phone className="w-3.5 h-3.5" aria-hidden="true" />
+                            <span>بدون رقم</span>
+                          </button>
+                        )}
+
+                        <button
+                          type="button"
+                          onClick={() => markMemberVisited(m.id)}
+                          disabled={m.isVisited}
+                          className={`inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-bold rounded-lg transition-colors whitespace-nowrap ${
+                            m.isVisited
+                              ? 'bg-emerald-100 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 cursor-default'
+                              : 'bg-emerald-600 hover:bg-emerald-700 text-white cursor-pointer shadow-xs'
+                          }`}
+                        >
+                          <Check className="w-3.5 h-3.5 stroke-[3]" aria-hidden="true" />
+                          <span>{m.isVisited ? 'تم الافتقاد ✓' : 'تم الافتقاد'}</span>
+                        </button>
+                      </div>
+                    </li>
+                  );
+                }
+              )}
+            </ul>
             {rowsSlice.hasMore && (
               <div
                 ref={rowsSlice.sentinelRef}

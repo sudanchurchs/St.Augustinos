@@ -1094,7 +1094,7 @@ export const AdminAnalyticsNotesView: React.FC = () => {
                                     return (
                                       <li
                                         key={item.memberId}
-                                        className={`px-5 py-3.5 flex flex-wrap items-center justify-between gap-3 transition-colors ${
+                                        className={`px-4 sm:px-5 py-3.5 flex flex-col gap-2.5 transition-colors ${
                                           isSearchMatch
                                             ? 'bg-indigo-50/70 dark:bg-indigo-950/35'
                                             : item.isVisited
@@ -1102,9 +1102,12 @@ export const AdminAnalyticsNotesView: React.FC = () => {
                                             : ''
                                         }`}
                                       >
-                                        <div className="min-w-0 flex-1 space-y-1">
+                                        <div className="min-w-0 space-y-1">
                                           <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
-                                            <p className="text-xs sm:text-sm font-bold text-[#0E2A47] dark:text-slate-100">
+                                            <p
+                                              data-testid={`analytics-member-name-${item.memberId}`}
+                                              className="text-xs sm:text-sm font-bold text-[#0E2A47] dark:text-slate-100"
+                                            >
                                               <span className="font-mono tabular-nums text-slate-400 me-1.5">
                                                 {idx + 1}.
                                               </span>
@@ -1146,7 +1149,10 @@ export const AdminAnalyticsNotesView: React.FC = () => {
                                           </div>
                                         </div>
 
-                                        <div className="flex items-center gap-2 flex-wrap shrink-0">
+                                        <div
+                                          data-testid={`analytics-member-actions-${item.memberId}`}
+                                          className="flex items-center gap-1.5 sm:gap-2 flex-wrap pt-2 border-t border-slate-100/90 dark:border-slate-800/80"
+                                        >
                                           {hasValidPhone && (
                                             <>
                                               <a
@@ -1766,10 +1772,13 @@ export const AdminAnalyticsNotesView: React.FC = () => {
                     return (
                       <li
                         key={member.id}
-                        className="py-3 flex items-center justify-between gap-3 text-xs"
+                        className="py-3 flex flex-col gap-2 text-xs"
                       >
                         <div className="min-w-0">
-                          <p className="font-bold text-[#0E2A47] dark:text-slate-100 truncate">
+                          <p
+                            data-testid={`absentees-report-name-${member.id}`}
+                            className="font-bold text-[#0E2A47] dark:text-slate-100"
+                          >
                             {member.fullName}
                           </p>
                           <p className="text-amber-700 dark:text-amber-400 mt-0.5 tabular-nums">
@@ -1790,7 +1799,10 @@ export const AdminAnalyticsNotesView: React.FC = () => {
                           </p>
                         </div>
 
-                        <div className="flex items-center gap-1.5 shrink-0">
+                        <div
+                          data-testid={`absentees-report-actions-${member.id}`}
+                          className="flex flex-wrap items-center gap-1.5 pt-1.5 border-t border-slate-100/80 dark:border-slate-800/80"
+                        >
                           {hasValidPhone ? (
                             <>
                               <a

@@ -165,11 +165,14 @@ export const BirthdaysView: React.FC = () => {
               return (
                 <li
                   key={`${id}-${member.id}`}
-                  className="px-5 py-3.5 flex flex-wrap items-center justify-between gap-3 hover:bg-amber-50/30 dark:hover:bg-slate-800/40 transition-colors"
+                  className="px-4 sm:px-5 py-3.5 flex flex-col gap-2.5 hover:bg-amber-50/30 dark:hover:bg-slate-800/40 transition-colors"
                 >
                   <div className="min-w-0 space-y-1">
                     <div className="flex flex-wrap items-center gap-2">
-                      <p className="font-bold text-sm text-[#0E2A47] dark:text-slate-100">
+                      <p
+                        data-testid={`birthday-member-name-${member.id}`}
+                        className="font-bold text-sm text-[#0E2A47] dark:text-slate-100"
+                      >
                         {member.fullName}
                       </p>
                       <span
@@ -188,7 +191,7 @@ export const BirthdaysView: React.FC = () => {
                       </span>
                     </div>
 
-                    <div className="flex flex-wrap items-center gap-3 text-xs text-slate-500 dark:text-slate-400">
+                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-500 dark:text-slate-400">
                       <span>
                         تاريخ الميلاد:{' '}
                         <strong dir="ltr" className="inline-block font-mono text-slate-700 dark:text-slate-300">
@@ -209,7 +212,10 @@ export const BirthdaysView: React.FC = () => {
                     </div>
                   </div>
 
-                  <div className="flex items-center gap-2 shrink-0">
+                  <div
+                    data-testid={`birthday-member-actions-${member.id}`}
+                    className="flex flex-wrap items-center gap-2 pt-2 border-t border-slate-100/80 dark:border-slate-800/80"
+                  >
                     {hasValidPhone ? (
                       <>
                         <a

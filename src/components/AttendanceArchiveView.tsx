@@ -713,93 +713,83 @@ export const AttendanceArchiveView: React.FC = () => {
               جميع المخدومين المطابقين للبحث لديهم سجل حضور مسجل بالفعل.
             </div>
           ) : (
-            <div className="overflow-x-auto">
-              <table className="w-full text-sm border-collapse">
-                <thead>
-                  <tr className="bg-[#0E2A47] text-white text-xs font-bold">
-                    <th className="py-3.5 px-4 text-start w-12">#</th>
-                    <th className="py-3.5 px-4 text-start">الاسم والقطاع</th>
-                    <th className="py-3.5 px-4 text-start">الحالة</th>
-                    <th className="py-3.5 px-4 text-start">رقم التليفون</th>
-                    <th className="py-3.5 px-4 text-end">التواصل</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                  {neverSlice.visibleItems.map((member, idx) => {
-                    const hasValidPhone = Boolean(member.phone && member.phone !== '—');
-                    return (
-                      <tr
-                        key={member.id}
-                        className="hover:bg-amber-50/30 dark:hover:bg-slate-800/40 transition-colors"
-                      >
-                        <td className="py-3 px-4 font-mono tabular-nums text-xs text-slate-400">
-                          {idx + 1}
-                        </td>
-                        <td className="py-3 px-4">
-                          <p className="font-bold text-[#0E2A47] dark:text-slate-100">
+            <div>
+              <ul className="divide-y divide-slate-100 dark:divide-slate-800">
+                {neverSlice.visibleItems.map((member, idx) => {
+                  const hasValidPhone = Boolean(member.phone && member.phone !== '—');
+                  return (
+                    <li
+                      key={member.id}
+                      className="px-4 sm:px-5 py-3.5 flex flex-col gap-2.5 hover:bg-amber-50/30 dark:hover:bg-slate-800/40 transition-colors"
+                    >
+                      <div className="min-w-0 space-y-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <p
+                            data-testid={`archive-never-name-${member.id}`}
+                            className="font-bold text-sm text-[#0E2A47] dark:text-slate-100"
+                          >
+                            <span className="font-mono tabular-nums text-slate-400 me-1.5">
+                              {idx + 1}.
+                            </span>
                             {member.fullName}
                           </p>
-                          <div className="flex flex-wrap items-center gap-1.5 mt-0.5">
-                            <span
-                              className={`px-2 py-0.5 rounded text-[10px] font-bold ${
-                                member.gender === 'male'
-                                  ? 'bg-indigo-100 text-indigo-800 dark:bg-indigo-950/60 dark:text-indigo-300'
-                                  : 'bg-rose-100 text-rose-800 dark:bg-rose-950/60 dark:text-rose-300'
-                              }`}
-                            >
-                              {member.gender === 'male' ? 'شباب' : 'شابات'}
-                            </span>
-                            {member.stage && (
-                              <span className="text-[11px] text-slate-500 dark:text-slate-400">
-                                {member.stage}
-                              </span>
-                            )}
-                          </div>
-                        </td>
-                        <td className="py-3 px-4 whitespace-nowrap">
-                          <span className="inline-flex items-center px-2.5 py-1 rounded-lg text-xs font-bold bg-rose-100 text-rose-800 dark:bg-rose-950/60 dark:text-rose-300">
+                          <span
+                            className={`px-2 py-0.5 rounded text-[10px] font-bold ${
+                              member.gender === 'male'
+                                ? 'bg-indigo-100 text-indigo-800 dark:bg-indigo-950/60 dark:text-indigo-300'
+                                : 'bg-rose-100 text-rose-800 dark:bg-rose-950/60 dark:text-rose-300'
+                            }`}
+                          >
+                            {member.gender === 'male' ? 'شباب' : 'شابات'}
+                          </span>
+                          <span className="inline-flex items-center px-2 py-0.5 rounded-lg text-[11px] font-bold bg-rose-100 text-rose-800 dark:bg-rose-950/60 dark:text-rose-300">
                             لم يحضر بعد
                           </span>
-                        </td>
-                        <td className="py-3 px-4 font-mono tabular-nums text-xs text-slate-700 dark:text-slate-300 whitespace-nowrap">
-                          {member.phone || '—'}
-                        </td>
-                        <td className="py-3 px-4">
-                          <div className="flex items-center justify-end gap-1.5 flex-wrap">
-                            {hasValidPhone ? (
-                              <>
-                                <a
-                                  href={`tel:${member.phone}`}
-                                  aria-label={`اتصال بـ ${member.fullName}`}
-                                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 hover:bg-indigo-100 text-xs font-bold transition-colors whitespace-nowrap"
-                                >
-                                  <Phone className="w-3.5 h-3.5" aria-hidden="true" />
-                                  <span>اتصال</span>
-                                </a>
-                                <a
-                                  href={buildWhatsAppUrl(
-                                    member.phone,
-                                    `سلام ونعمة يا ${member.fullName.split(' ')[0]}، بنطمن عليك ونتمنى نشوفك معانا في أسرة القديس أغسطينوس.`
-                                  )}
-                                  target="_blank"
-                                  rel="noopener noreferrer"
-                                  aria-label={`واتساب ${member.fullName}`}
-                                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#25D366]/15 dark:bg-[#25D366]/20 text-[#128C7E] dark:text-[#4ADE80] hover:bg-[#25D366]/25 text-xs font-bold transition-colors whitespace-nowrap"
-                                >
-                                  <WhatsAppIcon className="w-3.5 h-3.5 shrink-0" />
-                                  <span>واتساب</span>
-                                </a>
-                              </>
-                            ) : (
-                              <span className="text-xs text-slate-400">بدون رقم</span>
-                            )}
-                          </div>
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-xs text-slate-500 dark:text-slate-400">
+                          <span dir="ltr" className="inline-block font-mono tabular-nums text-slate-700 dark:text-slate-300">
+                            {member.phone || '—'}
+                          </span>
+                          {member.stage && <span>{member.stage}</span>}
+                        </div>
+                      </div>
+
+                      <div
+                        data-testid={`archive-never-actions-${member.id}`}
+                        className="flex flex-wrap items-center gap-1.5 sm:gap-2 pt-2 border-t border-slate-100/80 dark:border-slate-800/80"
+                      >
+                        {hasValidPhone ? (
+                          <>
+                            <a
+                              href={`tel:${member.phone}`}
+                              aria-label={`اتصال بـ ${member.fullName}`}
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 hover:bg-indigo-100 text-xs font-bold transition-colors whitespace-nowrap"
+                            >
+                              <Phone className="w-3.5 h-3.5" aria-hidden="true" />
+                              <span>اتصال</span>
+                            </a>
+                            <a
+                              href={buildWhatsAppUrl(
+                                member.phone,
+                                `سلام ونعمة يا ${member.fullName.split(' ')[0]}، بنطمن عليك ونتمنى نشوفك معانا في أسرة القديس أغسطينوس.`
+                              )}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              aria-label={`واتساب ${member.fullName}`}
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#25D366]/15 dark:bg-[#25D366]/20 text-[#128C7E] dark:text-[#4ADE80] hover:bg-[#25D366]/25 text-xs font-bold transition-colors whitespace-nowrap"
+                            >
+                              <WhatsAppIcon className="w-3.5 h-3.5 shrink-0" />
+                              <span>واتساب</span>
+                            </a>
+                          </>
+                        ) : (
+                          <span className="text-xs text-slate-400">بدون رقم</span>
+                        )}
+                      </div>
+                    </li>
+                  );
+                })}
+              </ul>
               {neverSlice.hasMore && (
                 <div
                   ref={neverSlice.sentinelRef}
@@ -882,124 +872,117 @@ export const AttendanceArchiveView: React.FC = () => {
             </button>
           </div>
         ) : (
-          <div className="overflow-x-auto">
-            <table className="w-full text-sm border-collapse">
-              <thead>
-                <tr className="bg-[#0E2A47] text-white text-xs font-bold">
-                  <th className="py-3.5 px-4 text-start w-12">#</th>
-                  <th className="py-3.5 px-4 text-start">اسم المخدوم والبيانات</th>
-                  <th className="py-3.5 px-4 text-start">تاريخ الحضور المسجل</th>
-                  <th className="py-3.5 px-4 text-start">رقم التليفون</th>
-                  <th className="py-3.5 px-4 text-end">التواصل</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                {attendedSlice.visibleItems.map(({ member, records }, idx) => {
-                  const hasValidPhone = Boolean(member.phone && member.phone !== '—');
-                  return (
-                    <tr
-                      key={member.id}
-                      className="hover:bg-amber-50/35 dark:hover:bg-slate-800/40 transition-colors"
-                    >
-                      <td className="py-3 px-4 font-mono tabular-nums text-xs text-slate-400 align-top">
-                        {idx + 1}
-                      </td>
-                      <td className="py-3 px-4 align-top">
-                        <p className="font-bold text-[#0E2A47] dark:text-slate-100">
+          <div>
+            <ul className="divide-y divide-slate-100 dark:divide-slate-800">
+              {attendedSlice.visibleItems.map(({ member, records }, idx) => {
+                const hasValidPhone = Boolean(member.phone && member.phone !== '—');
+                return (
+                  <li
+                    key={member.id}
+                    className="px-4 sm:px-5 py-3.5 flex flex-col gap-2.5 hover:bg-amber-50/35 dark:hover:bg-slate-800/40 transition-colors"
+                  >
+                    <div className="min-w-0 space-y-1.5">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <p
+                          data-testid={`archive-attended-name-${member.id}`}
+                          className="font-bold text-sm text-[#0E2A47] dark:text-slate-100"
+                        >
+                          <span className="font-mono tabular-nums text-slate-400 me-1.5">
+                            {idx + 1}.
+                          </span>
                           {member.fullName}
                         </p>
-                        <div className="flex flex-wrap items-center gap-1.5 mt-1">
+                        <span
+                          className={`px-2 py-0.5 rounded text-[10px] font-bold ${
+                            member.gender === 'male'
+                              ? 'bg-indigo-100 text-indigo-800 dark:bg-indigo-950/60 dark:text-indigo-300'
+                              : 'bg-rose-100 text-rose-800 dark:bg-rose-950/60 dark:text-rose-300'
+                          }`}
+                        >
+                          {member.gender === 'male' ? 'شباب' : 'شابات'}
+                        </span>
+                        {member.stage && (
+                          <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                            {member.stage}
+                          </span>
+                        )}
+                        <span className="text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+                          ({records.length} {records.length === 1 ? 'مرة' : 'مرات'})
+                        </span>
+                      </div>
+
+                      <div className="text-xs text-slate-500 dark:text-slate-400">
+                        <span dir="ltr" className="inline-block font-mono tabular-nums text-slate-700 dark:text-slate-300">
+                          {member.phone || '—'}
+                        </span>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {records.map((rec) => (
                           <span
-                            className={`px-2 py-0.5 rounded text-[10px] font-bold ${
-                              member.gender === 'male'
-                                ? 'bg-indigo-100 text-indigo-800 dark:bg-indigo-950/60 dark:text-indigo-300'
-                                : 'bg-rose-100 text-rose-800 dark:bg-rose-950/60 dark:text-rose-300'
-                            }`}
+                            key={rec.id}
+                            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#FCF9F2] dark:bg-slate-800 border border-amber-200/90 dark:border-slate-700 text-xs font-bold text-[#0E2A47] dark:text-amber-200 tabular-nums"
                           >
-                            {member.gender === 'male' ? 'شباب' : 'شابات'}
-                          </span>
-                          {member.stage && (
-                            <span className="text-[11px] text-slate-500 dark:text-slate-400">
-                              {member.stage}
+                            <Calendar
+                              className="w-3 h-3 text-[#C99B3B] shrink-0"
+                              aria-hidden="true"
+                            />
+                            <span className="font-mono">{rec.dateUTC}</span>
+                            <span className="text-[10px] font-medium text-slate-500 dark:text-slate-400">
+                              ({formatShortArabicDay(rec.dateUTC)})
                             </span>
-                          )}
-                          <span className="text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
-                            ({records.length} {records.length === 1 ? 'مرة' : 'مرات'})
+                            {isAdmin && (
+                              <button
+                                type="button"
+                                onClick={() => deleteAttendanceRecord(rec.id)}
+                                aria-label={`حذف حضور ${member.fullName} بتاريخ ${rec.dateUTC}`}
+                                title="حذف هذا التاريخ"
+                                className="text-slate-400 hover:text-red-600 transition-colors cursor-pointer"
+                              >
+                                <Trash2 className="w-3 h-3" aria-hidden="true" />
+                              </button>
+                            )}
                           </span>
-                        </div>
-                      </td>
+                        ))}
+                      </div>
+                    </div>
 
-                      <td className="py-3 px-4 align-top">
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          {records.map((rec) => (
-                            <span
-                              key={rec.id}
-                              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#FCF9F2] dark:bg-slate-800 border border-amber-200/90 dark:border-slate-700 text-xs font-bold text-[#0E2A47] dark:text-amber-200 tabular-nums"
-                            >
-                              <Calendar
-                                className="w-3 h-3 text-[#C99B3B] shrink-0"
-                                aria-hidden="true"
-                              />
-                              <span className="font-mono">{rec.dateUTC}</span>
-                              <span className="text-[10px] font-medium text-slate-500 dark:text-slate-400">
-                                ({formatShortArabicDay(rec.dateUTC)})
-                              </span>
-                              {isAdmin && (
-                                <button
-                                  type="button"
-                                  onClick={() => deleteAttendanceRecord(rec.id)}
-                                  aria-label={`حذف حضور ${member.fullName} بتاريخ ${rec.dateUTC}`}
-                                  title="حذف هذا التاريخ"
-                                  className="text-slate-400 hover:text-red-600 transition-colors cursor-pointer"
-                                >
-                                  <Trash2 className="w-3 h-3" aria-hidden="true" />
-                                </button>
-                              )}
-                            </span>
-                          ))}
-                        </div>
-                      </td>
-
-                      <td className="py-3 px-4 font-mono tabular-nums text-xs text-slate-700 dark:text-slate-300 whitespace-nowrap align-top">
-                        {member.phone || '—'}
-                      </td>
-
-                      <td className="py-3 px-4 align-top">
-                        <div className="flex items-center justify-end gap-1.5 flex-wrap">
-                          {hasValidPhone ? (
-                            <>
-                              <a
-                                href={`tel:${member.phone}`}
-                                aria-label={`اتصال بـ ${member.fullName}`}
-                                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 hover:bg-indigo-100 text-xs font-bold transition-colors whitespace-nowrap"
-                              >
-                                <Phone className="w-3.5 h-3.5" aria-hidden="true" />
-                                <span>اتصال</span>
-                              </a>
-                              <a
-                                href={buildWhatsAppUrl(
-                                  member.phone,
-                                  `سلام ونعمة يا ${member.fullName.split(' ')[0]}، يسعدنا دايماً وجودك معانا في أسرة القديس أغسطينوس.`
-                                )}
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                aria-label={`واتساب ${member.fullName}`}
-                                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#25D366]/15 dark:bg-[#25D366]/20 text-[#128C7E] dark:text-[#4ADE80] hover:bg-[#25D366]/25 text-xs font-bold transition-colors whitespace-nowrap"
-                              >
-                                <WhatsAppIcon className="w-3.5 h-3.5 shrink-0" />
-                                <span>واتساب</span>
-                              </a>
-                            </>
-                          ) : (
-                            <span className="text-xs text-slate-400">بدون رقم</span>
-                          )}
-                        </div>
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
+                    <div
+                      data-testid={`archive-attended-actions-${member.id}`}
+                      className="flex flex-wrap items-center gap-1.5 sm:gap-2 pt-2 border-t border-slate-100/80 dark:border-slate-800/80"
+                    >
+                      {hasValidPhone ? (
+                        <>
+                          <a
+                            href={`tel:${member.phone}`}
+                            aria-label={`اتصال بـ ${member.fullName}`}
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 hover:bg-indigo-100 text-xs font-bold transition-colors whitespace-nowrap"
+                          >
+                            <Phone className="w-3.5 h-3.5" aria-hidden="true" />
+                            <span>اتصال</span>
+                          </a>
+                          <a
+                            href={buildWhatsAppUrl(
+                              member.phone,
+                              `سلام ونعمة يا ${member.fullName.split(' ')[0]}، يسعدنا دايماً وجودك معانا في أسرة القديس أغسطينوس.`
+                            )}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            aria-label={`واتساب ${member.fullName}`}
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#25D366]/15 dark:bg-[#25D366]/20 text-[#128C7E] dark:text-[#4ADE80] hover:bg-[#25D366]/25 text-xs font-bold transition-colors whitespace-nowrap"
+                          >
+                            <WhatsAppIcon className="w-3.5 h-3.5 shrink-0" />
+                            <span>واتساب</span>
+                          </a>
+                        </>
+                      ) : (
+                        <span className="text-xs text-slate-400">بدون رقم</span>
+                      )}
+                    </div>
+                  </li>
+                );
+              })}
+            </ul>
             {attendedSlice.hasMore && (
               <div
                 ref={attendedSlice.sentinelRef}

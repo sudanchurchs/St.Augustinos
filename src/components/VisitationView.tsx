@@ -852,44 +852,43 @@ export const VisitationView: React.FC = () => {
                           : 'border-amber-200/70 dark:border-slate-800'
                       }`}
                     >
-                      <div className="flex items-start justify-between gap-3">
-                        <div className="min-w-0">
-                          <div className="flex flex-wrap items-center gap-2">
-                            <h3 className="font-bold text-base text-[#0E2A47] dark:text-slate-100">
-                              {member.fullName}
-                            </h3>
+                      <div className="min-w-0">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <h3 className="font-bold text-base text-[#0E2A47] dark:text-slate-100">
+                            {member.fullName}
+                          </h3>
+                          <span
+                            className={`px-2 py-0.5 rounded text-[10px] font-bold ${
+                              member.gender === 'male'
+                                ? 'bg-indigo-100 text-indigo-800 dark:bg-indigo-950/60 dark:text-indigo-300'
+                                : 'bg-rose-100 text-rose-800 dark:bg-rose-950/60 dark:text-rose-300'
+                            }`}
+                          >
+                            {member.gender === 'male' ? 'شباب' : 'شابات'}
+                          </span>
+                          {pinnedServantByMemberMap.has(member.id) && (
                             <span
-                              className={`px-2 py-0.5 rounded text-[10px] font-bold ${
-                                member.gender === 'male'
-                                  ? 'bg-indigo-100 text-indigo-800 dark:bg-indigo-950/60 dark:text-indigo-300'
-                                  : 'bg-rose-100 text-rose-800 dark:bg-rose-950/60 dark:text-rose-300'
-                              }`}
+                              data-testid={`general-pinned-badge-${member.id}`}
+                              className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-bold bg-violet-100 text-violet-900 dark:bg-violet-950/70 dark:text-violet-200 border border-violet-200 dark:border-violet-800"
                             >
-                              {member.gender === 'male' ? 'شباب' : 'شابات'}
-                            </span>
-                            {pinnedServantByMemberMap.has(member.id) && (
-                              <span
-                                data-testid={`general-pinned-badge-${member.id}`}
-                                className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-bold bg-violet-100 text-violet-900 dark:bg-violet-950/70 dark:text-violet-200 border border-violet-200 dark:border-violet-800"
-                              >
-                                <Pin className="w-2.5 h-2.5 shrink-0" aria-hidden="true" />
-                                <span>
-                                  مثبّت مع: {pinnedServantByMemberMap.get(member.id)?.servantName}
-                                </span>
+                              <Pin className="w-2.5 h-2.5 shrink-0" aria-hidden="true" />
+                              <span>
+                                مثبّت مع: {pinnedServantByMemberMap.get(member.id)?.servantName}
                               </span>
-                            )}
-                          </div>
-                          <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-                            هاتف:{' '}
-                            <span className="font-mono tabular-nums font-semibold text-slate-700 dark:text-slate-300">
-                              {member.phone}
                             </span>
-                            {' · '}
-                            آخر حضور:{' '}
-                            <span className="font-mono tabular-nums">
-                              {lastDateUTC || 'لم يسجل بعد'}
-                            </span>
-                          </p>
+                          )}
+                        </div>
+                        <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+                          هاتف:{' '}
+                          <span dir="ltr" className="inline-block font-mono tabular-nums font-semibold text-slate-700 dark:text-slate-300">
+                            {member.phone}
+                          </span>
+                          {' · '}
+                          آخر حضور:{' '}
+                          <span className="font-mono tabular-nums">
+                            {lastDateUTC || 'لم يسجل بعد'}
+                          </span>
+                        </p>
                         {(member.stage || member.birthDate) && (
                           <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
                             {member.stage && <span>{member.stage}</span>}
@@ -903,51 +902,33 @@ export const VisitationView: React.FC = () => {
                         )}
                       </div>
 
-                      <label
-                        className={`flex items-center gap-2 px-3 py-2 rounded-xl cursor-pointer transition-colors shrink-0 border ${
-                          member.isVisited
-                            ? 'bg-emerald-600 text-white border-emerald-600 shadow-xs'
-                            : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-700 hover:bg-slate-200 dark:hover:bg-slate-700'
-                        }`}
+                      {/* Confirmation Bar when visited */}
+                      {member.isVisited && (
+                        <div className="bg-emerald-100/90 dark:bg-emerald-950/60 text-emerald-900 dark:text-emerald-200 px-3 py-2 rounded-xl text-xs flex items-center gap-2 border border-emerald-200 dark:border-emerald-800">
+                          <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" aria-hidden="true" />
+                          <span>
+                            تم الافتقاد بواسطة الخادم:{' '}
+                            <strong>{member.visitedByServantName || 'خادم الأسرة'}</strong>
+                            {member.visitedAtUTC && (
+                              <>
+                                {' '}
+                                (
+                                <span className="font-mono tabular-nums">
+                                  {member.visitedAtUTC.split('T')[0]}{' '}
+                                  {formatTimeFromUTC(member.visitedAtUTC)}
+                                </span>
+                                )
+                              </>
+                            )}
+                          </span>
+                        </div>
+                      )}
+
+                      {/* Actions Row strictly beneath member name: Call, Official WhatsApp, Notes, Visit Checkbox */}
+                      <div
+                        data-testid={`general-member-actions-${member.id}`}
+                        className="flex flex-wrap items-center gap-1.5 sm:gap-2 pt-2.5 border-t border-slate-100 dark:border-slate-800"
                       >
-                        <input
-                          type="checkbox"
-                          checked={member.isVisited}
-                          onChange={() => toggleGeneralVisit(member.id)}
-                          aria-label={`حالة افتقاد ${member.fullName}`}
-                          className="w-4 h-4 rounded accent-emerald-600 cursor-pointer"
-                        />
-                        <span className="text-xs font-bold whitespace-nowrap">
-                          {member.isVisited ? 'تم الافتقاد' : 'مربع التصحيح'}
-                        </span>
-                      </label>
-                    </div>
-
-                    {/* Confirmation Bar when visited */}
-                    {member.isVisited && (
-                      <div className="bg-emerald-100/90 dark:bg-emerald-950/60 text-emerald-900 dark:text-emerald-200 px-3 py-2 rounded-xl text-xs flex items-center gap-2 border border-emerald-200 dark:border-emerald-800">
-                        <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" aria-hidden="true" />
-                        <span>
-                          تم الافتقاد بواسطة الخادم:{' '}
-                          <strong>{member.visitedByServantName || 'خادم الأسرة'}</strong>
-                          {member.visitedAtUTC && (
-                            <>
-                              {' '}
-                              (
-                              <span className="font-mono tabular-nums">
-                                {member.visitedAtUTC.split('T')[0]}{' '}
-                                {formatTimeFromUTC(member.visitedAtUTC)}
-                              </span>
-                              )
-                            </>
-                          )}
-                        </span>
-                      </div>
-                    )}
-
-                    {/* Actions Row: Call, Official WhatsApp, Notes Button */}
-                    <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100 dark:border-slate-800">
-                      <div className="flex items-center gap-1.5">
                         {hasValidPhone ? (
                           <>
                             <a
@@ -970,17 +951,33 @@ export const VisitationView: React.FC = () => {
                         ) : (
                           <span className="text-[11px] text-slate-400">لا يوجد رقم هاتف</span>
                         )}
-                      </div>
 
-                      <button
-                        type="button"
-                        onClick={() => setOpenNoteMemberId(noteOpen ? null : member.id)}
-                        className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-bold rounded-lg bg-amber-50 dark:bg-slate-800 text-[#0E2A47] dark:text-amber-300 border border-amber-200/80 dark:border-slate-700 hover:bg-amber-100 cursor-pointer"
-                      >
-                        <MessageSquareText className="w-3.5 h-3.5 text-[#C99B3B]" aria-hidden="true" />
-                        <span>ملاحظات</span>
-                      </button>
-                    </div>
+                        <button
+                          type="button"
+                          onClick={() => setOpenNoteMemberId(noteOpen ? null : member.id)}
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-bold rounded-lg bg-amber-50 dark:bg-slate-800 text-[#0E2A47] dark:text-amber-300 border border-amber-200/80 dark:border-slate-700 hover:bg-amber-100 cursor-pointer"
+                        >
+                          <MessageSquareText className="w-3.5 h-3.5 text-[#C99B3B]" aria-hidden="true" />
+                          <span>ملاحظات</span>
+                        </button>
+
+                        <label
+                          className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold cursor-pointer transition-colors whitespace-nowrap border ${
+                            member.isVisited
+                              ? 'bg-emerald-600 text-white border-emerald-600 shadow-xs'
+                              : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-700 hover:bg-slate-200 dark:hover:bg-slate-700'
+                          }`}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={member.isVisited}
+                            onChange={() => toggleGeneralVisit(member.id)}
+                            aria-label={`حالة افتقاد ${member.fullName}`}
+                            className="w-3.5 h-3.5 rounded accent-emerald-600 cursor-pointer"
+                          />
+                          <span>{member.isVisited ? 'تم الافتقاد ✓' : 'مربع التصحيح'}</span>
+                        </label>
+                      </div>
 
                     {wasSent && !noteOpen && (
                       <p role="status" className="text-[11px] font-bold text-emerald-700 dark:text-emerald-400">
@@ -2305,10 +2302,13 @@ export const VisitationView: React.FC = () => {
                                 : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-800'
                             }`}
                           >
-                            <div className="flex justify-between items-center flex-wrap gap-3">
+                            <div className="flex flex-col gap-2.5">
                               <div className="min-w-0">
                                 <div className="flex flex-wrap items-center gap-1.5">
-                                  <span className="text-sm font-bold text-[#0E2A47] dark:text-slate-100">
+                                  <span
+                                    data-testid={`special-member-name-${item.memberId}`}
+                                    className="text-sm font-bold text-[#0E2A47] dark:text-slate-100"
+                                  >
                                     <span className="font-mono text-slate-400">{idx + 1}.</span>{' '}
                                     {item.memberName}
                                   </span>
@@ -2353,7 +2353,7 @@ export const VisitationView: React.FC = () => {
                                   </span>
                                 </div>
                                 <span className="text-[11px] text-slate-500 dark:text-slate-400 font-mono tabular-nums block mt-0.5">
-                                  {item.phone}
+                                  <span dir="ltr" className="inline-block">{item.phone}</span>
                                   {attStatus.lastDateUTC && (
                                     <span className="font-sans text-slate-400 dark:text-slate-500">
                                       {' · '}آخر حضور:{' '}
@@ -2379,7 +2379,10 @@ export const VisitationView: React.FC = () => {
                                 )}
                               </div>
 
-                              <div className="flex items-center gap-1.5 flex-wrap">
+                              <div
+                                data-testid={`special-member-actions-${item.memberId}`}
+                                className="flex items-center gap-1.5 sm:gap-2 flex-wrap pt-2 border-t border-slate-100/90 dark:border-slate-800/80"
+                              >
                                 {hasValidPhone && (
                                   <>
                                     <a
