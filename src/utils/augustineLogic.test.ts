@@ -13,6 +13,7 @@ import {
   buildPinnedServantByMemberMap,
   calculateMemberAge,
   canonicalizePhoneForDuplicate,
+  canUserTakeCrossGenderAttendance,
   computeAbsenceBucketCounts,
   computeAdaptivePollDelayMs,
   computeEffectiveAbsenceDays,
@@ -41,6 +42,7 @@ import {
   getAllowedTabsForUser,
   getApprovedUsers,
   getAttendanceCollectionSignature,
+  getAttendanceVisibleMembersForUser,
   getBirthdaysBreakdownUTC,
   getCloudSnapshotSignature,
   getMembersCollectionSignature,
@@ -1075,7 +1077,7 @@ test('Fast lastUpdated ping helpers avoid wasted downloads when unchanged and tr
   );
 });
 
-test('toggleUserAdminRoleWithPermissions enables ALL 13 permissions when promoted to admin and revokes ALL 13 when demoted', () => {
+test('toggleUserAdminRoleWithPermissions enables ALL 14 permissions when promoted to admin and revokes ALL 14 when demoted', () => {
   const zeroServant: UserAccount = {
     id: 'srv-role-1',
     fullName: 'كيرلس فوزي نادر',
@@ -1083,6 +1085,7 @@ test('toggleUserAdminRoleWithPermissions enables ALL 13 permissions when promote
     role: 'servant',
     gender: 'male',
     canTakeAttendance: false,
+    canTakeAttendanceAllGenders: false,
     canViewTodayAttendance: false,
     canDoVisitation: false,
     canViewAbsenceTracking: false,
@@ -1100,11 +1103,12 @@ test('toggleUserAdminRoleWithPermissions enables ALL 13 permissions when promote
 
   assert.equal(countActiveServantPermissions(zeroServant), 0);
 
-  // Promote to admin -> ALL 13 permissions true
+  // Promote to admin -> ALL 14 permissions true
   const promoted = toggleUserAdminRoleWithPermissions(zeroServant);
   assert.equal(promoted.role, 'admin');
-  assert.equal(countActiveServantPermissions(promoted), 13);
+  assert.equal(countActiveServantPermissions(promoted), 14);
   assert.equal(promoted.canTakeAttendance, true);
+  assert.equal(promoted.canTakeAttendanceAllGenders, true);
   assert.equal(promoted.canViewTodayAttendance, true);
   assert.equal(promoted.canDoVisitation, true);
   assert.equal(promoted.canViewAbsenceTracking, true);
@@ -1118,12 +1122,13 @@ test('toggleUserAdminRoleWithPermissions enables ALL 13 permissions when promote
   assert.equal(promoted.canReviewIssuesInAttendance, true);
   assert.equal(promoted.canReviewIssuesInDatabase, true);
 
-  // Revoke admin -> demoted to servant with ALL 13 permissions false & 0 tabs
+  // Revoke admin -> demoted to servant with ALL 14 permissions false & 0 tabs
   const demoted = toggleUserAdminRoleWithPermissions(promoted);
   assert.equal(demoted.role, 'servant');
   assert.equal(countActiveServantPermissions(demoted), 0);
   assert.deepEqual(getAllowedTabsForUser(demoted), []);
   assert.equal(demoted.canTakeAttendance, false);
+  assert.equal(demoted.canTakeAttendanceAllGenders, false);
   assert.equal(demoted.canViewTodayAttendance, false);
   assert.equal(demoted.canDoVisitation, false);
   assert.equal(demoted.canViewAbsenceTracking, false);
@@ -1137,7 +1142,11 @@ test('toggleUserAdminRoleWithPermissions enables ALL 13 permissions when promote
   assert.equal(demoted.canReviewIssuesInAttendance, false);
   assert.equal(demoted.canReviewIssuesInDatabase, false);
 
-  // Granting issue review in attendance or database automatically opens the corresponding tab
+  // Granting issue review or cross-gender attendance opens the corresponding tab
+  assert.deepEqual(
+    getAllowedTabsForUser({ ...demoted, canTakeAttendanceAllGenders: true }),
+    ['attendance']
+  );
   assert.deepEqual(
     getAllowedTabsForUser({ ...demoted, canReviewIssuesInAttendance: true }),
     ['attendance']
@@ -1150,6 +1159,101 @@ test('toggleUserAdminRoleWithPermissions enables ALL 13 permissions when promote
     getAllowedTabsForUser({ ...demoted, canEditMembersInDatabase: true }),
     ['master_database']
   );
+});
+
+test('canTakeAttendanceAllGenders grants cross-gender attendance ONLY when explicitly enabled while preserving gender isolation on other dashboards', () => {
+  const maleServantRestricted: UserAccount = {
+    id: 'srv-m-restricted',
+    fullName: 'أبانوب مجدي',
+    password: '123',
+    role: 'servant',
+    gender: 'male',
+    canTakeAttendance: true,
+    canTakeAttendanceAllGenders: false,
+    canDoVisitation: false,
+  };
+  const femaleServantPermitted: UserAccount = {
+    id: 'srv-f-cross',
+    fullName: 'مريم هاني',
+    password: '123',
+    role: 'servant',
+    gender: 'female',
+    canTakeAttendance: true,
+    canTakeAttendanceAllGenders: true,
+    canViewTodayAttendance: true,
+    canDoVisitation: false,
+  };
+
+  assert.equal(canUserTakeCrossGenderAttendance(maleServantRestricted), false);
+  assert.equal(canUserTakeCrossGenderAttendance(femaleServantPermitted), true);
+
+  // Restricted male servant sees ONLY males even if filter='all' or 'female'
+  assert.equal(
+    getAttendanceVisibleMembersForUser(members, maleServantRestricted, 'all').every(
+      (m) => m.gender === 'male'
+    ),
+    true
+  );
+  assert.equal(
+    getAttendanceVisibleMembersForUser(members, maleServantRestricted, 'female').every(
+      (m) => m.gender === 'male'
+    ),
+    true
+  );
+
+  // Permitted female servant sees BOTH genders in Attendance and can filter by male/female/all
+  const allForPermitted = getAttendanceVisibleMembersForUser(members, femaleServantPermitted, 'all');
+  assert.equal(allForPermitted.length, members.length);
+  assert.equal(
+    getAttendanceVisibleMembersForUser(members, femaleServantPermitted, 'male').every(
+      (m) => m.gender === 'male'
+    ),
+    true
+  );
+  assert.equal(
+    getAttendanceVisibleMembersForUser(members, femaleServantPermitted, 'female').every(
+      (m) => m.gender === 'female'
+    ),
+    true
+  );
+
+  // Other dashboards (getVisibleMembersForUser) remain strictly same-gender for servants
+  assert.equal(
+    getVisibleMembersForUser(members, femaleServantPermitted, 'all').every(
+      (m) => m.gender === 'female'
+    ),
+    true
+  );
+
+  // buildOrderedAttendanceForDate respects allowCrossGender
+  const recs: AttendanceRecord[] = [
+    { id: 'c1', memberId: '1', dateUTC: '2026-10-20', timestampUTC: '2026-10-20T17:00:00Z', recordedById: 'srv-f-cross', recordedByName: 'مريم هاني' },
+    { id: 'c2', memberId: '3', dateUTC: '2026-10-20', timestampUTC: '2026-10-20T17:01:00Z', recordedById: 'srv-f-cross', recordedByName: 'مريم هاني' },
+  ];
+  const orderedWithCross = buildOrderedAttendanceForDate({
+    records: recs,
+    members,
+    dateUTC: '2026-10-20',
+    user: femaleServantPermitted,
+    allowCrossGender: true,
+  });
+  assert.equal(orderedWithCross.length, 2);
+  const orderedWithoutCross = buildOrderedAttendanceForDate({
+    records: recs,
+    members,
+    dateUTC: '2026-10-20',
+    user: maleServantRestricted,
+    allowCrossGender: true,
+  });
+  assert.equal(orderedWithoutCross.length, 1);
+  assert.equal(orderedWithoutCross[0].member.gender, 'male');
+
+  // Sync signature detects toggling canTakeAttendanceAllGenders
+  const sigBefore = getUsersCollectionSignature([maleServantRestricted as unknown as Record<string, unknown>]);
+  const sigAfter = getUsersCollectionSignature([
+    { ...maleServantRestricted, canTakeAttendanceAllGenders: true } as unknown as Record<string, unknown>,
+  ]);
+  assert.notEqual(sigBefore, sigAfter);
 });
 
 test('O(M+R) buildAttendanceSummaryMap and computeAbsenceBucketCounts match exact bucket filters', () => {

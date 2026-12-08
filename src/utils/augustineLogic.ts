@@ -186,6 +186,32 @@ export function getVisibleMembersForUser(
 }
 
 /**
+ * Returns true when a user is allowed to take attendance across both genders
+ * (either Admin or a Servant explicitly granted `canTakeAttendanceAllGenders`).
+ */
+export function canUserTakeCrossGenderAttendance(user: UserAccount): boolean {
+  return user.role === 'admin' || Boolean(user.canTakeAttendanceAllGenders);
+}
+
+/**
+ * Attendance-scoped member visibility:
+ * - Admin or Servant with `canTakeAttendanceAllGenders` can view both genders
+ *   and optionally filter by `genderFilter` ('all' | 'male' | 'female').
+ * - Standard Servants remain strictly isolated to their own gender.
+ */
+export function getAttendanceVisibleMembersForUser(
+  members: Member[],
+  user: UserAccount,
+  genderFilter: 'all' | Gender = 'all'
+): Member[] {
+  if (canUserTakeCrossGenderAttendance(user)) {
+    if (genderFilter === 'all') return members;
+    return members.filter((m) => m.gender === genderFilter);
+  }
+  return members.filter((m) => m.gender === user.gender);
+}
+
+/**
  * Strict Permission-Based Tab Visibility:
  * - Admin gets all dashboards (including Analytics & Servants Manager).
  * - Servant gets ONLY the exact dashboards explicitly enabled in Servants Manager.
@@ -208,6 +234,7 @@ export function getAllowedTabsForUser(user: UserAccount): TabId[] {
   const tabs: TabId[] = [];
   if (
     user.canTakeAttendance ||
+    user.canTakeAttendanceAllGenders ||
     user.canAddMembers ||
     user.canEditMembers ||
     user.canReviewIssuesInAttendance
@@ -3069,7 +3096,7 @@ export function getUsersCollectionSignature(usersList: Array<Record<string, unkn
     if (!u || typeof u !== 'object') continue;
     h = fnv1aUpdate(
       h,
-      `${u.id}|${u.fullName}|${u.phone}|${u.birthDate}|${u.password}|${u.role}|${u.gender}|${u.canTakeAttendance ? 1 : 0}|${u.canViewTodayAttendance ? 1 : 0}|${u.canDoVisitation ? 1 : 0}|${u.canViewAbsenceTracking ? 1 : 0}|${u.canViewBirthdays ? 1 : 0}|${u.canViewAttendanceByDate ? 1 : 0}|${u.canViewAttendanceArchive ? 1 : 0}|${u.canViewMasterDatabase ? 1 : 0}|${u.canAddMembers ? 1 : 0}|${u.canEditMembers ? 1 : 0}|${u.canEditMembersInDatabase ? 1 : 0}|${u.canReviewIssuesInAttendance ? 1 : 0}|${u.canReviewIssuesInDatabase ? 1 : 0}|${u.approvalStatus ?? 'approved'}\x1f`
+      `${u.id}|${u.fullName}|${u.phone}|${u.birthDate}|${u.password}|${u.role}|${u.gender}|${u.canTakeAttendance ? 1 : 0}|${u.canTakeAttendanceAllGenders ? 1 : 0}|${u.canViewTodayAttendance ? 1 : 0}|${u.canDoVisitation ? 1 : 0}|${u.canViewAbsenceTracking ? 1 : 0}|${u.canViewBirthdays ? 1 : 0}|${u.canViewAttendanceByDate ? 1 : 0}|${u.canViewAttendanceArchive ? 1 : 0}|${u.canViewMasterDatabase ? 1 : 0}|${u.canAddMembers ? 1 : 0}|${u.canEditMembers ? 1 : 0}|${u.canEditMembersInDatabase ? 1 : 0}|${u.canReviewIssuesInAttendance ? 1 : 0}|${u.canReviewIssuesInDatabase ? 1 : 0}|${u.approvalStatus ?? 'approved'}\x1f`
     );
   }
   return `${usersList.length}:${h.toString(16)}`;
@@ -3117,8 +3144,8 @@ export function getSimpleCollectionSignature(
 
 /**
  * Toggles a user's Admin role cleanly:
- * - Promoting to Admin: enables ALL 13 permissions.
- * - Revoking Admin (demoting to Servant): revokes ALL 13 permissions so the account starts clean.
+ * - Promoting to Admin: enables ALL 14 permissions.
+ * - Revoking Admin (demoting to Servant): revokes ALL 14 permissions so the account starts clean.
  */
 export function toggleUserAdminRoleWithPermissions(user: UserAccount): UserAccount {
   const promoting = user.role !== 'admin';
@@ -3126,6 +3153,7 @@ export function toggleUserAdminRoleWithPermissions(user: UserAccount): UserAccou
     ...user,
     role: promoting ? 'admin' : 'servant',
     canTakeAttendance: promoting,
+    canTakeAttendanceAllGenders: promoting,
     canViewTodayAttendance: promoting,
     canDoVisitation: promoting,
     canViewAbsenceTracking: promoting,
@@ -3142,12 +3170,13 @@ export function toggleUserAdminRoleWithPermissions(user: UserAccount): UserAccou
 }
 
 /**
- * Counts how many of the 13 granular servant permissions are currently enabled.
+ * Counts how many of the 14 granular servant permissions are currently enabled.
  */
 export function countActiveServantPermissions(user: UserAccount): number {
-  if (user.role === 'admin') return 13;
+  if (user.role === 'admin') return 14;
   const flags = [
     user.canTakeAttendance,
+    user.canTakeAttendanceAllGenders,
     user.canViewTodayAttendance,
     user.canDoVisitation,
     user.canViewAbsenceTracking,
@@ -3196,7 +3225,7 @@ export function getCloudSnapshotSignature(data: Record<string, unknown> | null |
     const u = usersArr[i];
     if (!u || typeof u !== 'object') continue;
     feed(
-      `${u.id}|${u.fullName}|${u.phone}|${u.birthDate}|${u.password}|${u.role}|${u.gender}|${u.canTakeAttendance ? 1 : 0}|${u.canViewTodayAttendance ? 1 : 0}|${u.canDoVisitation ? 1 : 0}|${u.canViewAbsenceTracking ? 1 : 0}|${u.canViewBirthdays ? 1 : 0}|${u.canViewAttendanceByDate ? 1 : 0}|${u.canViewAttendanceArchive ? 1 : 0}|${u.canViewMasterDatabase ? 1 : 0}|${u.canAddMembers ? 1 : 0}|${u.canEditMembers ? 1 : 0}|${u.canEditMembersInDatabase ? 1 : 0}|${u.canReviewIssuesInAttendance ? 1 : 0}|${u.canReviewIssuesInDatabase ? 1 : 0}|${u.approvalStatus ?? 'approved'}`
+      `${u.id}|${u.fullName}|${u.phone}|${u.birthDate}|${u.password}|${u.role}|${u.gender}|${u.canTakeAttendance ? 1 : 0}|${u.canTakeAttendanceAllGenders ? 1 : 0}|${u.canViewTodayAttendance ? 1 : 0}|${u.canDoVisitation ? 1 : 0}|${u.canViewAbsenceTracking ? 1 : 0}|${u.canViewBirthdays ? 1 : 0}|${u.canViewAttendanceByDate ? 1 : 0}|${u.canViewAttendanceArchive ? 1 : 0}|${u.canViewMasterDatabase ? 1 : 0}|${u.canAddMembers ? 1 : 0}|${u.canEditMembers ? 1 : 0}|${u.canEditMembersInDatabase ? 1 : 0}|${u.canReviewIssuesInAttendance ? 1 : 0}|${u.canReviewIssuesInDatabase ? 1 : 0}|${u.approvalStatus ?? 'approved'}`
     );
   }
 
@@ -3327,6 +3356,7 @@ export function buildOrderedAttendanceForDate(params: {
   user: UserAccount;
   adminGenderFilter?: 'all' | Gender;
   searchQuery?: string;
+  allowCrossGender?: boolean;
 }): OrderedAttendanceEntry[] {
   const {
     records,
@@ -3335,6 +3365,7 @@ export function buildOrderedAttendanceForDate(params: {
     user,
     adminGenderFilter = 'all',
     searchQuery = '',
+    allowCrossGender = false,
   } = params;
 
   const memberById = new Map<string, Member>();
@@ -3380,8 +3411,11 @@ export function buildOrderedAttendanceForDate(params: {
     });
   });
 
+  const canViewAllGenders =
+    user.role === 'admin' || (allowCrossGender && Boolean(user.canTakeAttendanceAllGenders));
+
   return ranked.filter(({ member }) => {
-    if (user.role !== 'admin') {
+    if (!canViewAllGenders) {
       if (member.gender !== user.gender) return false;
     } else if (adminGenderFilter !== 'all' && member.gender !== adminGenderFilter) {
       return false;

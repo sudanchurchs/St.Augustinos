@@ -29,6 +29,7 @@ export const INITIAL_USERS: UserAccount[] = [
     role: 'admin',
     gender: 'male',
     canTakeAttendance: true,
+    canTakeAttendanceAllGenders: true,
     canViewTodayAttendance: true,
     canDoVisitation: true,
     canViewAbsenceTracking: true,

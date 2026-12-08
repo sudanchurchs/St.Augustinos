@@ -24,6 +24,7 @@ export interface UserAccount {
   role: Role;
   gender: Gender;
   canTakeAttendance: boolean; // صلاحية تسجيل الحضور
+  canTakeAttendanceAllGenders?: boolean; // صلاحية تسجيل الحضور للجنسين (شباب وشابات) بصرف النظر عن جنس الخادم
   canViewTodayAttendance?: boolean; // صلاحية سجل حضور اليوم
   canDoVisitation: boolean; // صلاحية الافتقاد والمتابعة
   canViewAbsenceTracking?: boolean; // صلاحية متابعة الغياب

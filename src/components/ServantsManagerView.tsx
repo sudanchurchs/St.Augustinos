@@ -1337,6 +1337,7 @@ function doPost(e) {
         'الدور',
         'القطاع',
         'تسجيل الحضور',
+        'تسجيل الحضور للجنسين',
         'سجل حضور اليوم',
         'الافتقاد والمتابعة',
         'متابعة الغياب',
@@ -1360,6 +1361,7 @@ function doPost(e) {
           isAdm ? 'مسؤول' : 'خادم',
           u.gender === 'female' ? 'شابات' : 'شباب',
           isAdm || u.canTakeAttendance ? 'مفعّلة' : 'ملغاة',
+          isAdm || u.canTakeAttendanceAllGenders ? 'مفعّلة' : 'ملغاة',
           isAdm || u.canViewTodayAttendance ? 'مفعّلة' : 'ملغاة',
           isAdm || u.canDoVisitation ? 'مفعّلة' : 'ملغاة',
           isAdm || u.canViewAbsenceTracking ? 'مفعّلة' : 'ملغاة',
@@ -1592,6 +1594,7 @@ export const ServantsManagerView: React.FC = () => {
   const [role, setRole] = useState<Role>('servant');
   const [gender, setGender] = useState<Gender>('male');
   const [canTakeAttendance, setCanTakeAttendance] = useState(true);
+  const [canTakeAttendanceAllGenders, setCanTakeAttendanceAllGenders] = useState(false);
   const [canViewTodayAttendance, setCanViewTodayAttendance] = useState(true);
   const [canDoVisitation, setCanDoVisitation] = useState(true);
   const [canViewAbsenceTracking, setCanViewAbsenceTracking] = useState(false);
@@ -1628,6 +1631,7 @@ export const ServantsManagerView: React.FC = () => {
     setRole('servant');
     setGender('male');
     setCanTakeAttendance(true);
+    setCanTakeAttendanceAllGenders(false);
     setCanViewTodayAttendance(true);
     setCanDoVisitation(true);
     setCanViewAbsenceTracking(false);
@@ -1653,6 +1657,7 @@ export const ServantsManagerView: React.FC = () => {
     setRole(u.role);
     setGender(u.gender);
     setCanTakeAttendance(u.canTakeAttendance);
+    setCanTakeAttendanceAllGenders(Boolean(u.canTakeAttendanceAllGenders));
     setCanViewTodayAttendance(Boolean(u.canViewTodayAttendance));
     setCanDoVisitation(u.canDoVisitation);
     setCanViewAbsenceTracking(Boolean(u.canViewAbsenceTracking));
@@ -1678,6 +1683,7 @@ export const ServantsManagerView: React.FC = () => {
 
     const permPayload = {
       canTakeAttendance: role === 'admin' ? true : canTakeAttendance,
+      canTakeAttendanceAllGenders: role === 'admin' ? true : canTakeAttendanceAllGenders,
       canViewTodayAttendance: role === 'admin' ? true : canViewTodayAttendance,
       canDoVisitation: role === 'admin' ? true : canDoVisitation,
       canViewAbsenceTracking: role === 'admin' ? true : canViewAbsenceTracking,
@@ -1960,6 +1966,15 @@ export const ServantsManagerView: React.FC = () => {
             activeText: string;
           }[] = [
             {
+              key: 'canTakeAttendanceAllGenders',
+              label: 'تسجيل الحضور للجنسين (شباب وشابات)',
+              sub: 'يسمح للخادم بتسجيل حضور المخدومين من الجنس الآخر داخل تسجيل الحضور وحضور اليوم',
+              ariaLabel: `صلاحية تسجيل الحضور للجنسين لـ ${u.fullName}`,
+              enabled: Boolean(u.canTakeAttendanceAllGenders),
+              activeBg: 'bg-emerald-700',
+              activeText: 'text-emerald-700 dark:text-emerald-300',
+            },
+            {
               key: 'canAddMembers',
               label: 'إضافة مخدوم جديد',
               sub: 'زر الإضافة في تسجيل الحضور',
@@ -2058,7 +2073,7 @@ export const ServantsManagerView: React.FC = () => {
                             : 'bg-slate-200/80 text-slate-600 dark:bg-slate-800 dark:text-slate-400'
                         }`}
                       >
-                        {activePermCount} / 13 صلاحية
+                        {activePermCount} / 14 صلاحية
                       </span>
                     </button>
                   )}
@@ -2238,7 +2253,7 @@ export const ServantsManagerView: React.FC = () => {
                   {/* Group 2: Member Add / Edit / Delete & Data Issues Review Actions */}
                   <div className="pt-3 border-t border-slate-100 dark:border-slate-800">
                     <p className="text-xs font-bold text-[#0E2A47] dark:text-amber-200 mb-2.5">
-                      صلاحيات إدارة بيانات المخدومين ومراجعة الأخطاء (نفس الجنس · لحظياً):
+                      صلاحيات خاصة وإدارة بيانات المخدومين ومراجعة الأخطاء (لحظياً):
                     </p>
                     <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
                       {memberActionPermissions.map((perm) => (
@@ -2505,8 +2520,16 @@ export const ServantsManagerView: React.FC = () => {
 
                   <div className="pt-2 border-t border-amber-200/70 dark:border-slate-800 space-y-2">
                     <p className="text-xs font-bold text-[#0E2A47] dark:text-amber-200">
-                      صلاحيات إدارة المخدومين ومراجعة الأخطاء (نفس الجنس):
+                      صلاحيات خاصة وإدارة المخدومين ومراجعة الأخطاء:
                     </p>
+                    <label className="flex items-center gap-2 text-xs font-semibold cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={canTakeAttendanceAllGenders}
+                        onChange={(e) => setCanTakeAttendanceAllGenders(e.target.checked)}
+                      />
+                      <span>تسجيل الحضور للجنسين (شباب وشابات — حتى لغير جنس الخادم)</span>
+                    </label>
                     <label className="flex items-center gap-2 text-xs font-semibold cursor-pointer">
                       <input
                         type="checkbox"

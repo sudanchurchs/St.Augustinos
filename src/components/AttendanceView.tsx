@@ -22,7 +22,7 @@ import {
   buildOrderedAttendanceForDate,
   computeTodayAttendanceStats,
   formatTimeWithSecondsFromUTC,
-  getVisibleMembersForUser,
+  getAttendanceVisibleMembersForUser,
   matchesMemberSearch,
   summarizeMembersDataIssues,
   type MemberDataIssue,
@@ -43,6 +43,7 @@ interface AttendanceRegisterRowProps {
   totalCount: number;
   canTakeAttendanceNow: boolean;
   canEditMemberData: boolean;
+  canEditThisRow: boolean;
   issues?: MemberDataIssue[];
   isEditingBirth: boolean;
   draftBirthDate: string;
@@ -64,6 +65,7 @@ const AttendanceRegisterRow: React.FC<AttendanceRegisterRowProps> = React.memo(
     totalCount,
     canTakeAttendanceNow,
     canEditMemberData,
+    canEditThisRow,
     issues,
     isEditingBirth,
     draftBirthDate,
@@ -152,7 +154,7 @@ const AttendanceRegisterRow: React.FC<AttendanceRegisterRowProps> = React.memo(
         </td>
 
         <td className="py-3 px-4 whitespace-nowrap">
-          {isEditingBirth ? (
+          {isEditingBirth && canEditThisRow ? (
             <div className="flex items-center gap-1.5">
               <input
                 type="date"
@@ -183,16 +185,18 @@ const AttendanceRegisterRow: React.FC<AttendanceRegisterRowProps> = React.memo(
               <span className="font-mono tabular-nums text-xs text-slate-700 dark:text-slate-300">
                 {m.birthDate}
               </span>
-              <button
-                type="button"
-                onClick={() => onStartEditBirthDate(m)}
-                aria-label={`تعديل تاريخ ميلاد ${m.fullName}`}
-                className="p-1 rounded-md text-slate-400 hover:text-[#1E3A8A] dark:hover:text-[#F2D17B] hover:bg-amber-50 dark:hover:bg-slate-800 cursor-pointer"
-              >
-                <Pencil className="w-3.5 h-3.5" aria-hidden="true" />
-              </button>
+              {canEditThisRow && (
+                <button
+                  type="button"
+                  onClick={() => onStartEditBirthDate(m)}
+                  aria-label={`تعديل تاريخ ميلاد ${m.fullName}`}
+                  className="p-1 rounded-md text-slate-400 hover:text-[#1E3A8A] dark:hover:text-[#F2D17B] hover:bg-amber-50 dark:hover:bg-slate-800 cursor-pointer"
+                >
+                  <Pencil className="w-3.5 h-3.5" aria-hidden="true" />
+                </button>
+              )}
             </div>
-          ) : (
+          ) : canEditThisRow ? (
             <button
               type="button"
               onClick={() => onStartEditBirthDate(m)}
@@ -202,6 +206,8 @@ const AttendanceRegisterRow: React.FC<AttendanceRegisterRowProps> = React.memo(
               <Calendar className="w-3 h-3" aria-hidden="true" />
               <span>إضافة تاريخ ميلاد</span>
             </button>
+          ) : (
+            <span className="text-xs text-slate-400">—</span>
           )}
         </td>
 
@@ -217,26 +223,30 @@ const AttendanceRegisterRow: React.FC<AttendanceRegisterRowProps> = React.memo(
 
         {canEditMemberData && (
           <td className="py-3 px-4 text-center whitespace-nowrap">
-            <div className="inline-flex items-center justify-center gap-1.5">
-              <button
-                type="button"
-                onClick={() => onOpenEditMember(m)}
-                aria-label={`تعديل بيانات ${m.fullName}`}
-                className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-bold text-[#0E2A47] dark:text-amber-200 bg-amber-50 dark:bg-slate-800 hover:bg-amber-100 dark:hover:bg-slate-700 border border-amber-200/80 dark:border-slate-700 rounded-lg transition-colors cursor-pointer"
-              >
-                <Pencil className="w-3.5 h-3.5 text-[#C99B3B]" aria-hidden="true" />
-                <span>تعديل</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => onRequestDeleteMember(m)}
-                aria-label={`حذف بيانات ${m.fullName}`}
-                className="inline-flex items-center gap-1 px-2 py-1.5 text-xs font-bold text-red-700 dark:text-red-300 bg-red-50 dark:bg-red-950/40 hover:bg-red-100 dark:hover:bg-red-950/70 border border-red-200/80 dark:border-red-900/70 rounded-lg transition-colors cursor-pointer"
-              >
-                <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
-                <span>حذف</span>
-              </button>
-            </div>
+            {canEditThisRow ? (
+              <div className="inline-flex items-center justify-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => onOpenEditMember(m)}
+                  aria-label={`تعديل بيانات ${m.fullName}`}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-bold text-[#0E2A47] dark:text-amber-200 bg-amber-50 dark:bg-slate-800 hover:bg-amber-100 dark:hover:bg-slate-700 border border-amber-200/80 dark:border-slate-700 rounded-lg transition-colors cursor-pointer"
+                >
+                  <Pencil className="w-3.5 h-3.5 text-[#C99B3B]" aria-hidden="true" />
+                  <span>تعديل</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onRequestDeleteMember(m)}
+                  aria-label={`حذف بيانات ${m.fullName}`}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-bold text-red-700 dark:text-red-300 bg-red-50 dark:bg-red-950/40 hover:bg-red-100 dark:hover:bg-red-950/70 border border-red-200/80 dark:border-red-900/70 rounded-lg transition-colors cursor-pointer"
+                >
+                  <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                  <span>حذف</span>
+                </button>
+              </div>
+            ) : (
+              <span className="text-xs text-slate-400">—</span>
+            )}
           </td>
         )}
       </tr>
@@ -280,12 +290,17 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({ mode }) => {
   }, [mode, todayUTC]);
 
   const isAdmin = currentUser?.role === 'admin';
-  const canTakeAttendanceNow = Boolean(isAdmin || currentUser?.canTakeAttendance);
+  const canTakeCrossGenderAttendance = Boolean(
+    isAdmin || currentUser?.canTakeAttendanceAllGenders
+  );
+  const canTakeAttendanceNow = Boolean(
+    isAdmin || currentUser?.canTakeAttendance || currentUser?.canTakeAttendanceAllGenders
+  );
   const canAddNewMember = Boolean(isAdmin || currentUser?.canAddMembers);
   const canEditMemberData = Boolean(isAdmin || currentUser?.canEditMembers);
   const canReviewIssues = Boolean(isAdmin || currentUser?.canReviewIssuesInAttendance);
 
-  // Realtime permission revocation safety: immediately close open Add/Edit/Delete modals and reset issues filter if Admin revokes permission
+  // Realtime permission revocation safety: immediately close open Add/Edit/Delete modals and reset filters if Admin revokes permission
   useEffect(() => {
     if (!canAddNewMember && addModalOpen && !editingMember) {
       setAddModalOpen(false);
@@ -300,14 +315,19 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({ mode }) => {
     if (!canReviewIssues && showIssuesOnly) {
       setShowIssuesOnly(false);
     }
+    if (!canTakeCrossGenderAttendance && adminGenderFilter !== 'all') {
+      setAdminGenderFilter('all');
+    }
   }, [
     canAddNewMember,
     canEditMemberData,
     canReviewIssues,
+    canTakeCrossGenderAttendance,
     addModalOpen,
     editingMember,
     deleteTarget,
     showIssuesOnly,
+    adminGenderFilter,
   ]);
 
   const activeDate = mode === 'today' ? todayUTC : selectedDate;
@@ -325,13 +345,20 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({ mode }) => {
   );
 
   const visibleMembers = useMemo(
-    () => (currentUser ? getVisibleMembersForUser(members, currentUser, adminGenderFilter) : []),
-    [members, currentUser, adminGenderFilter]
+    () =>
+      currentUser
+        ? getAttendanceVisibleMembersForUser(
+            members,
+            currentUser,
+            canTakeCrossGenderAttendance ? adminGenderFilter : 'all'
+          )
+        : [],
+    [members, currentUser, canTakeCrossGenderAttendance, adminGenderFilter]
   );
 
-  // Full gender-isolated scope for KPI breakdown (ignores adminGenderFilter so Youth + Young Women cards stay accurate)
+  // Full attendance-permitted scope for KPI breakdown (ignores adminGenderFilter so Youth + Young Women cards stay accurate)
   const kpiScopedMembers = useMemo(
-    () => (currentUser ? getVisibleMembersForUser(members, currentUser, 'all') : []),
+    () => (currentUser ? getAttendanceVisibleMembersForUser(members, currentUser, 'all') : []),
     [members, currentUser]
   );
 
@@ -382,11 +409,20 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({ mode }) => {
             members,
             dateUTC: activeDate,
             user: currentUser,
-            adminGenderFilter,
+            adminGenderFilter: canTakeCrossGenderAttendance ? adminGenderFilter : 'all',
             searchQuery: deferredSearch,
+            allowCrossGender: canTakeCrossGenderAttendance,
           })
         : [],
-    [attendanceRecords, members, activeDate, currentUser, adminGenderFilter, deferredSearch]
+    [
+      attendanceRecords,
+      members,
+      activeDate,
+      currentUser,
+      canTakeCrossGenderAttendance,
+      adminGenderFilter,
+      deferredSearch,
+    ]
   );
 
   const totalPresentInScope = useMemo(() => {
@@ -469,11 +505,15 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({ mode }) => {
             <h2 className="text-xl sm:text-2xl font-bold">
               {mode === 'register' ? 'تسجيل الحضور اليومي' : 'حضور اليوم المباشر'}
             </h2>
-            {isAdmin && (
+            {isAdmin ? (
               <p className="text-xs sm:text-sm text-blue-100/90 mt-1">
                 عرض شامل لجميع القطاعات مع إمكانية اختيار التاريخ من التقويم
               </p>
-            )}
+            ) : canTakeCrossGenderAttendance ? (
+              <p className="text-xs sm:text-sm text-blue-100/90 mt-1">
+                صلاحية تسجيل الحضور للجنسين (شباب وشابات) مفعّلة لحسابك
+              </p>
+            ) : null}
           </div>
 
           <InteractiveCalendarPopover
@@ -523,7 +563,7 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({ mode }) => {
             </h3>
             <div
               className={`grid grid-cols-2 ${
-                isAdmin ? 'lg:grid-cols-4' : 'lg:grid-cols-3'
+                canTakeCrossGenderAttendance ? 'lg:grid-cols-4' : 'lg:grid-cols-3'
               } gap-3.5 text-center`}
             >
               <div className="bg-[#FCF9F2] dark:bg-slate-950 p-3.5 rounded-xl border border-amber-200/70 dark:border-slate-800">
@@ -560,7 +600,7 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({ mode }) => {
                 </span>
               </div>
 
-              {(isAdmin || currentUser.gender === 'male') && (
+              {(canTakeCrossGenderAttendance || currentUser.gender === 'male') && (
                 <div className="bg-indigo-50/70 dark:bg-indigo-950/30 p-3.5 rounded-xl border border-indigo-200/70 dark:border-indigo-900/40">
                   <p className="text-xs font-semibold text-indigo-700 dark:text-indigo-300 mb-1">
                     حضور الشباب
@@ -577,7 +617,7 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({ mode }) => {
                 </div>
               )}
 
-              {(isAdmin || currentUser.gender === 'female') && (
+              {(canTakeCrossGenderAttendance || currentUser.gender === 'female') && (
                 <div className="bg-rose-50/70 dark:bg-rose-950/30 p-3.5 rounded-xl border border-rose-200/70 dark:border-rose-900/40">
                   <p className="text-xs font-semibold text-rose-700 dark:text-rose-300 mb-1">
                     حضور الشابات
@@ -666,8 +706,11 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({ mode }) => {
             </button>
           )}
 
-          {isAdmin && (
-            <div className="flex items-center gap-1 p-1 bg-amber-50 dark:bg-slate-800 rounded-xl border border-amber-200/70 dark:border-slate-700">
+          {canTakeCrossGenderAttendance && (
+            <div
+              data-testid="attendance-gender-filter"
+              className="flex items-center gap-1 p-1 bg-amber-50 dark:bg-slate-800 rounded-xl border border-amber-200/70 dark:border-slate-700"
+            >
               {(
                 [
                   ['all', 'الكل'],
@@ -757,6 +800,7 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({ mode }) => {
                         totalCount={summary?.totalCount ?? 0}
                         canTakeAttendanceNow={canTakeAttendanceNow}
                         canEditMemberData={canEditMemberData}
+                        canEditThisRow={isAdmin || m.gender === currentUser.gender}
                         issues={rowIssues}
                         isEditingBirth={isEditingBirth}
                         draftBirthDate={isEditingBirth ? draftBirthDate : ''}

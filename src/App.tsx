@@ -74,6 +74,7 @@ const MainRouter: React.FC = () => {
   const canAccessAttendance =
     isAdmin ||
     currentUser.canTakeAttendance ||
+    Boolean(currentUser.canTakeAttendanceAllGenders) ||
     Boolean(currentUser.canAddMembers) ||
     Boolean(currentUser.canEditMembers) ||
     Boolean(currentUser.canReviewIssuesInAttendance);

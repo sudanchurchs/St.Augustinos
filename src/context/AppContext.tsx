@@ -850,6 +850,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         password: cleanPassword,
         role: 'servant',
         canTakeAttendance: false,
+        canTakeAttendanceAllGenders: false,
         canViewTodayAttendance: false,
         canDoVisitation: false,
         canViewAbsenceTracking: false,
@@ -932,6 +933,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                 ...u,
                 approvalStatus: 'approved',
                 canTakeAttendance: false,
+                canTakeAttendanceAllGenders: false,
                 canViewTodayAttendance: false,
                 canDoVisitation: false,
                 canViewAbsenceTracking: false,
@@ -1247,6 +1249,20 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         latestStateRef.current;
       if (!cu) return false;
       const member = currentMembers.find((m) => m.id === memberId);
+      if (cu.role !== 'admin') {
+        const canTake = Boolean(cu.canTakeAttendance || cu.canTakeAttendanceAllGenders);
+        if (!canTake) {
+          pushToast('ليس لديك صلاحية تسجيل الحضور حالياً', 'warning');
+          return false;
+        }
+        if (member && member.gender !== cu.gender && !cu.canTakeAttendanceAllGenders) {
+          pushToast(
+            'غير مصرح لك بتسجيل حضور مخدومين من الجنس الآخر بدون صلاحية تسجيل الحضور للجنسين',
+            'warning'
+          );
+          return false;
+        }
+      }
       const res = toggleMemberAttendance(currentAtt, memberId, dateUTC, cu);
       setAttendanceRecords(res.nextRecords);
       markLocalEdit();
@@ -1277,10 +1293,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       }
 
       const norm = normalizeArabic(cleanName);
-      const scopedMembers =
-        cu.role === 'admin'
-          ? currentMembers
-          : currentMembers.filter((m) => m.gender === cu.gender);
+      const canCrossGender = cu.role === 'admin' || Boolean(cu.canTakeAttendanceAllGenders);
+      const scopedMembers = canCrossGender
+        ? currentMembers
+        : currentMembers.filter((m) => m.gender === cu.gender);
 
       const matched = scopedMembers.find((m) => normalizeArabic(m.fullName) === norm);
 
@@ -1319,8 +1335,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         return { status: 'invalid', memberName: cleanName };
       }
 
-      const inferredGender: Gender =
-        cu.role === 'admin' ? normalizeImportedGender('', cleanName) : cu.gender;
+      const inferredGender: Gender = canCrossGender
+        ? normalizeImportedGender('', cleanName)
+        : cu.gender;
 
       const newMember: Member = {
         id: `mem-quick-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
