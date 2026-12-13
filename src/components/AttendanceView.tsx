@@ -2,6 +2,7 @@ import React, { useCallback, useDeferredValue, useEffect, useMemo, useState } fr
 import {
   AlertTriangle,
   Calendar,
+  CalendarOff,
   Check,
   CheckCircle2,
   Clock,
@@ -23,9 +24,11 @@ import {
   computeTodayAttendanceStats,
   formatTimeWithSecondsFromUTC,
   getAttendanceVisibleMembersForUser,
+  matchesMemberIssueFilter,
   matchesMemberSearch,
   summarizeMembersDataIssues,
   type MemberDataIssue,
+  type MemberIssueFilterCategory,
 } from '../utils/augustineLogic';
 import { InteractiveCalendarPopover } from './InteractiveCalendarPopover';
 import { MemberFormModal } from './MemberFormModal';
@@ -81,8 +84,15 @@ const AttendanceRegisterRow: React.FC<AttendanceRegisterRowProps> = React.memo(
     const hasIssues = Boolean(issues && issues.length > 0);
     const hasMissingPhone = Boolean(issues?.some((i) => i.type === 'missing_phone'));
     const hasInvalidPhone = Boolean(
-      issues?.some((i) => i.type !== 'duplicate_name' && i.type !== 'missing_phone')
+      issues?.some(
+        (i) =>
+          i.type === 'phone_short' ||
+          i.type === 'phone_long' ||
+          i.type === 'phone_invalid_format'
+      )
     );
+    const hasMissingBirthDate = Boolean(issues?.some((i) => i.type === 'missing_birth_date'));
+    const hasInvalidBirthDate = Boolean(issues?.some((i) => i.type === 'invalid_birth_date'));
 
     return (
       <tr
@@ -181,8 +191,20 @@ const AttendanceRegisterRow: React.FC<AttendanceRegisterRowProps> = React.memo(
               </button>
             </div>
           ) : m.birthDate ? (
-            <div className="inline-flex items-center gap-1.5">
-              <span className="font-mono tabular-nums text-xs text-slate-700 dark:text-slate-300">
+            <div
+              className={`inline-flex items-center gap-1.5 ${
+                hasInvalidBirthDate
+                  ? 'px-2 py-0.5 rounded-lg bg-red-100/80 dark:bg-red-950/50 border border-red-300/90 dark:border-red-800'
+                  : ''
+              }`}
+            >
+              <span
+                className={`font-mono tabular-nums text-xs ${
+                  hasInvalidBirthDate
+                    ? 'font-bold text-red-700 dark:text-red-300'
+                    : 'text-slate-700 dark:text-slate-300'
+                }`}
+              >
                 {m.birthDate}
               </span>
               {canEditThisRow && (
@@ -201,11 +223,24 @@ const AttendanceRegisterRow: React.FC<AttendanceRegisterRowProps> = React.memo(
               type="button"
               onClick={() => onStartEditBirthDate(m)}
               aria-label={`إضافة تاريخ ميلاد ${m.fullName}`}
-              className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-bold text-amber-800 dark:text-amber-200 bg-amber-50 dark:bg-amber-950/40 border border-amber-300/80 dark:border-amber-800/70 rounded-lg hover:bg-amber-100 dark:hover:bg-amber-900/40 transition-colors cursor-pointer"
+              className={`inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-bold rounded-lg transition-colors cursor-pointer border ${
+                hasMissingBirthDate
+                  ? 'text-red-700 dark:text-red-300 bg-red-50 dark:bg-red-950/40 border-red-300/90 dark:border-red-800 hover:bg-red-100 dark:hover:bg-red-900/40'
+                  : 'text-amber-800 dark:text-amber-200 bg-amber-50 dark:bg-amber-950/40 border-amber-300/80 dark:border-amber-800/70 hover:bg-amber-100 dark:hover:bg-amber-900/40'
+              }`}
             >
-              <Calendar className="w-3 h-3" aria-hidden="true" />
+              {hasMissingBirthDate ? (
+                <CalendarOff className="w-3 h-3" aria-hidden="true" />
+              ) : (
+                <Calendar className="w-3 h-3" aria-hidden="true" />
+              )}
               <span>إضافة تاريخ ميلاد</span>
             </button>
+          ) : hasMissingBirthDate ? (
+            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-red-100/80 dark:bg-red-950/50 border border-red-300/90 dark:border-red-800 text-[11px] font-bold text-red-700 dark:text-red-300">
+              <CalendarOff className="w-3 h-3 shrink-0" aria-hidden="true" />
+              <span>بدون تاريخ ميلاد</span>
+            </span>
           ) : (
             <span className="text-xs text-slate-400">—</span>
           )}
@@ -274,6 +309,7 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({ mode }) => {
   const [manualMemberName, setManualMemberName] = useState('');
   const [adminGenderFilter, setAdminGenderFilter] = useState<'all' | Gender>('all');
   const [showIssuesOnly, setShowIssuesOnly] = useState(false);
+  const [activeIssueFilter, setActiveIssueFilter] = useState<MemberIssueFilterCategory>('all');
 
   // Add / Edit / Delete Member Modal state (inside تسجيل الحضور, permission-gated)
   const [addModalOpen, setAddModalOpen] = useState(false);
@@ -314,6 +350,7 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({ mode }) => {
     }
     if (!canReviewIssues && showIssuesOnly) {
       setShowIssuesOnly(false);
+      setActiveIssueFilter('all');
     }
     if (!canTakeCrossGenderAttendance && adminGenderFilter !== 'all') {
       setAdminGenderFilter('all');
@@ -382,11 +419,20 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({ mode }) => {
   const filteredMembers = useMemo(() => {
     const base =
       canReviewIssues && showIssuesOnly
-        ? visibleMembers.filter((m) => dataIssuesMap.has(m.id))
+        ? visibleMembers.filter((m) =>
+            matchesMemberIssueFilter(dataIssuesMap.get(m.id), activeIssueFilter)
+          )
         : visibleMembers;
     if (!deferredSearch.trim()) return base;
     return base.filter((m) => matchesMemberSearch(m, deferredSearch));
-  }, [visibleMembers, deferredSearch, canReviewIssues, showIssuesOnly, dataIssuesMap]);
+  }, [
+    visibleMembers,
+    deferredSearch,
+    canReviewIssues,
+    showIssuesOnly,
+    activeIssueFilter,
+    dataIssuesMap,
+  ]);
 
   const todayRecordsByMember = useMemo(() => {
     const map = new Map<string, { timestampUTC: string; recordedByName: string }>();
@@ -436,7 +482,7 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({ mode }) => {
   const registerSlice = useProgressiveSlice(filteredMembers, {
     initialCount: 50,
     step: 50,
-    resetKey: `${mode}|${adminGenderFilter}|${deferredSearch}|${showIssuesOnly}`,
+    resetKey: `${mode}|${adminGenderFilter}|${deferredSearch}|${showIssuesOnly}|${activeIssueFilter}`,
   });
 
   const todaySlice = useProgressiveSlice(orderedPresentEntries, {
@@ -741,7 +787,25 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({ mode }) => {
         <DataIssuesReviewBar
           summary={issuesSummary}
           showIssuesOnly={showIssuesOnly}
-          onToggleShowIssuesOnly={() => setShowIssuesOnly((prev) => !prev)}
+          activeIssueFilter={activeIssueFilter}
+          onToggleShowIssuesOnly={() => {
+            if (showIssuesOnly) {
+              setShowIssuesOnly(false);
+              setActiveIssueFilter('all');
+            } else {
+              setShowIssuesOnly(true);
+              setActiveIssueFilter('all');
+            }
+          }}
+          onSelectIssueFilter={(category) => {
+            if (showIssuesOnly && activeIssueFilter === category) {
+              setShowIssuesOnly(false);
+              setActiveIssueFilter('all');
+            } else {
+              setShowIssuesOnly(true);
+              setActiveIssueFilter(category);
+            }
+          }}
           contextLabel="تسجيل الحضور"
         />
       )}
@@ -759,7 +823,10 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({ mode }) => {
               {showIssuesOnly && (
                 <button
                   type="button"
-                  onClick={() => setShowIssuesOnly(false)}
+                  onClick={() => {
+                    setShowIssuesOnly(false);
+                    setActiveIssueFilter('all');
+                  }}
                   className="text-xs font-bold text-[#1E3A8A] dark:text-amber-300 hover:underline cursor-pointer"
                 >
                   عرض جميع المخدومين

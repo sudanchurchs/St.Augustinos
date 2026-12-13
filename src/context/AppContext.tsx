@@ -47,6 +47,7 @@ import {
   getCurrentEgyptTime,
   getMembersCollectionSignature,
   getSimpleCollectionSignature,
+  collectMemberDataIssuesForDraft,
   getUsersCollectionSignature,
   normalizeArabic,
   normalizeHolidayDatesList,
@@ -67,7 +68,6 @@ import {
   toggleMemberAttendance,
   toggleMemberPinnedInSpecialAssignment,
   transferMemberBetweenSpecialAssignments,
-  validateMemberBirthDate,
   validateMemberGender,
 } from '../utils/augustineLogic';
 
@@ -1000,12 +1000,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         return { ok: false, error };
       }
       const cleanName = memberData.fullName.replace(/\s+/g, ' ').trim();
-      const cleanPhone = memberData.phone.trim();
-      const birthCheck = validateMemberBirthDate(memberData.birthDate ?? '');
-      if (!birthCheck.ok) {
-        pushToast(birthCheck.error, 'warning');
-        return { ok: false, error: birthCheck.error };
+      if (!cleanName) {
+        const error = 'يرجى إدخال اسم المخدوم';
+        pushToast(error, 'warning');
+        return { ok: false, error };
       }
+      const cleanPhone = (memberData.phone ?? '').trim();
+      const cleanBirthDate = (memberData.birthDate ?? '').trim();
       const rawGender = cu && cu.role !== 'admin' ? cu.gender : memberData.gender;
       const genderCheck = validateMemberGender(rawGender);
       if (!genderCheck.ok) {
@@ -1028,14 +1029,26 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         gender: enforcedGender,
         fullName: cleanName,
         phone: cleanPhone,
-        birthDate: birthCheck.cleanBirthDate,
+        birthDate: cleanBirthDate,
         stage: memberData.stage?.trim() ?? '',
         id: `mem-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
         isVisited: false,
       };
       setMembers((prev) => sortMembersAlphabetically([...prev, newMember]));
       markLocalEdit();
-      pushToast(`تمت إضافة المخدوم ${newMember.fullName} بالترتيب الأبجدي في قاعدة البيانات`, 'success');
+      const addedIssues = collectMemberDataIssuesForDraft(newMember);
+      if (addedIssues.length > 0) {
+        const summaryLabels = addedIssues.map((i) => i.shortLabel).join('، ');
+        pushToast(
+          `تمت إضافة المخدوم ${newMember.fullName} — مسجل في الأخطاء (${summaryLabels})`,
+          'warning'
+        );
+      } else {
+        pushToast(
+          `تمت إضافة المخدوم ${newMember.fullName} بالترتيب الأبجدي في قاعدة البيانات`,
+          'success'
+        );
+      }
       if (cu) {
         const notification = buildNewMemberWhatsAppNotification({
           member: newMember,
@@ -1115,7 +1128,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         }
       }
       const cleanName = updated.fullName.replace(/\s+/g, ' ').trim();
-      const cleanPhone = updated.phone.trim();
+      if (!cleanName) {
+        const error = 'يرجى إدخال اسم المخدوم';
+        pushToast(error, 'warning');
+        return { ok: false, error };
+      }
+      const cleanPhone = (updated.phone ?? '').trim();
       const enforcedGender: Gender =
         cu && cu.role !== 'admin'
           ? existingTarget?.gender ?? cu.gender

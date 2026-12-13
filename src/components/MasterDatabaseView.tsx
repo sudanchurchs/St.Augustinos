@@ -1,6 +1,7 @@
 import React, { useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  CalendarOff,
   Download,
   FileSpreadsheet,
   Pencil,
@@ -20,10 +21,12 @@ import {
   findDatabaseSheetName,
   formatTimeWithSecondsFromUTC,
   matchesArabicSearch,
+  matchesMemberIssueFilter,
   matchesMemberSearch,
   parseSheetMatrixToMembers,
   summarizeMembersDataIssues,
   type MemberDataIssue,
+  type MemberIssueFilterCategory,
 } from '../utils/augustineLogic';
 import { MemberFormModal, type MemberFormSubmission } from './MemberFormModal';
 import { DataIssuesReviewBar, MemberIssuesBadges } from './MemberIssuesBadge';
@@ -52,6 +55,7 @@ export const MasterDatabaseView: React.FC = () => {
   const deferredSearch = useDeferredValue(search);
   const [genderFilter, setGenderFilter] = useState<'all' | Gender>('all');
   const [showIssuesOnly, setShowIssuesOnly] = useState(false);
+  const [activeIssueFilter, setActiveIssueFilter] = useState<MemberIssueFilterCategory>('all');
   const [importMode, setImportMode] = useState<'merge' | 'replace'>('replace');
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -78,6 +82,7 @@ export const MasterDatabaseView: React.FC = () => {
     }
     if (!canReviewIssues && showIssuesOnly) {
       setShowIssuesOnly(false);
+      setActiveIssueFilter('all');
     }
   }, [canAdd, canEdit, canReviewIssues, memberModalOpen, editingMember, deleteTarget, showIssuesOnly]);
 
@@ -117,10 +122,23 @@ export const MasterDatabaseView: React.FC = () => {
   // `members` is already sorted alphabetically in AppContext
   const filteredMembers = useMemo(() => {
     return genderFilteredScopeMembers.filter((m) => {
-      if (canReviewIssues && showIssuesOnly && !dataIssuesMap.has(m.id)) return false;
+      if (
+        canReviewIssues &&
+        showIssuesOnly &&
+        !matchesMemberIssueFilter(dataIssuesMap.get(m.id), activeIssueFilter)
+      ) {
+        return false;
+      }
       return matchesMemberSearch(m, deferredSearch);
     });
-  }, [genderFilteredScopeMembers, deferredSearch, canReviewIssues, showIssuesOnly, dataIssuesMap]);
+  }, [
+    genderFilteredScopeMembers,
+    deferredSearch,
+    canReviewIssues,
+    showIssuesOnly,
+    activeIssueFilter,
+    dataIssuesMap,
+  ]);
 
   const filteredLogs = useMemo(() => {
     return scopedAttendanceRecords.filter((r) => {
@@ -138,7 +156,7 @@ export const MasterDatabaseView: React.FC = () => {
   const membersSlice = useProgressiveSlice(filteredMembers, {
     initialCount: 50,
     step: 50,
-    resetKey: `${subTab}|${genderFilter}|${deferredSearch}|${showIssuesOnly}`,
+    resetKey: `${subTab}|${genderFilter}|${deferredSearch}|${showIssuesOnly}|${activeIssueFilter}`,
   });
 
   const logsSlice = useProgressiveSlice(filteredLogs, {
@@ -428,7 +446,25 @@ export const MasterDatabaseView: React.FC = () => {
         <DataIssuesReviewBar
           summary={issuesSummary}
           showIssuesOnly={showIssuesOnly}
-          onToggleShowIssuesOnly={() => setShowIssuesOnly((prev) => !prev)}
+          activeIssueFilter={activeIssueFilter}
+          onToggleShowIssuesOnly={() => {
+            if (showIssuesOnly) {
+              setShowIssuesOnly(false);
+              setActiveIssueFilter('all');
+            } else {
+              setShowIssuesOnly(true);
+              setActiveIssueFilter('all');
+            }
+          }}
+          onSelectIssueFilter={(category) => {
+            if (showIssuesOnly && activeIssueFilter === category) {
+              setShowIssuesOnly(false);
+              setActiveIssueFilter('all');
+            } else {
+              setShowIssuesOnly(true);
+              setActiveIssueFilter(category);
+            }
+          }}
           contextLabel="قاعدة البيانات"
         />
       )}
@@ -495,6 +531,7 @@ export const MasterDatabaseView: React.FC = () => {
                   setSearch('');
                   setGenderFilter('all');
                   setShowIssuesOnly(false);
+                  setActiveIssueFilter('all');
                 }}
                 className="text-xs font-semibold text-indigo-700 dark:text-amber-300 hover:underline cursor-pointer"
               >
@@ -523,8 +560,17 @@ export const MasterDatabaseView: React.FC = () => {
                     );
                     const hasInvalidPhone = Boolean(
                       rowIssues?.some(
-                        (i) => i.type !== 'duplicate_name' && i.type !== 'missing_phone'
+                        (i) =>
+                          i.type === 'phone_short' ||
+                          i.type === 'phone_long' ||
+                          i.type === 'phone_invalid_format'
                       )
+                    );
+                    const hasMissingBirthDate = Boolean(
+                      rowIssues?.some((i) => i.type === 'missing_birth_date')
+                    );
+                    const hasInvalidBirthDate = Boolean(
+                      rowIssues?.some((i) => i.type === 'invalid_birth_date')
                     );
 
                     return (
@@ -582,7 +628,18 @@ export const MasterDatabaseView: React.FC = () => {
                           )}
                         </td>
                         <td className="py-3 px-4 font-mono tabular-nums text-xs hidden md:table-cell">
-                          {m.birthDate || '—'}
+                          {hasMissingBirthDate ? (
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-red-100/80 dark:bg-red-950/50 border border-red-300/90 dark:border-red-800 text-[11px] font-sans font-bold text-red-700 dark:text-red-300">
+                              <CalendarOff className="w-3 h-3 shrink-0" aria-hidden="true" />
+                              <span>بدون تاريخ ميلاد</span>
+                            </span>
+                          ) : hasInvalidBirthDate ? (
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-red-100/80 dark:bg-red-950/50 border border-red-300/90 dark:border-red-800 text-xs font-bold text-red-700 dark:text-red-300">
+                              {m.birthDate}
+                            </span>
+                          ) : (
+                            m.birthDate || '—'
+                          )}
                         </td>
                         <td className="py-3 px-4 text-xs text-slate-600 dark:text-slate-400 hidden lg:table-cell">
                           {m.stage || '—'}

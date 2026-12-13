@@ -1,16 +1,24 @@
 import React, { useEffect, useState } from 'react';
-import { AlertCircle, Calendar, CheckCircle2, Phone, UserPlus, X } from 'lucide-react';
+import {
+  AlertCircle,
+  AlertTriangle,
+  Calendar,
+  CheckCircle2,
+  Phone,
+  UserPlus,
+  X,
+} from 'lucide-react';
 import type { Gender, Member } from '../types/app';
 import {
   calculateMemberAge,
+  collectMemberDataIssuesForDraft,
+  formatMemberPhoneForSave,
   normalizePhoneDigits,
   parsePhoneToCountryAndLocal,
   PHONE_COUNTRY_CONFIG,
   type PhoneCountryCode,
-  validateCountryPhone,
-  validateMemberBirthDate,
+  validateExistingMemberName,
   validateMemberGender,
-  validateTripartiteName,
 } from '../utils/augustineLogic';
 
 export interface MemberFormSubmission {
@@ -72,24 +80,32 @@ export const MemberFormModal: React.FC<MemberFormModalProps> = ({
   if (!open) return null;
 
   const countryCfg = PHONE_COUNTRY_CONFIG[country];
+  const cleanNamePreview = fullName.replace(/\s+/g, ' ').trim();
   const cleanDigits = normalizePhoneDigits(localDigits);
   const digitCount = cleanDigits.length;
+  const formattedDraftPhone = formatMemberPhoneForSave(country, localDigits);
   const computedAge = calculateMemberAge(birthDate);
+  const nameWarning = cleanNamePreview ? validateExistingMemberName(cleanNamePreview) : null;
+  const draftIssues = collectMemberDataIssuesForDraft({
+    fullName: cleanNamePreview,
+    phone: formattedDraftPhone,
+    birthDate: birthDate.trim(),
+  });
 
-  let livePhoneHint: { tone: 'neutral' | 'error' | 'ok'; text: string } = {
+  let livePhoneHint: { tone: 'neutral' | 'warning' | 'ok'; text: string } = {
     tone: 'neutral',
-    text: `مطلوب ${countryCfg.requiredDigits} أرقام بعد رمز ${countryCfg.label} (${countryCfg.dialCode})`,
+    text: `اختياري — اتركه فارغاً أو أدخل ${countryCfg.requiredDigits} أرقام بعد ${countryCfg.dialCode} (الناقص يظهر في الأخطاء)`,
   };
   if (digitCount > 0) {
     if (digitCount < countryCfg.requiredDigits) {
       livePhoneHint = {
-        tone: 'error',
-        text: `خطأ الرقم ناقص (${digitCount} / ${countryCfg.requiredDigits} أرقام)`,
+        tone: 'warning',
+        text: `تنبيه: الرقم ناقص (${digitCount} / ${countryCfg.requiredDigits} أرقام) — سيُحفظ ويظهر في الأخطاء`,
       };
     } else if (digitCount > countryCfg.requiredDigits) {
       livePhoneHint = {
-        tone: 'error',
-        text: `خطأ الرقم زايد (${digitCount} / ${countryCfg.requiredDigits} أرقام)`,
+        tone: 'warning',
+        text: `تنبيه: الرقم زايد (${digitCount} / ${countryCfg.requiredDigits} أرقام) — سيُحفظ ويظهر في الأخطاء`,
       };
     } else {
       livePhoneHint = {
@@ -103,26 +119,10 @@ export const MemberFormModal: React.FC<MemberFormModalProps> = ({
     e.preventDefault();
     setFormError('');
 
-    const nameCheck = validateTripartiteName(fullName);
-    if (!nameCheck.ok) {
-      setFormError(nameCheck.error);
+    const cleanName = fullName.replace(/\s+/g, ' ').trim();
+    if (!cleanName) {
+      setFormError('يرجى إدخال اسم المخدوم');
       return;
-    }
-
-    const phoneCheck = validateCountryPhone(country, localDigits);
-    if (!phoneCheck.ok) {
-      setFormError(phoneCheck.error);
-      return;
-    }
-
-    let finalBirthDate = birthDate.trim();
-    if (!editingMember || finalBirthDate) {
-      const birthCheck = validateMemberBirthDate(finalBirthDate);
-      if (!birthCheck.ok) {
-        setFormError(birthCheck.error);
-        return;
-      }
-      finalBirthDate = birthCheck.cleanBirthDate;
     }
 
     const genderCheck = validateMemberGender(lockGender ?? gender);
@@ -131,9 +131,12 @@ export const MemberFormModal: React.FC<MemberFormModalProps> = ({
       return;
     }
 
+    const formattedPhone = formatMemberPhoneForSave(country, localDigits);
+    const finalBirthDate = birthDate.trim();
+
     const res = onSubmit({
-      fullName: nameCheck.cleanName,
-      phone: phoneCheck.formatted,
+      fullName: cleanName,
+      phone: formattedPhone,
       birthDate: finalBirthDate,
       gender: genderCheck.gender,
       stage: stage.trim(),
@@ -168,7 +171,7 @@ export const MemberFormModal: React.FC<MemberFormModalProps> = ({
                 {editingMember ? 'تعديل بيانات المخدوم' : 'إضافة مخدوم جديد'}
               </h3>
               <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                يُضاف المخدوم تلقائياً بالترتيب الأبجدي ويُحفظ في قاعدة البيانات بدون تكرار
+                يمكن الحفظ حتى لو كانت بعض البيانات ناقصة أو بها خطأ، وستظهر تلقائياً في الأخطاء
               </p>
             </div>
           </div>
@@ -183,13 +186,16 @@ export const MemberFormModal: React.FC<MemberFormModalProps> = ({
         </div>
 
         <form onSubmit={handleSubmit} className="space-y-4" noValidate>
-          {/* Tripartite Name */}
+          {/* Member Name */}
           <div>
             <label
               htmlFor="member-form-fullname"
               className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1.5"
             >
-              الاسم الثلاثي <span className="text-red-600">*</span>
+              الاسم <span className="text-red-600">*</span>{' '}
+              <span className="font-normal text-[11px] text-slate-500 dark:text-slate-400">
+                (يفضّل الاسم الثلاثي)
+              </span>
             </label>
             <input
               id="member-form-fullname"
@@ -202,6 +208,12 @@ export const MemberFormModal: React.FC<MemberFormModalProps> = ({
               placeholder="مثال: مينا جرجس حبيب"
               className="w-full px-3.5 py-2.5 text-sm bg-[#FCF9F2]/70 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-xl text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-[#1E3A8A]"
             />
+            {nameWarning && (
+              <p className="mt-1 text-[11px] font-semibold text-amber-700 dark:text-amber-400 flex items-center gap-1">
+                <AlertTriangle className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                <span>{nameWarning.detail}</span>
+              </p>
+            )}
           </div>
 
           {/* Country Code Selector + Split Dial Code & Digits Box */}
@@ -213,7 +225,10 @@ export const MemberFormModal: React.FC<MemberFormModalProps> = ({
               >
                 <Phone className="w-3.5 h-3.5 text-[#C99B3B]" aria-hidden="true" />
                 <span>
-                  رقم التليفون <span className="text-red-600">*</span>
+                  رقم التليفون{' '}
+                  <span className="font-normal text-[11px] text-slate-500 dark:text-slate-400">
+                    (اختياري)
+                  </span>
                 </span>
               </label>
 
@@ -271,8 +286,8 @@ export const MemberFormModal: React.FC<MemberFormModalProps> = ({
                 placeholder={countryCfg.placeholder}
                 aria-label={`أرقام التليفون بعد ${countryCfg.dialCode}`}
                 className={`flex-1 px-3.5 py-2.5 text-sm font-mono bg-[#FCF9F2]/70 dark:bg-slate-950 border rounded-xl text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 ${
-                  livePhoneHint.tone === 'error'
-                    ? 'border-red-400 focus:ring-red-500'
+                  livePhoneHint.tone === 'warning'
+                    ? 'border-amber-400 focus:ring-amber-500'
                     : livePhoneHint.tone === 'ok'
                     ? 'border-emerald-400 focus:ring-emerald-600'
                     : 'border-slate-300 dark:border-slate-700 focus:ring-[#1E3A8A]'
@@ -284,8 +299,8 @@ export const MemberFormModal: React.FC<MemberFormModalProps> = ({
               <span
                 data-testid="member-phone-live-hint"
                 className={`font-semibold flex items-center gap-1 ${
-                  livePhoneHint.tone === 'error'
-                    ? 'text-red-600 dark:text-red-400'
+                  livePhoneHint.tone === 'warning'
+                    ? 'text-amber-700 dark:text-amber-400'
                     : livePhoneHint.tone === 'ok'
                     ? 'text-emerald-700 dark:text-emerald-400'
                     : 'text-slate-500 dark:text-slate-400'
@@ -294,12 +309,12 @@ export const MemberFormModal: React.FC<MemberFormModalProps> = ({
                 {livePhoneHint.tone === 'ok' && (
                   <CheckCircle2 className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
                 )}
-                {livePhoneHint.tone === 'error' && (
-                  <AlertCircle className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                {livePhoneHint.tone === 'warning' && (
+                  <AlertTriangle className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
                 )}
                 <span>{livePhoneHint.text}</span>
               </span>
-              <span className="font-mono tabular-nums text-slate-500 dark:text-slate-400">
+              <span className="font-mono tabular-nums text-slate-500 dark:text-slate-400 shrink-0">
                 {digitCount} / {countryCfg.requiredDigits}
               </span>
             </div>
@@ -315,7 +330,10 @@ export const MemberFormModal: React.FC<MemberFormModalProps> = ({
                 <span className="flex items-center gap-1">
                   <Calendar className="w-3.5 h-3.5 text-[#C99B3B]" aria-hidden="true" />
                   <span>
-                    تاريخ الميلاد {!editingMember && <span className="text-red-600">*</span>}
+                    تاريخ الميلاد{' '}
+                    <span className="font-normal text-[11px] text-slate-500 dark:text-slate-400">
+                      (اختياري)
+                    </span>
                   </span>
                 </span>
                 {computedAge !== null && (
@@ -330,7 +348,6 @@ export const MemberFormModal: React.FC<MemberFormModalProps> = ({
               <input
                 id="member-form-bday"
                 type="date"
-                required={!editingMember}
                 value={birthDate}
                 onChange={(e) => {
                   setBirthDate(e.target.value);
@@ -338,6 +355,12 @@ export const MemberFormModal: React.FC<MemberFormModalProps> = ({
                 }}
                 className="w-full px-3.5 py-2.5 text-sm font-mono bg-[#FCF9F2]/70 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-xl text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-[#1E3A8A]"
               />
+              {birthDate.trim() && computedAge === null && (
+                <p className="mt-1 text-[11px] font-semibold text-amber-700 dark:text-amber-400 flex items-center gap-1">
+                  <AlertTriangle className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                  <span>تاريخ الميلاد غير صحيح — سيُحفظ ويظهر في الأخطاء</span>
+                </p>
+              )}
             </div>
 
             <div>
@@ -393,6 +416,24 @@ export const MemberFormModal: React.FC<MemberFormModalProps> = ({
                 placeholder="مثال: هندسة - الفرقة الثالثة أو خريج"
                 className="w-full px-3.5 py-2.5 text-sm bg-[#FCF9F2]/70 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-xl text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-[#1E3A8A]"
               />
+            </div>
+          )}
+
+          {/* Live Non-Blocking Issues Preview */}
+          {cleanNamePreview && draftIssues.length > 0 && (
+            <div
+              data-testid="member-form-issues-preview"
+              className="p-3 rounded-xl bg-amber-50/90 dark:bg-amber-950/35 border border-amber-300/90 dark:border-amber-800/70 text-[11px] text-amber-900 dark:text-amber-200 space-y-1.5"
+            >
+              <div className="flex items-center gap-1.5 font-bold">
+                <AlertTriangle className="w-3.5 h-3.5 shrink-0 text-amber-600 dark:text-amber-400" aria-hidden="true" />
+                <span>سيتم حفظ المخدوم وتسجيل النواقص / الأخطاء التالية للمراجعة:</span>
+              </div>
+              <ul className="list-disc list-inside space-y-0.5 font-semibold text-amber-800 dark:text-amber-300">
+                {draftIssues.map((issue, idx) => (
+                  <li key={`${issue.type}-${idx}`}>{issue.detail}</li>
+                ))}
+              </ul>
             </div>
           )}
 

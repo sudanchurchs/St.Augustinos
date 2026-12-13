@@ -14,6 +14,7 @@ import {
   calculateMemberAge,
   canonicalizePhoneForDuplicate,
   canUserTakeCrossGenderAttendance,
+  collectMemberDataIssuesForDraft,
   computeAbsenceBucketCounts,
   computeAdaptivePollDelayMs,
   computeEffectiveAbsenceDays,
@@ -36,6 +37,7 @@ import {
   filterServantsForCombobox,
   findDatabaseSheetName,
   findDuplicateMember,
+  formatMemberPhoneForSave,
   formatSpecialDurationLabel,
   formatSpecialSectorLabel,
   formatTimeWithSecondsFromUTC,
@@ -64,6 +66,7 @@ import {
   isAutoWhatsAppDeliveredAll,
   isSpecialMemberPinned,
   matchesArabicSearch,
+  matchesMemberIssueFilter,
   matchesMemberSearch,
   normalizeArabic,
   normalizeHolidayDateSet,
@@ -90,6 +93,8 @@ import {
   toggleUserAdminRoleWithPermissions,
   transferMemberBetweenSpecialAssignments,
   validateCountryPhone,
+  validateExistingMemberBirthDate,
+  validateExistingMemberName,
   validateExistingMemberPhone,
   validateMemberBirthDate,
   validateMemberGender,
@@ -1543,28 +1548,35 @@ test('validateExistingMemberPhone audits missing phones, Sudan (+249 -> 9 digits
   assert.equal(invalidFmt?.type, 'phone_invalid_format');
 });
 
-test('buildMembersDataIssuesMap & summarizeMembersDataIssues detect duplicate normalized Arabic names and phone issues', () => {
+test('buildMembersDataIssuesMap & summarizeMembersDataIssues detect duplicate names, incomplete names, phone issues, and missing/invalid birth dates', () => {
   const sample: Member[] = [
     { id: 'ok-1', fullName: 'مينا عادل فوزي', phone: '01012345678', birthDate: '2001-01-01', gender: 'male', isVisited: false },
     { id: 'dup-1', fullName: 'أحمد إبراهيم محمد', phone: '+249911382966', birthDate: '2000-02-02', gender: 'male', isVisited: false },
-    { id: 'dup-2', fullName: 'احمد ابراهيم محمد', phone: '', birthDate: '2000-03-03', gender: 'male', isVisited: false },
-    { id: 'sd-short', fullName: 'مارينا صبحي نادر', phone: '+24991138296', birthDate: '2002-04-04', gender: 'female', isVisited: false },
-    { id: 'eg-long', fullName: 'سارة هاني يوسف', phone: '012345678901', birthDate: '2002-05-05', gender: 'female', isVisited: false },
+    { id: 'dup-2', fullName: 'احمد ابراهيم محمد', phone: '', birthDate: '', gender: 'male', isVisited: false },
+    { id: 'sd-short', fullName: 'مارينا صبحي', phone: '+24991138296', birthDate: '2002-04-04', gender: 'female', isVisited: false },
+    { id: 'eg-long', fullName: 'سارة هاني يوسف', phone: '012345678901', birthDate: '2035-05-05', gender: 'female', isVisited: false },
   ];
 
-  const map = buildMembersDataIssuesMap(sample);
+  const map = buildMembersDataIssuesMap(sample, '2026-12-01');
   assert.equal(map.has('ok-1'), false);
   assert.deepEqual(map.get('dup-1')?.map((i) => i.type), ['duplicate_name']);
-  assert.deepEqual(map.get('dup-2')?.map((i) => i.type), ['duplicate_name', 'missing_phone']);
-  assert.deepEqual(map.get('sd-short')?.map((i) => i.type), ['phone_short']);
-  assert.deepEqual(map.get('eg-long')?.map((i) => i.type), ['phone_long']);
+  assert.deepEqual(map.get('dup-2')?.map((i) => i.type), [
+    'duplicate_name',
+    'missing_phone',
+    'missing_birth_date',
+  ]);
+  assert.deepEqual(map.get('sd-short')?.map((i) => i.type), ['incomplete_name', 'phone_short']);
+  assert.deepEqual(map.get('eg-long')?.map((i) => i.type), ['phone_long', 'invalid_birth_date']);
 
   const allSummary = summarizeMembersDataIssues(sample, map);
   assert.deepEqual(allSummary, {
     totalMembersWithIssues: 4,
     duplicateNameCount: 2,
+    incompleteNameCount: 1,
     missingPhoneCount: 1,
     invalidPhoneCount: 2,
+    missingBirthDateCount: 1,
+    invalidBirthDateCount: 1,
   });
 
   const femaleOnlySummary = summarizeMembersDataIssues(
@@ -1574,9 +1586,72 @@ test('buildMembersDataIssuesMap & summarizeMembersDataIssues detect duplicate no
   assert.deepEqual(femaleOnlySummary, {
     totalMembersWithIssues: 2,
     duplicateNameCount: 0,
+    incompleteNameCount: 1,
     missingPhoneCount: 0,
     invalidPhoneCount: 2,
+    missingBirthDateCount: 0,
+    invalidBirthDateCount: 1,
   });
+
+  // Category filter helper
+  assert.equal(matchesMemberIssueFilter(map.get('ok-1'), 'all'), false);
+  assert.equal(matchesMemberIssueFilter(map.get('dup-2'), 'missing_birth_date'), true);
+  assert.equal(matchesMemberIssueFilter(map.get('dup-2'), 'missing_phone'), true);
+  assert.equal(matchesMemberIssueFilter(map.get('dup-2'), 'invalid_phone'), false);
+  assert.equal(matchesMemberIssueFilter(map.get('sd-short'), 'invalid_phone'), true);
+  assert.equal(matchesMemberIssueFilter(map.get('sd-short'), 'incomplete_name'), true);
+  assert.equal(matchesMemberIssueFilter(map.get('eg-long'), 'invalid_birth_date'), true);
+});
+
+test('formatMemberPhoneForSave & collectMemberDataIssuesForDraft allow incomplete member data while surfacing every issue', () => {
+  // Empty phone saves as '' and triggers missing_phone
+  assert.equal(formatMemberPhoneForSave('EG', ''), '');
+  assert.equal(formatMemberPhoneForSave('SD', '   '), '');
+
+  // Partial/excess phones still save with country dial code so audit catches exact error
+  assert.equal(formatMemberPhoneForSave('EG', '1012345'), '+201012345');
+  assert.equal(formatMemberPhoneForSave('SD', '91234567'), '+24991234567');
+  assert.equal(formatMemberPhoneForSave('EG', '01012345678'), '+2001012345678');
+
+  // Name only (no phone, no birthDate)
+  const nameOnlyIssues = collectMemberDataIssuesForDraft(
+    { fullName: 'مينا عادل', phone: '', birthDate: '' },
+    '2026-12-01'
+  );
+  assert.deepEqual(
+    nameOnlyIssues.map((i) => i.type),
+    ['incomplete_name', 'missing_phone', 'missing_birth_date']
+  );
+
+  // Full tripartite name with short EG phone and missing birthDate
+  const shortPhoneIssues = collectMemberDataIssuesForDraft(
+    { fullName: 'مينا عادل فوزي', phone: formatMemberPhoneForSave('EG', '10123'), birthDate: '' },
+    '2026-12-01'
+  );
+  assert.deepEqual(
+    shortPhoneIssues.map((i) => i.type),
+    ['phone_short', 'missing_birth_date']
+  );
+
+  // Complete valid member has zero issues
+  assert.deepEqual(
+    collectMemberDataIssuesForDraft(
+      {
+        fullName: 'مينا عادل فوزي',
+        phone: formatMemberPhoneForSave('EG', '1012345678'),
+        birthDate: '2001-05-10',
+      },
+      '2026-12-01'
+    ),
+    []
+  );
+
+  // Direct validator checks
+  assert.equal(validateExistingMemberName('مينا')?.type, 'incomplete_name');
+  assert.equal(validateExistingMemberName('مينا عادل فوزي'), null);
+  assert.equal(validateExistingMemberBirthDate('', '2026-12-01')?.type, 'missing_birth_date');
+  assert.equal(validateExistingMemberBirthDate('2099-01-01', '2026-12-01')?.type, 'invalid_birth_date');
+  assert.equal(validateExistingMemberBirthDate('2001-05-10', '2026-12-01'), null);
 });
 
 test('Holiday dates are cleanly normalized, deduplicated, and sorted newest-first', () => {

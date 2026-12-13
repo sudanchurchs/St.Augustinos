@@ -3542,6 +3542,20 @@ export function validateMemberGender(
 }
 
 /**
+ * Formats a member's phone for saving without blocking on empty, short, or long numbers.
+ * - Empty digits -> returns '' (will be audited as 'missing_phone').
+ * - Non-empty digits -> attaches the selected country dial code (will be audited as valid, 'phone_short', or 'phone_long').
+ */
+export function formatMemberPhoneForSave(
+  country: PhoneCountryCode,
+  rawLocalDigits: string
+): string {
+  const digits = normalizePhoneDigits(rawLocalDigits || '');
+  if (!digits) return '';
+  return `${PHONE_COUNTRY_CONFIG[country].dialCode}${digits}`;
+}
+
+/**
  * Parses an existing stored phone string into its country code ('EG' or 'SD') and local digits
  * for pre-filling Edit Member forms seamlessly.
  */
@@ -3819,10 +3833,22 @@ export function isAutoWhatsAppDeliveredAll(
 
 export type MemberDataIssueType =
   | 'duplicate_name'
+  | 'incomplete_name'
   | 'missing_phone'
   | 'phone_short'
   | 'phone_long'
-  | 'phone_invalid_format';
+  | 'phone_invalid_format'
+  | 'missing_birth_date'
+  | 'invalid_birth_date';
+
+export type MemberIssueFilterCategory =
+  | 'all'
+  | 'duplicate_name'
+  | 'incomplete_name'
+  | 'missing_phone'
+  | 'invalid_phone'
+  | 'missing_birth_date'
+  | 'invalid_birth_date';
 
 export interface MemberDataIssue {
   type: MemberDataIssueType;
@@ -3833,8 +3859,94 @@ export interface MemberDataIssue {
 export interface MembersDataIssuesSummary {
   totalMembersWithIssues: number;
   duplicateNameCount: number;
+  incompleteNameCount: number;
   missingPhoneCount: number;
   invalidPhoneCount: number;
+  missingBirthDateCount: number;
+  invalidBirthDateCount: number;
+}
+
+/**
+ * Checks whether a member's issue list matches a chosen error filter category.
+ */
+export function matchesMemberIssueFilter(
+  issues: MemberDataIssue[] | undefined,
+  category: MemberIssueFilterCategory
+): boolean {
+  if (!issues || issues.length === 0) return false;
+  if (category === 'all') return true;
+  if (category === 'invalid_phone') {
+    return issues.some(
+      (i) =>
+        i.type === 'phone_short' ||
+        i.type === 'phone_long' ||
+        i.type === 'phone_invalid_format'
+    );
+  }
+  return issues.some((i) => i.type === category);
+}
+
+/**
+ * Audits an existing member's name for tripartite completeness (at least 3 clear words).
+ */
+export function validateExistingMemberName(rawName: string): MemberDataIssue | null {
+  const cleanName = String(rawName || '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleanName) {
+    return {
+      type: 'incomplete_name',
+      shortLabel: 'بدون اسم',
+      detail: 'لا يوجد اسم مسجل لهذا المخدوم',
+    };
+  }
+  const parts = cleanName.split(' ').filter((w) => w.length > 0);
+  if (parts.length < 3) {
+    return {
+      type: 'incomplete_name',
+      shortLabel: 'الاسم غير ثلاثي',
+      detail:
+        parts.length === 1
+          ? 'الاسم ناقص (اسم واحد فقط — يفضّل استكمال الاسم الثلاثي)'
+          : 'الاسم ناقص (اسمان فقط — يفضّل استكمال الاسم الثلاثي)',
+    };
+  }
+  if (parts.some((w) => w.replace(/[^\p{L}\p{N}]/gu, '').length < 2)) {
+    return {
+      type: 'incomplete_name',
+      shortLabel: 'الاسم غير مكتمل',
+      detail: 'أحد أجزاء الاسم مختصر أو غير مكتمل (يفضّل استكمال الاسم الثلاثي)',
+    };
+  }
+  return null;
+}
+
+/**
+ * Audits an existing member's stored birth date:
+ * - Empty / dash -> flagged ('missing_birth_date').
+ * - Malformed / future / implausible -> flagged ('invalid_birth_date').
+ */
+export function validateExistingMemberBirthDate(
+  rawBirthDate: string,
+  referenceDateYYYYMMDD: string = getCurrentEgyptDate()
+): MemberDataIssue | null {
+  const clean = String(rawBirthDate || '').trim();
+  if (!clean || clean === '—' || clean === '-') {
+    return {
+      type: 'missing_birth_date',
+      shortLabel: 'بدون تاريخ ميلاد',
+      detail: 'لا يوجد تاريخ ميلاد مسجل لهذا المخدوم',
+    };
+  }
+  const age = calculateMemberAge(clean, referenceDateYYYYMMDD);
+  if (age === null) {
+    return {
+      type: 'invalid_birth_date',
+      shortLabel: 'تاريخ ميلاد غير صحيح',
+      detail: 'تاريخ الميلاد المسجل غير صحيح أو في المستقبل',
+    };
+  }
+  return null;
 }
 
 /**
@@ -3952,12 +4064,37 @@ export function validateExistingMemberPhone(rawPhone: string): MemberDataIssue |
 }
 
 /**
+ * Collects all single-member data issues (incomplete name, missing/invalid phone, missing/invalid birth date)
+ * for previewing in MemberFormModal and summarizing after saving.
+ */
+export function collectMemberDataIssuesForDraft(
+  draft: { fullName: string; phone: string; birthDate: string },
+  referenceDateYYYYMMDD: string = getCurrentEgyptDate()
+): MemberDataIssue[] {
+  const issues: MemberDataIssue[] = [];
+  if (draft.fullName.trim()) {
+    const nameIssue = validateExistingMemberName(draft.fullName);
+    if (nameIssue) issues.push(nameIssue);
+  }
+  const phoneIssue = validateExistingMemberPhone(draft.phone);
+  if (phoneIssue) issues.push(phoneIssue);
+  const birthIssue = validateExistingMemberBirthDate(draft.birthDate, referenceDateYYYYMMDD);
+  if (birthIssue) issues.push(birthIssue);
+  return issues;
+}
+
+/**
  * Audits the entire member database for:
  * 1) Duplicate normalized Arabic names across all members
- * 2) Missing phones or invalid/incomplete/excess Sudan (+249) & Egypt (+20 / 0...) phones
+ * 2) Incomplete (non-tripartite) names
+ * 3) Missing phones or invalid/incomplete/excess Sudan (+249) & Egypt (+20 / 0...) phones
+ * 4) Missing or invalid birth dates
  * Returns a Map from memberId -> non-empty array of issues.
  */
-export function buildMembersDataIssuesMap(members: Member[]): Map<string, MemberDataIssue[]> {
+export function buildMembersDataIssuesMap(
+  members: Member[],
+  referenceDateYYYYMMDD: string = getCurrentEgyptDate()
+): Map<string, MemberDataIssue[]> {
   const nameCounts = new Map<string, number>();
   for (let i = 0; i < members.length; i++) {
     const norm = normalizeArabic(members[i].fullName);
@@ -3980,9 +4117,19 @@ export function buildMembersDataIssuesMap(members: Member[]): Map<string, Member
       });
     }
 
+    const nameIssue = validateExistingMemberName(m.fullName);
+    if (nameIssue) {
+      issues.push(nameIssue);
+    }
+
     const phoneIssue = validateExistingMemberPhone(m.phone);
     if (phoneIssue) {
       issues.push(phoneIssue);
+    }
+
+    const birthIssue = validateExistingMemberBirthDate(m.birthDate, referenceDateYYYYMMDD);
+    if (birthIssue) {
+      issues.push(birthIssue);
     }
 
     if (issues.length > 0) {
@@ -4001,8 +4148,11 @@ export function summarizeMembersDataIssues(
 ): MembersDataIssuesSummary {
   let totalMembersWithIssues = 0;
   let duplicateNameCount = 0;
+  let incompleteNameCount = 0;
   let missingPhoneCount = 0;
   let invalidPhoneCount = 0;
+  let missingBirthDateCount = 0;
+  let invalidBirthDateCount = 0;
 
   for (let i = 0; i < members.length; i++) {
     const issues = issuesMap.get(members[i].id);
@@ -4011,7 +4161,10 @@ export function summarizeMembersDataIssues(
     for (let j = 0; j < issues.length; j++) {
       const t = issues[j].type;
       if (t === 'duplicate_name') duplicateNameCount += 1;
+      else if (t === 'incomplete_name') incompleteNameCount += 1;
       else if (t === 'missing_phone') missingPhoneCount += 1;
+      else if (t === 'missing_birth_date') missingBirthDateCount += 1;
+      else if (t === 'invalid_birth_date') invalidBirthDateCount += 1;
       else invalidPhoneCount += 1;
     }
   }
@@ -4019,8 +4172,11 @@ export function summarizeMembersDataIssues(
   return {
     totalMembersWithIssues,
     duplicateNameCount,
+    incompleteNameCount,
     missingPhoneCount,
     invalidPhoneCount,
+    missingBirthDateCount,
+    invalidBirthDateCount,
   };
 }
 

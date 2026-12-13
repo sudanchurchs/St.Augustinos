@@ -1,6 +1,18 @@
 import React from 'react';
-import { AlertTriangle, CheckCircle2, Filter, PhoneOff, UserX } from 'lucide-react';
-import type { MemberDataIssue, MembersDataIssuesSummary } from '../utils/augustineLogic';
+import {
+  AlertTriangle,
+  CalendarOff,
+  CheckCircle2,
+  Filter,
+  PhoneOff,
+  UserMinus,
+  UserX,
+} from 'lucide-react';
+import type {
+  MemberDataIssue,
+  MemberIssueFilterCategory,
+  MembersDataIssuesSummary,
+} from '../utils/augustineLogic';
 
 interface MemberIssuesBadgesProps {
   issues?: MemberDataIssue[];
@@ -35,6 +47,8 @@ interface DataIssuesReviewBarProps {
   summary: MembersDataIssuesSummary;
   showIssuesOnly: boolean;
   onToggleShowIssuesOnly: () => void;
+  activeIssueFilter?: MemberIssueFilterCategory;
+  onSelectIssueFilter?: (category: MemberIssueFilterCategory) => void;
   contextLabel: string;
 }
 
@@ -42,6 +56,8 @@ export const DataIssuesReviewBar: React.FC<DataIssuesReviewBarProps> = ({
   summary,
   showIssuesOnly,
   onToggleShowIssuesOnly,
+  activeIssueFilter = 'all',
+  onSelectIssueFilter,
   contextLabel,
 }) => {
   if (summary.totalMembersWithIssues === 0) {
@@ -52,18 +68,65 @@ export const DataIssuesReviewBar: React.FC<DataIssuesReviewBarProps> = ({
       >
         <div className="flex items-center gap-2 text-emerald-800 dark:text-emerald-300 font-bold">
           <CheckCircle2 className="w-4 h-4 shrink-0" aria-hidden="true" />
-          <span>مراجعة البيانات ({contextLabel}): لا توجد أسماء مكررة أو أرقام ناقصة أو مفقودة</span>
+          <span>
+            مراجعة البيانات ({contextLabel}): لا توجد أسماء مكررة أو بيانات ناقصة أو أخطاء
+          </span>
         </div>
       </div>
     );
   }
+
+  const allCategoryItems: Array<{
+    key: MemberIssueFilterCategory;
+    count: number;
+    label: string;
+    icon: React.ReactNode;
+  }> = [
+    {
+      key: 'duplicate_name',
+      count: summary.duplicateNameCount,
+      label: 'أسماء مكررة',
+      icon: <UserX className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />,
+    },
+    {
+      key: 'incomplete_name',
+      count: summary.incompleteNameCount,
+      label: 'أسماء غير ثلاثية',
+      icon: <UserMinus className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />,
+    },
+    {
+      key: 'missing_phone',
+      count: summary.missingPhoneCount,
+      label: 'بدون رقم هاتف',
+      icon: <PhoneOff className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />,
+    },
+    {
+      key: 'invalid_phone',
+      count: summary.invalidPhoneCount,
+      label: 'أرقام ناقصة أو غير مطابقة',
+      icon: <AlertTriangle className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />,
+    },
+    {
+      key: 'missing_birth_date',
+      count: summary.missingBirthDateCount,
+      label: 'بدون تاريخ ميلاد',
+      icon: <CalendarOff className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />,
+    },
+    {
+      key: 'invalid_birth_date',
+      count: summary.invalidBirthDateCount,
+      label: 'تاريخ ميلاد غير صحيح',
+      icon: <CalendarOff className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />,
+    },
+  ];
+  const categoryItems = allCategoryItems.filter((item) => item.count > 0);
 
   return (
     <div
       data-testid="data-issues-review-bar"
       className="bg-red-50/90 dark:bg-red-950/30 border-2 border-red-300/90 dark:border-red-800/80 rounded-2xl p-4 shadow-xs flex flex-wrap items-center justify-between gap-3"
     >
-      <div className="space-y-1.5 min-w-0">
+      <div className="space-y-2 min-w-0">
         <div className="flex flex-wrap items-center gap-2">
           <span className="inline-flex items-center justify-center w-7 h-7 rounded-lg bg-red-600 text-white shadow-2xs shrink-0">
             <AlertTriangle className="w-4 h-4" aria-hidden="true" />
@@ -77,25 +140,44 @@ export const DataIssuesReviewBar: React.FC<DataIssuesReviewBarProps> = ({
           </h3>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2 text-[11px] font-bold">
-          {summary.duplicateNameCount > 0 && (
-            <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-md bg-white/90 dark:bg-slate-900/80 border border-red-200 dark:border-red-900 text-red-800 dark:text-red-300 tabular-nums">
-              <UserX className="w-3.5 h-3.5 text-red-600" aria-hidden="true" />
-              <span>أسماء مكررة: {summary.duplicateNameCount}</span>
-            </span>
-          )}
-          {summary.missingPhoneCount > 0 && (
-            <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-md bg-white/90 dark:bg-slate-900/80 border border-red-200 dark:border-red-900 text-red-800 dark:text-red-300 tabular-nums">
-              <PhoneOff className="w-3.5 h-3.5 text-red-600" aria-hidden="true" />
-              <span>بدون رقم هاتف: {summary.missingPhoneCount}</span>
-            </span>
-          )}
-          {summary.invalidPhoneCount > 0 && (
-            <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-md bg-white/90 dark:bg-slate-900/80 border border-red-200 dark:border-red-900 text-red-800 dark:text-red-300 tabular-nums">
-              <AlertTriangle className="w-3.5 h-3.5 text-red-600" aria-hidden="true" />
-              <span>أرقام ناقصة أو غير مطابقة: {summary.invalidPhoneCount}</span>
-            </span>
-          )}
+        <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-bold">
+          {categoryItems.map((item) => {
+            const isActive = showIssuesOnly && activeIssueFilter === item.key;
+            if (onSelectIssueFilter) {
+              return (
+                <button
+                  key={item.key}
+                  type="button"
+                  data-testid={`issue-filter-${item.key}`}
+                  aria-pressed={isActive}
+                  onClick={() => onSelectIssueFilter(item.key)}
+                  className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md border tabular-nums transition-colors cursor-pointer ${
+                    isActive
+                      ? 'bg-red-700 text-white border-red-700 shadow-2xs'
+                      : 'bg-white/90 dark:bg-slate-900/80 border-red-200 dark:border-red-900 text-red-800 dark:text-red-300 hover:bg-red-100/80 dark:hover:bg-red-950/60'
+                  }`}
+                >
+                  <span className={isActive ? 'text-white' : 'text-red-600 dark:text-red-400'}>
+                    {item.icon}
+                  </span>
+                  <span>
+                    {item.label}: {item.count}
+                  </span>
+                </button>
+              );
+            }
+            return (
+              <span
+                key={item.key}
+                className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-md bg-white/90 dark:bg-slate-900/80 border border-red-200 dark:border-red-900 text-red-800 dark:text-red-300 tabular-nums"
+              >
+                <span className="text-red-600 dark:text-red-400">{item.icon}</span>
+                <span>
+                  {item.label}: {item.count}
+                </span>
+              </span>
+            );
+          })}
         </div>
       </div>
 
