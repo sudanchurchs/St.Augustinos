@@ -1,0 +1,582 @@
+import type {
+  AttemptStatus,
+  CompetitionStatus,
+  SupportTicketStatus,
+  SupportTicketType,
+} from '../types/competitions';
+
+/**
+ * Computes the EXACT unrounded percentage (0..100).
+ */
+export function computeExactPercentage(score: number, totalPoints: number): number {
+  const safeTotal = Number(totalPoints);
+  const safeScore = Number(score);
+  if (!Number.isFinite(safeTotal) || safeTotal <= 0 || !Number.isFinite(safeScore)) {
+    return 0;
+  }
+  const pct = (safeScore / safeTotal) * 100;
+  return Math.max(0, Math.min(100, pct));
+}
+
+/**
+ * Computes star rating (1 to 5) strictly from the EXACT percentage BEFORE rounding:
+ * - 100% exactly: 5 stars
+ * - 90% to < 100%: 4 stars
+ * - 85% to < 90%: 3 stars
+ * - 80% to < 85%: 2 stars
+ * - < 80%: 1 star
+ */
+export function computeStarRating(exactPercentage: number): 1 | 2 | 3 | 4 | 5 {
+  const pct = Number(exactPercentage);
+  if (!Number.isFinite(pct)) return 1;
+  // Use tiny epsilon ONLY for IEEE-754 floating point equality (e.g. 99.99999999999999 when score === total)
+  if (pct >= 100 - 1e-9) return 5;
+  if (pct >= 90 - 1e-9) return 4;
+  if (pct >= 85 - 1e-9) return 3;
+  if (pct >= 80 - 1e-9) return 2;
+  return 1;
+}
+
+export function getStarsFromScore(score: number, totalPoints: number): 1 | 2 | 3 | 4 | 5 {
+  return computeStarRating(computeExactPercentage(score, totalPoints));
+}
+
+export function getStarsArabicLabel(stars: number): string {
+  if (stars === 5) return '5 نجوم (ممتاز)';
+  if (stars === 4) return '4 نجوم (ممتاز جداً)';
+  if (stars === 3) return '3 نجوم (جيد جداً)';
+  if (stars === 2) return 'نجمتان (جيد)';
+  return 'نجمة واحدة (مشاركة طيبة)';
+}
+
+export function getEncouragingMessageByStars(stars: number): { title: string; body: string } {
+  if (stars >= 5) {
+    return {
+      title: 'مبروك! الدرجة الكاملة و5 نجوم كاملة',
+      body: 'إبداع حقيقي واجتهاد مبارك في دراسة كلمة الله. ربنا يبارك خدمتك ويزيدك حكمة ونعمة.',
+    };
+  }
+  if (stars === 4) {
+    return {
+      title: 'أداء استثنائي! 4 نجوم مشرّفة',
+      body: 'اقتربت جداً من الدرجة الكاملة. راجع السؤال الذي فاتك لتصل إلى 5 نجوم في الجزء القادم.',
+    };
+  }
+  if (stars === 3) {
+    return {
+      title: 'أحسنت جداً! 3 نجوم متميزة',
+      body: 'مستوى طيب يظهر اهتمامك بدراسة الأصحاحات. خطوة بسيطة إضافية وتصل للتميز الكامل.',
+    };
+  }
+  if (stars === 2) {
+    return {
+      title: 'نتيجة جميلة! نجمتان وتقدم مستمر',
+      body: 'استمر في المثابرة والقراءة، ومع كل جزء جديد ستجد مستواك يرتفع أكثر فأكثر.',
+    };
+  }
+  return {
+    title: 'شكراً لمشاركتك! نجمة البداية المباركة',
+    body: 'الأهم هو المحبة لكلمة الله والمواظبة على الدراسة. راجع الإجابات واستعد للجزء القادم بثقة.',
+  };
+}
+
+export function formatCompetitionDuration(seconds: number | null | undefined): string {
+  if (seconds === null || seconds === undefined || !Number.isFinite(seconds) || seconds < 0) {
+    return '—';
+  }
+  const total = Math.round(seconds);
+  const mins = Math.floor(total / 60);
+  const secs = total % 60;
+  if (mins === 0) return `${secs} ثانية`;
+  if (secs === 0) return `${mins} دقيقة`;
+  return `${mins} د ${secs} ث`;
+}
+
+export function formatArabicDateTime(iso: string | null | undefined): string {
+  if (!iso) return '—';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '—';
+  try {
+    return new Intl.DateTimeFormat('ar-EG', {
+      dateStyle: 'medium',
+      timeStyle: 'short',
+      timeZone: 'Africa/Cairo',
+    }).format(d);
+  } catch {
+    return d.toISOString().slice(0, 16).replace('T', ' ');
+  }
+}
+
+export function formatPercentDisplay(exactPercentage: number | undefined, roundedPercentage: number): string {
+  const val = typeof exactPercentage === 'number' && Number.isFinite(exactPercentage)
+    ? exactPercentage
+    : roundedPercentage;
+  if (Math.abs(val - Math.round(val)) < 0.01) {
+    return `${Math.round(val)}%`;
+  }
+  return `${val.toFixed(1)}%`;
+}
+
+export const COMPETITION_STATUS_LABELS: Record<CompetitionStatus, string> = {
+  draft: 'مسودة',
+  published: 'منشورة',
+  unpublished: 'مخفية',
+  archived: 'مؤرشفة',
+};
+
+export const ATTEMPT_STATUS_LABELS: Record<AttemptStatus, string> = {
+  in_progress: 'قيد الحل',
+  completed: 'مكتملة',
+  imported: 'مستوردة من Google Forms',
+  recalculated: 'أُعيد حسابها بعد تعديل',
+};
+
+export const SUPPORT_TYPE_LABELS: Record<SupportTicketType, string> = {
+  forgot_password: 'نسيت كلمة المرور',
+  login_issue: 'مشكلة في تسجيل الدخول',
+  site_error: 'الموقع لا يعمل عندي',
+  question_error: 'خطأ في سؤال أو إجابة',
+  other: 'مشكلة أخرى',
+};
+
+export const SUPPORT_STATUS_LABELS: Record<SupportTicketStatus, string> = {
+  new: 'جديد',
+  in_progress: 'قيد المعالجة',
+  resolved: 'تم الحل',
+};
+
+export const QUESTION_TYPE_LABELS: Record<'mcq' | 'true_false' | 'table_matching', string> = {
+  mcq: 'اختيار من متعدد',
+  true_false: 'صح أو خطأ',
+  table_matching: 'جدول / توصيل',
+};
+
+export function formatPointsArabic(pts: number): string {
+  const clean = Math.round(pts * 100) / 100;
+  if (clean === 1) return 'درجة واحدة';
+  if (clean === 2) return 'درجتان';
+  if (clean >= 3 && clean <= 10 && Number.isInteger(clean)) return `${clean} درجات`;
+  return `${clean} درجة`;
+}
+
+function normalizeSlugDigits(raw: string): string {
+  return String(raw ?? '')
+    .replace(/[٠-٩]/g, (d) => String(d.charCodeAt(0) - 0x0660))
+    .replace(/[۰-۹]/g, (d) => String(d.charCodeAt(0) - 0x06f0));
+}
+
+function normalizeArabicForSlugLookup(raw: string): string {
+  return normalizeSlugDigits(raw)
+    .replace(/[\u200B-\u200F\u202A-\u202E\u2066-\u2069]/g, '')
+    .replace(/[\u064B-\u065F\u0670]/g, '')
+    .replace(/[أإآٱ]/g, 'ا')
+    .replace(/ة/g, 'ه')
+    .replace(/ى/g, 'ي')
+    .replace(/[-—–_()[\]{}:،؛.!?'"`\/\\|]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
+}
+
+const KNOWN_COMPETITION_SLUG_MAP: Array<[RegExp, string]> = [
+  // Multi-word / numbered biblical books first
+  [/^يوحنا\s+(?:الاولي|الاول|1)$|^1\s*john$/i, '1-john'],
+  [/^يوحنا\s+(?:الثانيه|الثاني|2)$|^2\s*john$/i, '2-john'],
+  [/^يوحنا\s+(?:الثالثه|الثالث|3)$|^3\s*john$/i, '3-john'],
+  [/^كورنثوس\s+(?:الاولي|الاول|1)$|^1\s*corinthians$/i, '1-corinthians'],
+  [/^كورنثوس\s+(?:الثانيه|الثاني|2)$|^2\s*corinthians$/i, '2-corinthians'],
+  [/^تسالونيكي\s+(?:الاولي|الاول|1)$|^1\s*thessalonians$/i, '1-thessalonians'],
+  [/^تسالونيكي\s+(?:الثانيه|الثاني|2)$|^2\s*thessalonians$/i, '2-thessalonians'],
+  [/^تيموثاوس\s+(?:الاولي|الاول|1)$|^1\s*timothy$/i, '1-timothy'],
+  [/^تيموثاوس\s+(?:الثانيه|الثاني|2)$|^2\s*timothy$/i, '2-timothy'],
+  [/^بطرس\s+(?:الاولي|الاول|1)$|^1\s*peter$/i, '1-peter'],
+  [/^بطرس\s+(?:الثانيه|الثاني|2)$|^2\s*peter$/i, '2-peter'],
+  [/^صموئيل\s+(?:الاول|1)$|^1\s*samuel$/i, '1-samuel'],
+  [/^صموئيل\s+(?:الثاني|2)$|^2\s*samuel$/i, '2-samuel'],
+  [/^ملوك\s+(?:الاول|1)$|^1\s*kings$/i, '1-kings'],
+  [/^ملوك\s+(?:الثاني|2)$|^2\s*kings$/i, '2-kings'],
+  [/^اخبار\s+الايام\s+(?:الاول|1)$|^1\s*chronicles$/i, '1-chronicles'],
+  [/^اخبار\s+الايام\s+(?:الثاني|2)$|^2\s*chronicles$/i, '2-chronicles'],
+  [/^(?:اعمال\s+الرسل|اعمال|acts(?:\s+of\s+the\s+apostles)?)$/i, 'acts'],
+  [/^(?:نشيد\s+الانشاد|نشيد|song(?:\s+of\s+songs)?)$/i, 'song-of-songs'],
+  [/^(?:مراثي\s+ارميا|مراثي|lamentations)$/i, 'lamentations'],
+  [/^(?:رؤيا\s+يوحنا(?:\s+اللاهوتي)?|رؤيا|revelation)$/i, 'revelation'],
+  // Gospels & single-word NT books
+  [/^(?:متي|متى|matthew|matt)$/i, 'matthew'],
+  [/^(?:مرقس|mark)$/i, 'mark'],
+  [/^(?:لوقا|luke)$/i, 'luke'],
+  [/^(?:يوحنا|john)$/i, 'john'],
+  [/^(?:روميه|romans)$/i, 'romans'],
+  [/^(?:كورنثوس|corinthians)$/i, 'corinthians'],
+  [/^(?:غلاطيه|galatians)$/i, 'galatians'],
+  [/^(?:افسس|ephesians)$/i, 'ephesians'],
+  [/^(?:فيلبي|philippians)$/i, 'philippians'],
+  [/^(?:كولوسي|colossians)$/i, 'colossians'],
+  [/^(?:تسالونيكي|thessalonians)$/i, 'thessalonians'],
+  [/^(?:تيموثاوس|timothy)$/i, 'timothy'],
+  [/^(?:تيطس|titus)$/i, 'titus'],
+  [/^(?:فليمون|philemon)$/i, 'philemon'],
+  [/^(?:عبرانيين|hebrews)$/i, 'hebrews'],
+  [/^(?:يعقوب|james)$/i, 'james'],
+  [/^(?:بطرس|peter)$/i, 'peter'],
+  [/^(?:يهوذا|jude)$/i, 'jude'],
+  // Major OT books
+  [/^(?:تكوين|genesis)$/i, 'genesis'],
+  [/^(?:خروج|exodus)$/i, 'exodus'],
+  [/^(?:لاويين|leviticus)$/i, 'leviticus'],
+  [/^(?:عدد|numbers)$/i, 'numbers'],
+  [/^(?:تثنيه|deuteronomy)$/i, 'deuteronomy'],
+  [/^(?:يشوع|joshua)$/i, 'joshua'],
+  [/^(?:قضاه|judges)$/i, 'judges'],
+  [/^(?:راعوث|ruth)$/i, 'ruth'],
+  [/^(?:صموئيل|samuel)$/i, 'samuel'],
+  [/^(?:ملوك|kings)$/i, 'kings'],
+  [/^(?:اخبار\s+الايام|chronicles)$/i, 'chronicles'],
+  [/^(?:عزرا|ezra)$/i, 'ezra'],
+  [/^(?:نحميا|nehemiah)$/i, 'nehemiah'],
+  [/^(?:استير|esther)$/i, 'esther'],
+  [/^(?:ايوب|job)$/i, 'job'],
+  [/^(?:مزامير|مزمار|psalms?)$/i, 'psalms'],
+  [/^(?:امثال|proverbs)$/i, 'proverbs'],
+  [/^(?:جامعه|ecclesiastes)$/i, 'ecclesiastes'],
+  [/^(?:اشعياء|اشعيا|isaiah)$/i, 'isaiah'],
+  [/^(?:ارميا|jeremiah)$/i, 'jeremiah'],
+  [/^(?:حزقيال|ezekiel)$/i, 'ezekiel'],
+  [/^(?:دانيال|daniel)$/i, 'daniel'],
+  [/^(?:هوشع|hosea)$/i, 'hosea'],
+  [/^(?:يوئيل|joel)$/i, 'joel'],
+  [/^(?:عاموس|amos)$/i, 'amos'],
+  [/^(?:عوبديا|obadiah)$/i, 'obadiah'],
+  [/^(?:يونان|jonah)$/i, 'jonah'],
+  [/^(?:ميخا|micah)$/i, 'micah'],
+  [/^(?:ناحوم|nahum)$/i, 'nahum'],
+  [/^(?:حبقوق|habakkuk)$/i, 'habakkuk'],
+  [/^(?:صفنيا|zephaniah)$/i, 'zephaniah'],
+  [/^(?:حجي|haggai)$/i, 'haggai'],
+  [/^(?:زكريا|zechariah)$/i, 'zechariah'],
+  [/^(?:ملاخي|malachi)$/i, 'malachi'],
+];
+
+const ARABIC_ORDINALS = [
+  'الاول', 'الاولي', 'الثاني', 'الثانيه', 'الثالث', 'الثالثه',
+  'الرابع', 'الرابعه', 'الخامس', 'الخامسه', 'السادس', 'السادسه',
+  'السابع', 'السابعه', 'الثامن', 'الثامنه', 'التاسع', 'التاسعه',
+  'العاشر', 'العاشرة', 'العاشره',
+];
+
+function stripGenericPrefixes(normalized: string): string {
+  return normalized
+    .replace(/^(?:انجيل\s+معلمنا\s+|انجيل\s+القديس\s+|انجيل\s+)/i, '')
+    .replace(/^(?:سفر\s+)/i, '')
+    .replace(/^(?:رساله\s+(?:بولس\s+الرسول\s+|القديس\s+)?(?:الي\s+اهل\s+|الي\s+)?)/i, '')
+    .replace(/^(?:the\s+gospel\s+(?:of|according\s+to)\s+|gospel\s+(?:of\s+)?)/i, '')
+    .replace(/^(?:book\s+of\s+)/i, '')
+    .replace(/\s+(?:البشير|الرسول|النبي)$/i, '')
+    .trim();
+}
+
+function stripTrailingPartInfo(normalized: string): string {
+  const ordinalsPattern = ARABIC_ORDINALS.join('|');
+  return normalized
+    .replace(new RegExp(`(?:^|\\s+)(?:ال)?جزء\\s+(?:${ordinalsPattern}|\\d+)`, 'gi'), ' ')
+    .replace(/(?:^|\s+)ج\s*\d+\b/gi, ' ')
+    .replace(/(?:^|\s+)part\s*-?\s*\d+\b/gi, ' ')
+    .replace(/(?:^|\s+)الجزء\b/gi, ' ')
+    .replace(/\s+-\s*$/g, '')
+    .replace(/\s+\d+$/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function resolveKnownBookSlug(rawName: string): string | null {
+  const norm = normalizeArabicForSlugLookup(rawName);
+  if (!norm) return null;
+  const withoutPrefix = stripGenericPrefixes(norm);
+  const candidates = [
+    norm,
+    withoutPrefix,
+    stripTrailingPartInfo(withoutPrefix),
+    stripTrailingPartInfo(norm),
+  ];
+  for (const cand of candidates) {
+    if (!cand) continue;
+    for (const [regex, slug] of KNOWN_COMPETITION_SLUG_MAP) {
+      if (regex.test(cand)) return slug;
+    }
+  }
+  return null;
+}
+
+/**
+ * Generates a clean client-side preview slug matching server logic.
+ */
+export function slugifyPreview(raw: string): string {
+  return normalizeSlugDigits(raw)
+    .toLowerCase()
+    .trim()
+    .replace(/['"`]/g, '')
+    .replace(/[^\p{L}\p{N}\s-]/gu, '')
+    .replace(/\s+/g, '-')
+    .replace(/-+/g, '-')
+    .replace(/^-+|-+$/g, '');
+}
+
+/**
+ * Builds a clean shareable competition slug that always includes BOTH
+ * the competition/series name and the part number (e.g., `matthew-1`, `luke-1`, `مسابقة-الصوم-2`).
+ */
+export function buildCompetitionSlug(input: {
+  seriesTitle?: string;
+  title?: string;
+  partNumber?: number | string | null;
+  customSlug?: string;
+}): string {
+  const customClean = slugifyPreview(input.customSlug ?? '');
+  if (customClean) {
+    const knownFromCustom = resolveKnownBookSlug(customClean);
+    const trailingNumMatch = customClean.match(/-part-(\d+)$|-(\d+)$/i);
+    if (knownFromCustom && trailingNumMatch) {
+      const n = trailingNumMatch[1] || trailingNumMatch[2];
+      return `${knownFromCustom}-${Number(n)}`;
+    }
+    return customClean.slice(0, 80).replace(/-+$/g, '');
+  }
+
+  const parsedPart = Number(normalizeSlugDigits(String(input.partNumber ?? '')));
+  const partNum =
+    Number.isFinite(parsedPart) && parsedPart > 0 ? Math.round(parsedPart) : 1;
+
+  // Prefer seriesTitle or title stripped of part suffix so the name stays concise
+  const seriesRaw = String(input.seriesTitle ?? '').trim();
+  const titleRaw = String(input.title ?? '').trim();
+
+  // First try known biblical/canonical English slug (e.g. إنجيل متى -> matthew, لوقا -> luke)
+  let baseSlug =
+    resolveKnownBookSlug(titleRaw) ||
+    resolveKnownBookSlug(seriesRaw) ||
+    '';
+
+  if (!baseSlug) {
+    // Fallback to clean sanitized Arabic/English name (series preferred if title is just "الجزء ...")
+    const cleanedTitle = stripTrailingPartInfo(normalizeArabicForSlugLookup(titleRaw));
+    const cleanedSeries = stripTrailingPartInfo(normalizeArabicForSlugLookup(seriesRaw));
+    const chosen =
+      cleanedTitle && !/^(?:ال)?جزء|^ج\d|^part\s*\d/i.test(cleanedTitle)
+        ? seriesRaw &&
+          !normalizeArabicForSlugLookup(titleRaw).includes(cleanedSeries) &&
+          cleanedSeries
+          ? `${cleanedSeries} ${cleanedTitle}`
+          : titleRaw
+        : seriesRaw || titleRaw;
+
+    const cleanRaw = stripTrailingPartInfo(normalizeArabicForSlugLookup(chosen));
+    baseSlug = slugifyPreview(cleanRaw || chosen || 'competition');
+  }
+
+  // Avoid repeating trailing part number (e.g. `matthew-1-1` or `matthew-part-1-1`)
+  baseSlug = baseSlug
+    .replace(new RegExp(`(?:-part)?-${partNum}$`, 'i'), '')
+    .replace(/-+$/g, '');
+
+  if (!baseSlug) baseSlug = 'competition';
+
+  const maxBaseLen = Math.max(2, 78 - String(partNum).length - 1);
+  if (baseSlug.length > maxBaseLen) {
+    baseSlug = baseSlug.slice(0, maxBaseLen).replace(/-+$/g, '');
+  }
+
+  return `${baseSlug}-${partNum}`;
+}
+
+/**
+ * Returns a legacy/modern slug alias pair so old `-part-N` URLs resolve to `-N` URLs seamlessly.
+ */
+export function getCompetitionSlugAliases(slug: string): string[] {
+  const clean = slugifyPreview(slug);
+  if (!clean) return [];
+  const aliases = new Set<string>([clean]);
+  const partMatch = clean.match(/^(.+)-part-(\d+)$/i);
+  if (partMatch) {
+    aliases.add(`${partMatch[1]}-${partMatch[2]}`);
+  } else {
+    const numMatch = clean.match(/^(.+)-(\d+)$/i);
+    if (numMatch) {
+      aliases.add(`${numMatch[1]}-part-${numMatch[2]}`);
+    }
+  }
+  return Array.from(aliases);
+}
+
+/**
+ * Formats the isolated standalone URL for the Competitions section (`/#competition`).
+ */
+export function buildIsolatedPortalUrl(): string {
+  const origin =
+    typeof window !== 'undefined' && window.location?.origin
+      ? window.location.origin
+      : '';
+  return `${origin}/#competition`;
+}
+
+/**
+ * Formats the full isolated shareable competition URL for display and copying.
+ */
+export function buildCompetitionShareUrl(slug: string): string {
+  const origin =
+    typeof window !== 'undefined' && window.location?.origin
+      ? window.location.origin
+      : '';
+  const encoded = encodeURIComponent(slug);
+  return `${origin}/competitions/${encoded}#competition/${encoded}`;
+}
+
+export const COMPETITION_PREVIEW_SITE_NAME =
+  'أسرة القديس اغسطينوس للشباب الجامعي و الخريجين';
+
+/**
+ * Formats the page preview link text (HTML <title>, og:title, twitter:title) consistently:
+ * e.g. "مسابقة انجيل متى الجزء (3) - أسرة القديس اغسطينوس للشباب الجامعي و الخريجين"
+ */
+export function formatCompetitionPreviewTitle(params: {
+  title?: string;
+  seriesTitle?: string;
+  partNumber?: number;
+}): string {
+  const cleanTitle = String(params.title || '').replace(/\s+/g, ' ').trim();
+  const cleanSeries = String(params.seriesTitle || '').replace(/\s+/g, ' ').trim();
+  const partNum =
+    typeof params.partNumber === 'number' && Number.isFinite(params.partNumber) && params.partNumber > 0
+      ? Math.round(params.partNumber)
+      : null;
+
+  let base = cleanTitle || cleanSeries || 'مسابقة';
+
+  if (cleanTitle && cleanSeries) {
+    const normTitle = normalizeArabicForSlugLookup(cleanTitle);
+    const normSeries = normalizeArabicForSlugLookup(cleanSeries);
+    if (normSeries && !normTitle.includes(normSeries)) {
+      base = `${cleanSeries} — ${cleanTitle}`;
+    }
+  }
+
+  if (partNum !== null) {
+    const normBase = normalizeArabicForSlugLookup(base);
+    const hasPartWord =
+      normBase.includes('الجزء') ||
+      new RegExp(`(?:^|\\s)ج\\s*${partNum}(?:$|\\s)`).test(normBase) ||
+      new RegExp(`\\(\\s*${partNum}\\s*\\)`).test(normalizeSlugDigits(base));
+    if (!hasPartWord) {
+      base = `${base} الجزء (${partNum})`;
+    }
+  }
+
+  const trimmedBase = base.trim();
+  const withPrefix = /^مسابقة(?:\s|$)/.test(trimmedBase)
+    ? trimmedBase
+    : `مسابقة ${trimmedBase}`;
+
+  return `${withPrefix} - ${COMPETITION_PREVIEW_SITE_NAME}`;
+}
+
+/**
+ * Copies text safely with a DOM textarea fallback when Clipboard API is blocked.
+ */
+export async function copyTextToClipboard(text: string): Promise<boolean> {
+  if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      // Fallback below
+    }
+  }
+  if (typeof document === 'undefined') return false;
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.setAttribute('readonly', '');
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand('copy');
+    document.body.removeChild(ta);
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
+export interface SavedCompetitionAccount {
+  fullName: string;
+  savedAt: string;
+}
+
+const SAVED_ACCOUNTS_KEY = 'st_aug_comp_saved_accounts_v1';
+
+function normalizeSavedAccountName(name: string): string {
+  return String(name ?? '')
+    .replace(/[\u200B-\u200F\u202A-\u202E\u2066-\u2069]/g, '')
+    .replace(/[\u064B-\u065F\u0670]/g, '')
+    .replace(/[أإآٱ]/g, 'ا')
+    .replace(/ة/g, 'ه')
+    .replace(/ى/g, 'ي')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
+}
+
+/**
+ * Returns recently signed-in or registered account names saved on this device.
+ * Never stores passwords or tokens.
+ */
+export function getSavedCompetitionAccounts(): SavedCompetitionAccount[] {
+  if (typeof window === 'undefined' || !window.localStorage) return [];
+  try {
+    const raw = window.localStorage.getItem(SAVED_ACCOUNTS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter((item): item is SavedCompetitionAccount => Boolean(item?.fullName && typeof item.fullName === 'string'))
+      .slice(0, 5);
+  } catch {
+    return [];
+  }
+}
+
+export function saveCompetitionAccount(fullName: string): SavedCompetitionAccount[] {
+  const clean = String(fullName ?? '').replace(/\s+/g, ' ').trim();
+  if (!clean || typeof window === 'undefined' || !window.localStorage) {
+    return getSavedCompetitionAccounts();
+  }
+  const key = normalizeSavedAccountName(clean);
+  const existing = getSavedCompetitionAccounts().filter(
+    (item) => normalizeSavedAccountName(item.fullName) !== key
+  );
+  const next: SavedCompetitionAccount[] = [
+    { fullName: clean, savedAt: new Date().toISOString() },
+    ...existing,
+  ].slice(0, 5);
+  try {
+    window.localStorage.setItem(SAVED_ACCOUNTS_KEY, JSON.stringify(next));
+  } catch {
+    // ignore storage quota errors
+  }
+  return next;
+}
+
+export function removeSavedCompetitionAccount(fullName: string): SavedCompetitionAccount[] {
+  const key = normalizeSavedAccountName(fullName);
+  const next = getSavedCompetitionAccounts().filter(
+    (item) => normalizeSavedAccountName(item.fullName) !== key
+  );
+  if (typeof window !== 'undefined' && window.localStorage) {
+    try {
+      window.localStorage.setItem(SAVED_ACCOUNTS_KEY, JSON.stringify(next));
+    } catch {
+      // ignore
+    }
+  }
+  return next;
+}

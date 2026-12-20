@@ -422,7 +422,9 @@ export const AppShell: React.FC<AppShellProps> = ({ children }) => {
             </div>
           </div>
 
-          <LiveEgyptClock todayUTC={todayUTC} />
+          <div className="flex items-center gap-2 sm:gap-3 shrink-0">
+            <LiveEgyptClock todayUTC={todayUTC} />
+          </div>
         </header>
 
         {/* Printable Report Header (hidden on screen, visible on print) */}

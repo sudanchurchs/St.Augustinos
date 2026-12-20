@@ -1,7 +1,13 @@
-import React, { Suspense, lazy } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useState } from 'react';
 import { AppShell } from './components/AppShell';
 import { LoginScreen } from './components/LoginScreen';
 import { AppProvider, useApp } from './context/AppContext';
+
+const CompetitionsPortal = lazy(() =>
+  import('./components/competitions/CompetitionsPortal').then((m) => ({
+    default: m.CompetitionsPortal,
+  }))
+);
 
 const AbsenceTrackingView = lazy(() =>
   import('./components/AbsenceTrackingView').then((m) => ({ default: m.AbsenceTrackingView }))
@@ -37,6 +43,32 @@ const VisitationView = lazy(() =>
   import('./components/VisitationView').then((m) => ({ default: m.VisitationView }))
 );
 
+function isCompetitionsPath(pathname: string): boolean {
+  return pathname === '/competitions' || pathname.startsWith('/competitions/');
+}
+
+function isIsolatedCompetitionHash(hash: string): boolean {
+  return /^#competition(?:s)?(?:\/|$)/i.test(hash.trim());
+}
+
+function parseIsolatedCompetitionSubPath(hash: string): string {
+  const cleaned = hash
+    .trim()
+    .replace(/^#competition(?:s)?/i, '')
+    .replace(/^\/+|\/+$/g, '');
+  if (!cleaned) return '/competitions';
+  return `/competitions/${cleaned}`;
+}
+
+function toIsolatedCompetitionHash(to: string): string {
+  const clean = to.replace(/\/+$/, '') || '/competitions';
+  if (clean === '/competitions') return '#competition';
+  if (clean.startsWith('/competitions/')) {
+    return `#competition/${clean.slice('/competitions/'.length)}`;
+  }
+  return '#competition';
+}
+
 const ViewLoadingFallback: React.FC = () => (
   <div
     role="status"
@@ -47,11 +79,15 @@ const ViewLoadingFallback: React.FC = () => (
   </div>
 );
 
-const MainRouter: React.FC = () => {
+interface MainRouterProps {
+  onOpenCompetitions: () => void;
+}
+
+const MainRouter: React.FC<MainRouterProps> = ({ onOpenCompetitions }) => {
   const { currentUser, activeTab, allowedTabs } = useApp();
 
   if (!currentUser) {
-    return <LoginScreen />;
+    return <LoginScreen onOpenCompetitions={onOpenCompetitions} />;
   }
 
   if (allowedTabs.length === 0) {
@@ -120,10 +156,80 @@ const MainRouter: React.FC = () => {
   );
 };
 
+const RootApp: React.FC = () => {
+  const { theme, toggleTheme } = useApp();
+  const [locationState, setLocationState] = useState<{ pathname: string; hash: string }>(() => ({
+    pathname: typeof window !== 'undefined' ? window.location.pathname : '/',
+    hash: typeof window !== 'undefined' ? window.location.hash : '',
+  }));
+
+  useEffect(() => {
+    const syncLocation = () => {
+      setLocationState({
+        pathname: window.location.pathname,
+        hash: window.location.hash,
+      });
+    };
+    window.addEventListener('popstate', syncLocation);
+    window.addEventListener('hashchange', syncLocation);
+    return () => {
+      window.removeEventListener('popstate', syncLocation);
+      window.removeEventListener('hashchange', syncLocation);
+    };
+  }, []);
+
+  const isolatedMode = isIsolatedCompetitionHash(locationState.hash);
+
+  const navigate = useCallback(
+    (to: string) => {
+      if (typeof window === 'undefined') return;
+
+      if (isolatedMode) {
+        const nextHash = toIsolatedCompetitionHash(to);
+        const targetUrl = `${window.location.pathname}${window.location.search}${nextHash}`;
+        if (window.location.hash !== nextHash) {
+          window.history.pushState({}, '', targetUrl);
+        }
+        setLocationState({ pathname: window.location.pathname, hash: nextHash });
+        window.scrollTo({ top: 0 });
+        return;
+      }
+
+      if (window.location.pathname !== to || window.location.hash) {
+        window.history.pushState({}, '', to);
+      }
+      setLocationState({ pathname: to, hash: '' });
+      window.scrollTo({ top: 0 });
+    },
+    [isolatedMode]
+  );
+
+  if (isolatedMode || isCompetitionsPath(locationState.pathname)) {
+    const effectivePathname = isolatedMode
+      ? parseIsolatedCompetitionSubPath(locationState.hash)
+      : locationState.pathname;
+
+    return (
+      <Suspense fallback={<div className="min-h-[100dvh] bg-[#FCF9F2] dark:bg-slate-950 flex items-center justify-center p-6"><ViewLoadingFallback /></div>}>
+        <CompetitionsPortal
+          pathname={effectivePathname}
+          isolatedMode={isolatedMode}
+          onNavigate={navigate}
+          onBackHome={() => navigate(isolatedMode ? '/competitions' : '/')}
+          theme={theme}
+          toggleTheme={toggleTheme}
+        />
+      </Suspense>
+    );
+  }
+
+  return <MainRouter onOpenCompetitions={() => navigate('/competitions')} />;
+};
+
 export default function App() {
   return (
     <AppProvider>
-      <MainRouter />
+      <RootApp />
     </AppProvider>
   );
 }

@@ -8,16 +8,23 @@ import {
   Moon,
   Phone,
   Sun,
+  Trophy,
   User,
   UserPlus,
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import { FAMILY_BRAND_NAME, FAMILY_LOGO_PATH, FAMILY_SHORT_NAME } from '../data/seedData';
 import type { Gender } from '../types/app';
+import { competitionsApi } from '../utils/competitionsApi';
+import { CompetitionsGateModal } from './competitions/CompetitionsGate';
 
 type AuthMode = 'login' | 'register';
 
-export const LoginScreen: React.FC = () => {
+interface LoginScreenProps {
+  onOpenCompetitions?: () => void;
+}
+
+export const LoginScreen: React.FC<LoginScreenProps> = ({ onOpenCompetitions }) => {
   const { login, registerServant, theme, toggleTheme } = useApp();
 
   const [mode, setMode] = useState<AuthMode>('login');
@@ -37,6 +44,19 @@ export const LoginScreen: React.FC = () => {
   const [showRegPassword, setShowRegPassword] = useState(false);
   const [regError, setRegError] = useState('');
   const [registeredSuccessName, setRegisteredSuccessName] = useState<string | null>(null);
+  const [compGateOpen, setCompGateOpen] = useState(false);
+  const [checkingCompGate, setCheckingCompGate] = useState(false);
+
+  const handleOpenCompetitionsClick = async () => {
+    if (!onOpenCompetitions || checkingCompGate) return;
+    setCheckingCompGate(true);
+    try {
+      await competitionsApi.lockGate().catch(() => {});
+    } finally {
+      setCheckingCompGate(false);
+      setCompGateOpen(true);
+    }
+  };
 
   const switchMode = (next: AuthMode) => {
     setMode(next);
@@ -110,18 +130,32 @@ export const LoginScreen: React.FC = () => {
           </span>
         </div>
 
-        <button
-          type="button"
-          onClick={toggleTheme}
-          aria-label={theme === 'light' ? 'الوضع الليلي' : 'الوضع النهاري'}
-          className="inline-flex items-center justify-center p-2 rounded-lg border border-amber-200 dark:border-slate-700 text-[#0E2A47] dark:text-amber-200 hover:bg-amber-50 dark:hover:bg-slate-800 transition-colors cursor-pointer"
-        >
-          {theme === 'light' ? (
-            <Moon className="w-4 h-4" aria-hidden="true" />
-          ) : (
-            <Sun className="w-4 h-4" aria-hidden="true" />
+        <div className="flex items-center gap-2 shrink-0">
+          {onOpenCompetitions && (
+            <button
+              type="button"
+              onClick={handleOpenCompetitionsClick}
+              disabled={checkingCompGate}
+              data-testid="login-header-competitions-btn"
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-gradient-to-l from-[#C99B3B] to-[#D9AE4E] hover:brightness-105 text-[#0E2A47] text-xs font-bold shadow-sm transition-all cursor-pointer whitespace-nowrap disabled:opacity-70"
+            >
+              <Trophy className="w-4 h-4 shrink-0" aria-hidden="true" />
+              <span>المسابقات</span>
+            </button>
           )}
-        </button>
+          <button
+            type="button"
+            onClick={toggleTheme}
+            aria-label={theme === 'light' ? 'الوضع الليلي' : 'الوضع النهاري'}
+            className="inline-flex items-center justify-center p-2 rounded-lg border border-amber-200 dark:border-slate-700 text-[#0E2A47] dark:text-amber-200 hover:bg-amber-50 dark:hover:bg-slate-800 transition-colors cursor-pointer"
+          >
+            {theme === 'light' ? (
+              <Moon className="w-4 h-4" aria-hidden="true" />
+            ) : (
+              <Sun className="w-4 h-4" aria-hidden="true" />
+            )}
+          </button>
+        </div>
       </header>
 
       {/* Unified Split-Screen Layout (side-by-side on md+, stacked neatly on small phones) */}
@@ -462,9 +496,21 @@ export const LoginScreen: React.FC = () => {
                   </form>
                 </div>
               ))}
+
           </div>
         </section>
       </main>
+
+      {onOpenCompetitions && (
+        <CompetitionsGateModal
+          open={compGateOpen}
+          onClose={() => setCompGateOpen(false)}
+          onUnlocked={() => {
+            setCompGateOpen(false);
+            onOpenCompetitions();
+          }}
+        />
+      )}
     </div>
   );
 };

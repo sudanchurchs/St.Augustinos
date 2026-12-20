@@ -1,0 +1,648 @@
+import type {
+  AuditLogEntry,
+  CompetitionAttempt,
+  CompetitionPart,
+  CompetitionQuestion,
+  CompetitionSeries,
+  CompetitionsSettings,
+  CompetitionUserPublic,
+  ImportBatchRecord,
+  PublicCompetitionQuestion,
+  PublicCompetitionSummary,
+  PublishValidationIssue,
+  SmartImportExtractionResult,
+  ExtractedQuestionDraft,
+  SubmittedAnswerValue,
+  SupportTicket,
+  SupportTicketStatus,
+  SupportTicketType,
+} from '../types/competitions';
+
+// In-memory Bearer & gate tokens fallback (never stored in localStorage or sessionStorage)
+let inMemoryBearerToken: string | null = null;
+let inMemoryGateToken: string | null = null;
+
+export function setCompetitionsAuthToken(token: string | null): void {
+  inMemoryBearerToken = token || null;
+}
+
+export function setCompetitionsGateToken(token: string | null): void {
+  inMemoryGateToken = token || null;
+}
+
+export class CompetitionsApiError extends Error {
+  status: number;
+  gateLocked?: boolean;
+  issues?: PublishValidationIssue[];
+  requiresConfirmation?: boolean;
+  answerChanged?: boolean;
+  affectedAttemptsCount?: number;
+
+  constructor(
+    message: string,
+    status: number,
+    extra?: {
+      gateLocked?: boolean;
+      issues?: PublishValidationIssue[];
+      requiresConfirmation?: boolean;
+      answerChanged?: boolean;
+      affectedAttemptsCount?: number;
+    }
+  ) {
+    super(message);
+    this.status = status;
+    this.gateLocked = extra?.gateLocked;
+    this.issues = extra?.issues;
+    this.requiresConfirmation = extra?.requiresConfirmation;
+    this.answerChanged = extra?.answerChanged;
+    this.affectedAttemptsCount = extra?.affectedAttemptsCount;
+  }
+}
+
+async function apiRequest<T>(path: string, options: RequestInit = {}): Promise<T> {
+  const headers: Record<string, string> = {
+    'X-Requested-With': 'StAugustinosCompetitions',
+    ...(options.headers as Record<string, string> | undefined),
+  };
+  if (options.body && !headers['Content-Type']) {
+    headers['Content-Type'] = 'application/json';
+  }
+  if (inMemoryBearerToken) {
+    headers['Authorization'] = `Bearer ${inMemoryBearerToken}`;
+  }
+  if (inMemoryGateToken) {
+    headers['X-Competitions-Gate'] = inMemoryGateToken;
+  }
+
+  const res = await fetch(`/api/competitions${path}`, {
+    ...options,
+    headers,
+    credentials: 'include',
+    cache: 'no-store',
+  });
+
+  const data = await res.json().catch(() => ({ ok: false, error: 'تعذر قراءة استجابة الخادم' }));
+  if (!res.ok || data?.ok === false) {
+    throw new CompetitionsApiError(
+      data?.error || 'حدث خطأ غير متوقع، يرجى المحاولة مرة أخرى.',
+      res.status,
+      {
+        gateLocked: Boolean(data?.gateLocked),
+        issues: data?.issues,
+        requiresConfirmation: data?.requiresConfirmation,
+        answerChanged: data?.answerChanged,
+        affectedAttemptsCount: data?.affectedAttemptsCount,
+      }
+    );
+  }
+  return data as T;
+}
+
+export interface CompetitionMetaResponse {
+  ok: true;
+  adminConfigured: boolean;
+  envAdminActive: boolean;
+  supportWhatsAppNumber: string;
+  supportWelcomeText: string;
+}
+
+export interface PublicSeriesPayload extends CompetitionSeries {
+  competitions: PublicCompetitionSummary[];
+}
+
+export interface AdminCompetitionItem extends CompetitionPart {
+  seriesTitle: string;
+  questionCount: number;
+  totalPoints: number;
+  attemptCount: number;
+}
+
+export interface AdminSeriesItem extends CompetitionSeries {
+  competitionCount: number;
+}
+
+export interface MyAttemptSummary {
+  id: string;
+  competitionId: string;
+  competitionSlug: string;
+  competitionTitle: string;
+  seriesId: string;
+  seriesTitle: string;
+  score: number;
+  totalPoints: number;
+  percentage: number;
+  exactPercentage?: number;
+  stars?: number;
+  correctCount: number;
+  wrongCount: number;
+  unansweredCount: number;
+  startedAt: string;
+  submittedAt: string | null;
+  durationSeconds: number | null;
+  source: 'website' | 'google_forms';
+  status: 'in_progress' | 'completed' | 'imported' | 'recalculated';
+  showCorrectAnswersAfterSubmit: boolean;
+}
+
+export const competitionsApi = {
+  getGateStatus: () => apiRequest<{ ok: true; unlocked: boolean }>('/gate/status'),
+
+  verifyGate: async (password: string) => {
+    const res = await apiRequest<{ ok: true; unlocked: boolean; gateToken: string }>(
+      '/gate/verify',
+      { method: 'POST', body: JSON.stringify({ password }) }
+    );
+    setCompetitionsGateToken(res.gateToken);
+    return res;
+  },
+
+  lockGate: async () => {
+    const res = await apiRequest<{ ok: true; unlocked: false }>('/gate/lock', {
+      method: 'POST',
+    });
+    setCompetitionsGateToken(null);
+    return res;
+  },
+
+  getVersion: () =>
+    apiRequest<{ ok: true; version: number; updatedAt: string }>('/version'),
+
+  getMeta: () => apiRequest<CompetitionMetaResponse>('/meta'),
+
+  setupAdmin: async (payload: {
+    fullName: string;
+    phone: string;
+    password: string;
+    confirmPassword: string;
+  }) => {
+    const res = await apiRequest<{ ok: true; token: string; user: CompetitionUserPublic }>(
+      '/auth/setup-admin',
+      { method: 'POST', body: JSON.stringify(payload) }
+    );
+    setCompetitionsAuthToken(res.token);
+    return res;
+  },
+
+  register: async (payload: {
+    fullName: string;
+    phone: string;
+    email?: string;
+    password: string;
+    confirmPassword: string;
+  }) => {
+    const res = await apiRequest<{ ok: true; token: string; user: CompetitionUserPublic }>(
+      '/auth/register',
+      { method: 'POST', body: JSON.stringify(payload) }
+    );
+    setCompetitionsAuthToken(res.token);
+    return res;
+  },
+
+  login: async (payload: { fullName: string; password: string }) => {
+    const res = await apiRequest<{ ok: true; token: string; user: CompetitionUserPublic }>(
+      '/auth/login',
+      { method: 'POST', body: JSON.stringify(payload) }
+    );
+    setCompetitionsAuthToken(res.token);
+    return res;
+  },
+
+  logout: async () => {
+    const res = await apiRequest<{ ok: true }>('/auth/logout', { method: 'POST' });
+    setCompetitionsAuthToken(null);
+    return res;
+  },
+
+  me: () => apiRequest<{ ok: true; user: CompetitionUserPublic | null }>('/auth/me'),
+
+  changePassword: (payload: {
+    currentPassword: string;
+    newPassword: string;
+    confirmPassword: string;
+  }) =>
+    apiRequest<{ ok: true }>('/auth/change-password', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  submitSupport: (payload: {
+    fullName: string;
+    phone: string;
+    type: SupportTicketType;
+    message: string;
+  }) =>
+    apiRequest<{ ok: true; ticket: SupportTicket }>('/support', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  getPublicList: () => apiRequest<{ ok: true; series: PublicSeriesPayload[] }>('/public'),
+
+  getBySlug: (slug: string) =>
+    apiRequest<{
+      ok: true;
+      competition: PublicCompetitionSummary;
+      attempts: Array<{
+        id: string;
+        status: string;
+        score: number;
+        totalPoints: number;
+        percentage: number;
+        exactPercentage: number;
+        stars: number;
+        submittedAt: string | null;
+        startedAt: string;
+      }>;
+      requiresAuth: boolean;
+    }>(`/by-slug/${encodeURIComponent(slug)}`),
+
+  startAttempt: (competitionId: string) =>
+    apiRequest<{
+      ok: true;
+      attempt: {
+        id: string;
+        competitionId: string;
+        startedAt: string;
+        draftAnswers: Record<string, SubmittedAnswerValue>;
+        status: string;
+        timerMinutes: number | null;
+        lastSavedAt: string;
+      };
+      competition: {
+        id: string;
+        title: string;
+        slug: string;
+        description: string;
+        timerMinutes: number | null;
+        showCorrectAnswersAfterSubmit: boolean;
+      };
+      questions: PublicCompetitionQuestion[];
+    }>(`/${encodeURIComponent(competitionId)}/attempts/start`, { method: 'POST' }),
+
+  saveDraft: (attemptId: string, draftAnswers: Record<string, SubmittedAnswerValue>) =>
+    apiRequest<{ ok: true; lastSavedAt: string }>(
+      `/attempts/${encodeURIComponent(attemptId)}/draft`,
+      { method: 'PUT', body: JSON.stringify({ draftAnswers }) }
+    ),
+
+  submitAttempt: (
+    attemptId: string,
+    answers: Record<string, SubmittedAnswerValue>,
+    submissionToken: string
+  ) =>
+    apiRequest<{
+      ok: true;
+      alreadySubmitted: boolean;
+      attempt: CompetitionAttempt;
+      showCorrectAnswersAfterSubmit: boolean;
+    }>(`/attempts/${encodeURIComponent(attemptId)}/submit`, {
+      method: 'POST',
+      body: JSON.stringify({ answers, submissionToken }),
+    }),
+
+  getMyAttempts: () => apiRequest<{ ok: true; attempts: MyAttemptSummary[] }>('/my-attempts'),
+
+  getAttemptDetail: (attemptId: string) =>
+    apiRequest<{
+      ok: true;
+      attempt: CompetitionAttempt;
+      competitionSlug: string;
+      showCorrectAnswersAfterSubmit: boolean;
+    }>(`/attempts/${encodeURIComponent(attemptId)}`),
+
+  // ---- Admin APIs ----
+  adminOverview: () =>
+    apiRequest<{
+      ok: true;
+      stats: {
+        seriesCount: number;
+        competitionsCount: number;
+        publishedCount: number;
+        draftCount: number;
+        unpublishedCount: number;
+        archivedCount: number;
+        participantsCount: number;
+        attemptsCount: number;
+        openTicketsCount: number;
+        avgStars: number;
+      };
+    }>('/admin/overview'),
+
+  adminListSeries: () => apiRequest<{ ok: true; series: AdminSeriesItem[] }>('/admin/series'),
+  adminCreateSeries: (payload: { title: string; description: string; sortOrder?: number }) =>
+    apiRequest<{ ok: true; series: CompetitionSeries }>('/admin/series', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  adminUpdateSeries: (
+    id: string,
+    payload: Partial<{ title: string; description: string; sortOrder: number; status: 'active' | 'archived' }>
+  ) =>
+    apiRequest<{ ok: true; series: CompetitionSeries }>(`/admin/series/${encodeURIComponent(id)}`, {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+  adminDeleteSeries: (id: string) =>
+    apiRequest<{ ok: true }>(`/admin/series/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+
+  adminListCompetitions: () =>
+    apiRequest<{ ok: true; competitions: AdminCompetitionItem[] }>('/admin/competitions'),
+  adminUploadCover: (payload: { dataUrl: string; competitionHint?: string }) =>
+    apiRequest<{ ok: true; coverImageUrl: string; mimeType: string }>('/admin/covers/upload', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  adminCreateCompetition: (payload: {
+    seriesId: string;
+    title: string;
+    description: string;
+    partNumber: number;
+    slug: string;
+    coverImageUrl?: string;
+    maxAttempts: number;
+    showCorrectAnswersAfterSubmit: boolean;
+    timerMinutes: number | null;
+  }) =>
+    apiRequest<{ ok: true; competition: CompetitionPart }>('/admin/competitions', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  adminUpdateCompetition: (
+    id: string,
+    payload: Partial<{
+      seriesId: string;
+      title: string;
+      description: string;
+      partNumber: number;
+      slug: string;
+      coverImageUrl: string;
+      maxAttempts: number;
+      showCorrectAnswersAfterSubmit: boolean;
+      timerMinutes: number | null;
+    }>
+  ) =>
+    apiRequest<{ ok: true; competition: CompetitionPart }>(
+      `/admin/competitions/${encodeURIComponent(id)}`,
+      { method: 'PUT', body: JSON.stringify(payload) }
+    ),
+  adminDuplicateCompetition: (id: string) =>
+    apiRequest<{ ok: true; competition: CompetitionPart }>(
+      `/admin/competitions/${encodeURIComponent(id)}/duplicate`,
+      { method: 'POST' }
+    ),
+  adminPublishCompetition: (id: string) =>
+    apiRequest<{ ok: true; competition: CompetitionPart }>(
+      `/admin/competitions/${encodeURIComponent(id)}/publish`,
+      { method: 'POST' }
+    ),
+  adminUnpublishCompetition: (id: string) =>
+    apiRequest<{ ok: true; competition: CompetitionPart }>(
+      `/admin/competitions/${encodeURIComponent(id)}/unpublish`,
+      { method: 'POST' }
+    ),
+  adminArchiveCompetition: (id: string) =>
+    apiRequest<{ ok: true; competition: CompetitionPart }>(
+      `/admin/competitions/${encodeURIComponent(id)}/archive`,
+      { method: 'POST' }
+    ),
+  adminPreviewCompetition: (id: string) =>
+    apiRequest<{
+      ok: true;
+      competition: CompetitionPart & { seriesTitle: string; totalPoints: number };
+      questions: PublicCompetitionQuestion[];
+    }>(`/admin/competitions/${encodeURIComponent(id)}/preview`),
+  adminDeleteCompetition: (id: string) =>
+    apiRequest<{ ok: true }>(`/admin/competitions/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+
+  adminListQuestions: (competitionId: string) =>
+    apiRequest<{
+      ok: true;
+      competition: CompetitionPart;
+      questions: CompetitionQuestion[];
+      attemptCount: number;
+    }>(`/admin/competitions/${encodeURIComponent(competitionId)}/questions`),
+  adminCreateQuestion: (competitionId: string, payload: Record<string, unknown>) =>
+    apiRequest<{ ok: true; question: CompetitionQuestion }>(
+      `/admin/competitions/${encodeURIComponent(competitionId)}/questions`,
+      { method: 'POST', body: JSON.stringify(payload) }
+    ),
+  adminUpdateQuestion: (id: string, payload: Record<string, unknown>) =>
+    apiRequest<{ ok: true; question: CompetitionQuestion; recalculatedCount: number }>(
+      `/admin/questions/${encodeURIComponent(id)}`,
+      { method: 'PUT', body: JSON.stringify(payload) }
+    ),
+  adminDeleteQuestion: (id: string, opts?: { confirm?: boolean; recalculate?: boolean }) => {
+    const qs = new URLSearchParams();
+    if (opts?.confirm) qs.set('confirm', 'true');
+    if (opts?.recalculate) qs.set('recalculate', 'true');
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return apiRequest<{ ok: true; recalculatedCount: number }>(
+      `/admin/questions/${encodeURIComponent(id)}${suffix}`,
+      { method: 'DELETE' }
+    );
+  },
+  adminDuplicateQuestion: (id: string) =>
+    apiRequest<{ ok: true; question: CompetitionQuestion }>(
+      `/admin/questions/${encodeURIComponent(id)}/duplicate`,
+      { method: 'POST' }
+    ),
+  adminReorderQuestions: (competitionId: string, orderedIds: string[]) =>
+    apiRequest<{ ok: true; questions: CompetitionQuestion[] }>(
+      `/admin/competitions/${encodeURIComponent(competitionId)}/questions/reorder`,
+      { method: 'POST', body: JSON.stringify({ orderedIds }) }
+    ),
+
+  adminListAttempts: (params: Record<string, string>) => {
+    const qs = new URLSearchParams(
+      Object.entries(params).filter(([, v]) => v !== '' && v !== undefined)
+    ).toString();
+    return apiRequest<{ ok: true; attempts: CompetitionAttempt[] }>(
+      `/admin/attempts${qs ? `?${qs}` : ''}`
+    );
+  },
+  adminDeleteAttempt: (id: string, reason: string) =>
+    apiRequest<{ ok: true }>(`/admin/attempts/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+      body: JSON.stringify({ reason }),
+    }),
+
+  adminListUsers: (search = '') =>
+    apiRequest<{ ok: true; users: CompetitionUserPublic[] }>(
+      `/admin/users${search ? `?search=${encodeURIComponent(search)}` : ''}`
+    ),
+  adminCreateUser: (payload: {
+    fullName: string;
+    phone?: string;
+    role: 'admin' | 'participant';
+    password: string;
+    confirmPassword: string;
+  }) =>
+    apiRequest<{ ok: true; user: CompetitionUserPublic }>('/admin/users', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  adminUpdateUserRole: (id: string, role: 'admin' | 'participant') =>
+    apiRequest<{ ok: true; user: CompetitionUserPublic }>(
+      `/admin/users/${encodeURIComponent(id)}/role`,
+      { method: 'PATCH', body: JSON.stringify({ role }) }
+    ),
+  adminResetUserPassword: (id: string, newPassword: string) =>
+    apiRequest<{ ok: true }>(`/admin/users/${encodeURIComponent(id)}/reset-password`, {
+      method: 'POST',
+      body: JSON.stringify({ newPassword }),
+    }),
+  adminToggleUserActive: (id: string) =>
+    apiRequest<{ ok: true; user: CompetitionUserPublic }>(
+      `/admin/users/${encodeURIComponent(id)}/toggle-active`,
+      { method: 'PATCH' }
+    ),
+
+  adminListSupport: () => apiRequest<{ ok: true; tickets: SupportTicket[] }>('/admin/support'),
+  adminUpdateSupport: (id: string, payload: { status?: SupportTicketStatus; adminNote?: string }) =>
+    apiRequest<{ ok: true; ticket: SupportTicket }>(`/admin/support/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+
+  adminGetSettings: () => apiRequest<{ ok: true; settings: CompetitionsSettings }>('/admin/settings'),
+  adminUpdateSettings: (payload: CompetitionsSettings) =>
+    apiRequest<{ ok: true; settings: CompetitionsSettings }>('/admin/settings', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+
+  adminListAuditLogs: () => apiRequest<{ ok: true; logs: AuditLogEntry[] }>('/admin/audit-logs'),
+  adminListImports: () => apiRequest<{ ok: true; imports: ImportBatchRecord[] }>('/admin/imports'),
+
+  adminImportQuestions: (payload: {
+    competitionId: string;
+    fileName: string;
+    rows: Array<Record<string, unknown>>;
+  }) =>
+    apiRequest<{
+      ok: true;
+      batch: ImportBatchRecord;
+      successCount: number;
+      errors: Array<{ rowNumber: number; error: string }>;
+    }>('/admin/imports/questions', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  adminImportGoogleForms: (payload: {
+    fileName: string;
+    mode: 'existing' | 'new_archived';
+    competitionId?: string;
+    seriesId?: string;
+    newCompetitionTitle?: string;
+    defaultTotalPoints: number;
+    rows: Array<{
+      fullName: string;
+      phone: string;
+      score: string;
+      timestamp?: string;
+      answers?: Array<{ label: string; value: string }>;
+    }>;
+  }) =>
+    apiRequest<{
+      ok: true;
+      batch: ImportBatchRecord;
+      competition: CompetitionPart;
+      successCount: number;
+      skippedCount: number;
+      failedCount: number;
+      issues: string[];
+    }>('/admin/imports/google-forms', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  adminExtractGoogleFormUrl: (url: string) =>
+    apiRequest<{ ok: true; result: SmartImportExtractionResult }>(
+      '/admin/imports/google-form-url',
+      { method: 'POST', body: JSON.stringify({ url }) }
+    ),
+
+  adminExtractPdf: (payload: { fileName: string; dataBase64: string; hint?: string }) =>
+    apiRequest<{ ok: true; result: SmartImportExtractionResult }>(
+      '/admin/imports/extract-pdf',
+      { method: 'POST', body: JSON.stringify(payload) }
+    ),
+
+  adminExtractImages: (payload: {
+    images: Array<{ dataBase64: string; mimeType?: string; name?: string }>;
+    hint?: string;
+  }) =>
+    apiRequest<{ ok: true; result: SmartImportExtractionResult }>(
+      '/admin/imports/extract-images',
+      { method: 'POST', body: JSON.stringify(payload) }
+    ),
+
+  adminSmartSave: (payload: {
+    sourceType: 'google_forms_url' | 'pdf_ai' | 'camera_ai';
+    sourceLabel: string;
+    mode: 'new' | 'existing';
+    competitionId?: string;
+    replaceExistingQuestions?: boolean;
+    seriesId?: string;
+    newSeriesTitle?: string;
+    newCompetitionTitle?: string;
+    newCompetitionDescription?: string;
+    partNumber?: number;
+    slug?: string;
+    coverImageUrl?: string;
+    maxAttempts?: number;
+    timerMinutes?: number | null;
+    showCorrectAnswersAfterSubmit?: boolean;
+    publishImmediately?: boolean;
+    questions: ExtractedQuestionDraft[];
+  }) =>
+    apiRequest<{
+      ok: true;
+      batch: ImportBatchRecord;
+      competition: CompetitionPart;
+      savedCount: number;
+      published: boolean;
+      publishIssues: PublishValidationIssue[];
+    }>('/admin/imports/smart-save', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  /**
+   * Secure file download helper that passes Authorization Bearer token when needed.
+   */
+  downloadAdminFile: async (path: string, fallbackFileName: string) => {
+    const headers: Record<string, string> = {
+      'X-Requested-With': 'StAugustinosCompetitions',
+    };
+    if (inMemoryBearerToken) {
+      headers['Authorization'] = `Bearer ${inMemoryBearerToken}`;
+    }
+    if (inMemoryGateToken) {
+      headers['X-Competitions-Gate'] = inMemoryGateToken;
+    }
+    const res = await fetch(`/api/competitions${path}`, {
+      headers,
+      credentials: 'include',
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({ error: 'تعذر تحميل الملف.' }));
+      throw new CompetitionsApiError(err.error || 'تعذر تحميل الملف.', res.status, {
+        gateLocked: Boolean(err?.gateLocked),
+      });
+    }
+    const blob = await res.blob();
+    const disposition = res.headers.get('Content-Disposition') || '';
+    const match = disposition.match(/filename="([^"]+)"/);
+    const filename = match?.[1] || fallbackFileName;
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  },
+};
