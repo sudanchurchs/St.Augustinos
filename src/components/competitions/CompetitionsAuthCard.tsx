@@ -131,20 +131,17 @@ export const CompetitionsAuthCard: React.FC<CompetitionsAuthCardProps> = ({
     <div className="w-full max-w-md mx-auto bg-white dark:bg-slate-900 border border-amber-200/80 dark:border-slate-800 rounded-2xl shadow-lg p-4 sm:p-6 space-y-4 sm:space-y-5">
       <div className="flex items-start justify-between gap-3">
         <div className="min-w-0">
-          <h2 className="text-base sm:text-lg font-bold text-[#0E2A47] dark:text-slate-100 leading-snug">
-            {heading ||
-              (mode === 'login'
-                ? 'تسجيل دخول المسابقات'
-                : mode === 'register'
-                ? 'إنشاء حساب مشارك جديد'
-                : 'تفعيل حساب الأدمن الرئيسي (للمرة الأولى)')}
-          </h2>
-          <p className="text-xs text-slate-500 dark:text-slate-400 mt-1 leading-relaxed">
+          {(heading || mode === 'setup_admin') && (
+            <h2 className="text-base sm:text-lg font-bold text-[#0E2A47] dark:text-slate-100 leading-snug mb-1">
+              {heading || 'تفعيل حساب الأدمن الرئيسي (للمرة الأولى)'}
+            </h2>
+          )}
+          <p className="text-sm font-semibold text-[#0E2A47] dark:text-slate-200 leading-relaxed">
             {mode === 'login'
-              ? 'أدخل الاسم الثلاثي (أو اسم الأدمن) وكلمة المرور للوصول إلى المسابقات وحسابك'
+              ? 'ادخل الاسم الثلاثي و كلمة المرور'
               : mode === 'register'
-              ? 'سجّل الاسم الثلاثي ورقم التليفون وكلمة المرور وسيتم حفظ حسابك لتسهيل الدخول لاحقاً'
-              : 'إعداد حساب الأدمن الرئيسي (جرجس سمير) — يُعفى حساب الأدمن من شرط الاسم الثلاثي'}
+              ? 'ادخل الاسم الثلاثي ورقم التليفون وكلمة المرور'
+              : 'إعداد حساب الأدمن الرئيسي (جرجس سمير)'}
           </p>
         </div>
         {onClose && (
@@ -261,15 +258,7 @@ export const CompetitionsAuthCard: React.FC<CompetitionsAuthCardProps> = ({
       <form onSubmit={handleSubmit} method="post" autoComplete="on" className="space-y-3.5" noValidate>
         <div>
           <label htmlFor="comp-auth-name" className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">
-            {mode === 'setup_admin' ? (
-              <>
-                اسم الأدمن <span className="font-normal text-slate-400">(يُعفى من شرط الاسم الثلاثي)</span>
-              </>
-            ) : mode === 'login' ? (
-              'الاسم الثلاثي أو اسم الأدمن'
-            ) : (
-              'الاسم الثلاثي'
-            )}
+            {mode === 'setup_admin' ? 'اسم الأدمن' : 'الاسم الثلاثي'}
           </label>
           <div className="relative">
             <User className="w-4 h-4 text-slate-400 absolute top-1/2 -translate-y-1/2 start-3.5 pointer-events-none" aria-hidden="true" />
@@ -411,9 +400,9 @@ export const CompetitionsAuthCard: React.FC<CompetitionsAuthCardProps> = ({
           {submitting
             ? 'جاري التنفيذ...'
             : mode === 'login'
-            ? 'تسجيل الدخول'
+            ? 'دخول'
             : mode === 'register'
-            ? 'إنشاء الحساب والبدء'
+            ? 'إنشاء الحساب'
             : 'تفعيل حساب الأدمن الرئيسي'}
         </button>
 

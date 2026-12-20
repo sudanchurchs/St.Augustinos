@@ -10,7 +10,7 @@ import {
   Trophy,
   User,
 } from 'lucide-react';
-import { FAMILY_SHORT_NAME } from '../../data/seedData';
+import { FAMILY_BRAND_NAME } from '../../data/seedData';
 import type { CompetitionUserPublic } from '../../types/competitions';
 import {
   competitionsApi,
@@ -254,21 +254,20 @@ export const CompetitionsPortal: React.FC<CompetitionsPortalProps> = ({
             <button
               type="button"
               onClick={() => onNavigate('/competitions')}
-              className="flex items-center gap-2.5 min-w-0 cursor-pointer text-start"
+              className="flex items-center gap-2 sm:gap-2.5 min-w-0 cursor-pointer text-start"
             >
               <img
                 src={resolveCompetitionsLogoPath()}
-                alt={FAMILY_SHORT_NAME}
+                alt={FAMILY_BRAND_NAME}
                 referrerPolicy="no-referrer"
-                className="w-9 h-9 rounded-full object-cover border-2 border-[#C99B3B] bg-white shrink-0"
+                className="w-9 h-9 sm:w-10 sm:h-10 rounded-full object-cover border-2 border-[#C99B3B] bg-white shrink-0"
               />
-              <div className="min-w-0 hidden sm:block">
-                <span className="flex items-center gap-1 font-bold text-sm text-[#0E2A47] dark:text-amber-100 whitespace-nowrap">
-                  <Trophy className="w-3.5 h-3.5 text-[#C99B3B] shrink-0" aria-hidden="true" />
-                  <span>مسابقات أغسطينوس</span>
-                </span>
-                <span className="block text-[11px] text-slate-500 dark:text-slate-400 truncate">
-                  {FAMILY_SHORT_NAME}
+              <div className="min-w-0">
+                <span
+                  data-testid="competitions-brand-title"
+                  className="block font-bold text-xs sm:text-sm text-[#0E2A47] dark:text-amber-100 leading-snug line-clamp-2"
+                >
+                  {FAMILY_BRAND_NAME}
                 </span>
               </div>
             </button>
@@ -342,7 +341,7 @@ export const CompetitionsPortal: React.FC<CompetitionsPortalProps> = ({
                   <LogOut className="w-4 h-4" aria-hidden="true" />
                 </button>
               </div>
-            ) : (
+            ) : !(isolatedMode && route.view === 'hub' && !browseAsGuest) ? (
               <button
                 type="button"
                 onClick={() => openAuthModal('login')}
@@ -351,13 +350,13 @@ export const CompetitionsPortal: React.FC<CompetitionsPortalProps> = ({
               >
                 <LogIn className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
                 <span className="sm:hidden">دخول</span>
-                <span className="hidden sm:inline">دخول / تسجيل</span>
+                <span className="hidden sm:inline">دخول</span>
               </button>
-            )}
+            ) : null}
           </div>
         </div>
 
-        {/* Clean sub-navigation bar */}
+        {/* Clean single-tab navigation bar */}
         <nav
           aria-label="تنقل المسابقات"
           className="border-t border-amber-100 dark:border-slate-800/80 bg-[#FCF9F2]/70 dark:bg-slate-950/50"
@@ -365,25 +364,19 @@ export const CompetitionsPortal: React.FC<CompetitionsPortalProps> = ({
           <div className="max-w-7xl mx-auto px-3.5 sm:px-6 flex items-center gap-1 overflow-x-auto no-scrollbar py-1.5">
             <button
               type="button"
-              onClick={() => onNavigate('/competitions')}
-              className={`px-3 py-1.5 rounded-lg text-xs font-bold whitespace-nowrap transition-colors cursor-pointer ${
-                route.view === 'hub' || route.view === 'play'
+              onClick={() => {
+                setBrowseAsGuest(true);
+                onNavigate('/competitions');
+              }}
+              data-testid="competitions-nav-single-tab"
+              className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-bold whitespace-nowrap transition-colors cursor-pointer ${
+                route.view !== 'admin'
                   ? 'bg-[#0E2A47] text-white'
                   : 'text-slate-600 dark:text-slate-300 hover:bg-amber-100/70 dark:hover:bg-slate-800'
               }`}
             >
-              جميع المسابقات
-            </button>
-            <button
-              type="button"
-              onClick={() => onNavigate('/competitions/account')}
-              className={`px-3 py-1.5 rounded-lg text-xs font-bold whitespace-nowrap transition-colors cursor-pointer ${
-                route.view === 'account'
-                  ? 'bg-[#0E2A47] text-white'
-                  : 'text-slate-600 dark:text-slate-300 hover:bg-amber-100/70 dark:hover:bg-slate-800'
-              }`}
-            >
-              حسابي ونتائجي
+              <Trophy className="w-3.5 h-3.5 text-[#F2D17B] shrink-0" aria-hidden="true" />
+              <span>المسابقات</span>
             </button>
             {user?.role === 'admin' && (
               <button
@@ -410,15 +403,7 @@ export const CompetitionsPortal: React.FC<CompetitionsPortalProps> = ({
           </div>
         ) : route.view === 'hub' ? (
           isolatedMode && !user && !browseAsGuest ? (
-            <div className="max-w-lg mx-auto space-y-5 py-2 sm:py-6" data-testid="isolated-auth-entry">
-              <div className="text-center space-y-2">
-                <h1 className="text-2xl sm:text-3xl font-bold text-[#0E2A47] dark:text-amber-100">
-                  مسابقات {FAMILY_SHORT_NAME}
-                </h1>
-                <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-400 leading-relaxed">
-                  سجّل دخولك أو أنشئ حساباً جديداً للبدء في المسابقات ومتابعة نتائجك
-                </p>
-              </div>
+            <div className="max-w-lg mx-auto space-y-4 py-2 sm:py-6" data-testid="isolated-auth-entry">
               <CompetitionsAuthCard
                 adminConfigured={meta.adminConfigured}
                 initialMode="login"

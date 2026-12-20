@@ -185,15 +185,7 @@ export const CompetitionsAccountView: React.FC<CompetitionsAccountViewProps> = (
 
   if (!user) {
     return (
-      <div className="space-y-4">
-        <div className="text-center space-y-1">
-          <h1 className="text-xl font-bold text-[#0E2A47] dark:text-slate-100">
-            حسابي وسجل المسابقات
-          </h1>
-          <p className="text-xs text-slate-500 dark:text-slate-400">
-            سجّل دخولك أو أنشئ حساباً جديداً لعرض اسمك والمسابقات التي شاركت فيها ونتائجك والمسابقات المتاحة
-          </p>
-        </div>
+      <div className="py-2 sm:py-6">
         <CompetitionsAuthCard
           adminConfigured={adminConfigured}
           onAuthenticated={onAuthenticated}
