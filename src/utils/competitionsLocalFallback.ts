@@ -22,6 +22,12 @@ import {
   computeStarRating,
   getCompetitionSlugAliases,
 } from './competitionsShared';
+import {
+  extractGoogleFormInBrowser,
+  extractImagesInBrowser,
+  extractPdfInBrowser,
+} from './browserSmartExtractors';
+import { normalizeExtractedQuestions } from './smartImportShared';
 
 const LOCAL_DB_KEY = 'st_aug_comp_local_db_v1';
 const LOCAL_USER_SESSION_KEY = 'st_aug_comp_local_uid_v1';
@@ -1316,11 +1322,336 @@ export async function handleLocalCompetitionsRequest(
     if (pathname === '/admin/imports' && method === 'GET') {
       return { ok: true, imports: db.imports };
     }
-    if (pathname === '/admin/imports/smart-save' && method === 'POST') {
-      fail('الاستيراد التلقائي بالذكاء الاصطناعي يتطلب خادم التطبيق الكامل. يمكنك إضافة الأسئلة يدوياً من تبويب الأسئلة.', 400);
+    if (pathname === '/admin/imports/google-form-url' && method === 'POST') {
+      const result = await extractGoogleFormInBrowser(String(body.url || ''));
+      return { ok: true, result };
     }
-    if (pathname.startsWith('/admin/imports/extract-') || pathname === '/admin/imports/google-form-url') {
-      fail('هذه الميزة تتطلب خادم التطبيق الكامل (غير متاحة على استضافة GitHub Pages الثابتة).', 400);
+    if (pathname === '/admin/imports/extract-pdf' && method === 'POST') {
+      const result = await extractPdfInBrowser({
+        fileName: String(body.fileName || 'competition.pdf'),
+        dataBase64: String(body.dataBase64 || ''),
+      });
+      return { ok: true, result };
+    }
+    if (pathname === '/admin/imports/extract-images' && method === 'POST') {
+      const images = Array.isArray(body.images)
+        ? (body.images as Array<{ dataBase64: string; mimeType?: string; name?: string }>)
+        : [];
+      const result = await extractImagesInBrowser({ images });
+      return { ok: true, result };
+    }
+    if (pathname === '/admin/imports/smart-save' && method === 'POST') {
+      const now = new Date().toISOString();
+      const sourceType =
+        body.sourceType === 'pdf_ai' || body.sourceType === 'camera_ai'
+          ? body.sourceType
+          : 'google_forms_url';
+      const sourceLabel = String(body.sourceLabel || '').trim() || sourceType;
+      const mode = body.mode === 'existing' ? 'existing' : 'new';
+      const normalized = normalizeExtractedQuestions(
+        Array.isArray(body.questions) ? body.questions : []
+      );
+      if (normalized.length === 0) {
+        fail('لا توجد أسئلة صالحة للحفظ. يرجى إضافة سؤال واحد على الأقل.', 400);
+      }
+
+      let targetComp: CompetitionPart | undefined;
+      if (mode === 'existing') {
+        targetComp = db.competitions.find((c) => c.id === String(body.competitionId || ''));
+        if (!targetComp) fail('المسابقة المحددة غير موجودة.', 404);
+        if (body.replaceExistingQuestions) {
+          db.questions = db.questions.filter((q) => q.competitionId !== targetComp!.id);
+        }
+        if (body.coverImageUrl !== undefined && String(body.coverImageUrl).trim()) {
+          targetComp.coverImageUrl = String(body.coverImageUrl).trim();
+        }
+        targetComp.updatedAt = now;
+      } else {
+        let seriesId = String(body.seriesId || '').trim();
+        if (!seriesId || !db.series.some((s) => s.id === seriesId)) {
+          const newSeriesTitle = String(body.newSeriesTitle || '').trim() || 'مسابقات مستوردة';
+          const newSeries: CompetitionSeries = {
+            id: makeId('series'),
+            title: newSeriesTitle,
+            description: '',
+            sortOrder: db.series.length + 1,
+            status: 'active',
+            createdAt: now,
+            updatedAt: now,
+          };
+          db.series.push(newSeries);
+          seriesId = newSeries.id;
+        }
+        const compTitle = String(body.newCompetitionTitle || '').trim() || 'مسابقة جديدة';
+        const partNumber = Math.max(1, Math.round(Number(body.partNumber) || 1));
+        const baseSlug =
+          String(body.slug || '').trim() ||
+          buildCompetitionSlug({ title: compTitle, partNumber });
+        targetComp = {
+          id: makeId('comp'),
+          seriesId,
+          title: compTitle,
+          partNumber,
+          description: String(body.newCompetitionDescription || '').trim(),
+          slug: ensureUniqueSlug(baseSlug, db.competitions),
+          coverImageUrl: String(body.coverImageUrl || '').trim() || undefined,
+          status: 'draft',
+          maxAttempts: Math.max(1, Math.round(Number(body.maxAttempts) || 1)),
+          showCorrectAnswersAfterSubmit: body.showCorrectAnswersAfterSubmit !== false,
+          timerMinutes: body.timerMinutes ? Math.max(1, Math.round(Number(body.timerMinutes))) : null,
+          publishedAt: null,
+          createdAt: now,
+          updatedAt: now,
+        };
+        db.competitions.push(targetComp);
+      }
+
+      const startOrder = db.questions.filter((q) => q.competitionId === targetComp!.id).length;
+      normalized.forEach((draft, idx) => {
+        const q: CompetitionQuestion = {
+          id: makeId('q'),
+          competitionId: targetComp!.id,
+          type: draft.type,
+          text: draft.text,
+          points: Number(draft.points) || 1,
+          sortOrder: startOrder + idx + 1,
+          explanation: draft.explanation,
+          allowMultiple: draft.allowMultiple,
+          options: draft.options,
+          correctOptionIds: draft.correctOptionIds,
+          correctBoolean: draft.correctBoolean,
+          choices: draft.choices,
+          rows: draft.rows,
+          partialCredit: draft.partialCredit,
+          createdAt: now,
+          updatedAt: now,
+        };
+        db.questions.push(q);
+      });
+
+      const compQs = db.questions
+        .filter((q) => q.competitionId === targetComp!.id)
+        .sort((a, b) => a.sortOrder - b.sortOrder);
+      let publishIssues: PublishValidationIssue[] = [];
+      let published = false;
+      if (body.publishImmediately) {
+        publishIssues = validateForPublish(targetComp, compQs);
+        if (publishIssues.length === 0) {
+          targetComp.status = 'published';
+          targetComp.publishedAt = targetComp.publishedAt || now;
+          targetComp.updatedAt = now;
+          published = true;
+        }
+      }
+
+      const batch: ImportBatchRecord = {
+        id: makeId('imp'),
+        source: sourceType,
+        fileName: sourceLabel,
+        competitionId: targetComp.id,
+        competitionTitle: targetComp.title,
+        successCount: normalized.length,
+        skippedCount: 0,
+        failedCount: 0,
+        importedByName: adminUser.fullName,
+        notes: publishIssues.length ? publishIssues.map((i) => i.message).join(' | ') : undefined,
+        createdAt: now,
+      };
+      db.imports.unshift(batch);
+      saveDb(db);
+      return {
+        ok: true,
+        batch,
+        competition: targetComp,
+        savedCount: normalized.length,
+        published,
+        publishIssues,
+      };
+    }
+    if (pathname === '/admin/imports/questions' && method === 'POST') {
+      const now = new Date().toISOString();
+      const targetComp = db.competitions.find((c) => c.id === String(body.competitionId || ''));
+      if (!targetComp) fail('المسابقة غير موجودة.', 404);
+      const rows = Array.isArray(body.rows) ? (body.rows as Array<Record<string, unknown>>) : [];
+      let successCount = 0;
+      let skippedCount = 0;
+      const issues: string[] = [];
+      const startOrder = db.questions.filter((q) => q.competitionId === targetComp.id).length;
+
+      rows.forEach((row, idx) => {
+        const text = String(row.question || row.text || row['السؤال'] || '').trim();
+        if (!text) {
+          skippedCount++;
+          issues.push(`سطر ${idx + 1}: نص السؤال فارغ.`);
+          return;
+        }
+        const rawType = String(row.type || row['النوع'] || 'mcq').trim().toLowerCase();
+        const points = Math.max(0.5, Number(row.points || row['الدرجة'] || 1) || 1);
+        const explanation = String(row.explanation || row['الشرح'] || '').trim() || undefined;
+        if (rawType.includes('true') || rawType.includes('false') || rawType.includes('صح') || rawType.includes('خط')) {
+          const ansRaw = String(row.correct || row.answer || row['الإجابة'] || '').trim().toLowerCase();
+          const correctBoolean = /^(true|1|yes|صح|صحيح|صواب|نعم)$/i.test(ansRaw);
+          db.questions.push({
+            id: makeId('q'),
+            competitionId: targetComp.id,
+            type: 'true_false',
+            text,
+            points,
+            sortOrder: startOrder + successCount + 1,
+            correctBoolean,
+            explanation,
+            createdAt: now,
+            updatedAt: now,
+          });
+          successCount++;
+          return;
+        }
+        const optsRaw = [
+          row.option1 || row.a || row['خيار 1'],
+          row.option2 || row.b || row['خيار 2'],
+          row.option3 || row.c || row['خيار 3'],
+          row.option4 || row.d || row['خيار 4'],
+        ]
+          .map((v) => String(v ?? '').trim())
+          .filter(Boolean);
+        if (optsRaw.length < 2) {
+          skippedCount++;
+          issues.push(`سطر ${idx + 1}: يحتاج خيارين على الأقل.`);
+          return;
+        }
+        const options = optsRaw.map((t, i) => ({ id: `opt-${i + 1}`, text: t }));
+        const ansRaw = String(row.correct || row.answer || row['الإجابة'] || '1').trim();
+        const idxNum = Math.max(0, Math.min(options.length - 1, (parseInt(ansRaw, 10) || 1) - 1));
+        db.questions.push({
+          id: makeId('q'),
+          competitionId: targetComp.id,
+          type: 'mcq',
+          text,
+          points,
+          sortOrder: startOrder + successCount + 1,
+          allowMultiple: false,
+          options,
+          correctOptionIds: [options[idxNum].id],
+          explanation,
+          createdAt: now,
+          updatedAt: now,
+        });
+        successCount++;
+      });
+
+      const batch: ImportBatchRecord = {
+        id: makeId('imp'),
+        source: 'questions_template',
+        fileName: String(body.fileName || 'questions.xlsx'),
+        competitionId: targetComp.id,
+        competitionTitle: targetComp.title,
+        successCount,
+        skippedCount,
+        failedCount: 0,
+        importedByName: adminUser.fullName,
+        notes: issues.length ? issues.join(' | ') : undefined,
+        createdAt: now,
+      };
+      db.imports.unshift(batch);
+      saveDb(db);
+      return { ok: true, batch, successCount, skippedCount, failedCount: 0, issues };
+    }
+    if (pathname === '/admin/imports/google-forms' && method === 'POST') {
+      const now = new Date().toISOString();
+      const rows = Array.isArray(body.rows) ? (body.rows as Array<Record<string, unknown>>) : [];
+      let comp: CompetitionPart | undefined;
+      if (body.mode === 'existing') {
+        comp = db.competitions.find((c) => c.id === String(body.competitionId || ''));
+        if (!comp) fail('المسابقة غير موجودة.', 404);
+      } else {
+        const seriesId = String(body.seriesId || db.series[0]?.id || '');
+        const title = String(body.newCompetitionTitle || 'نتائج Google Forms').trim();
+        comp = {
+          id: makeId('comp'),
+          seriesId,
+          title,
+          partNumber: db.competitions.filter((c) => c.seriesId === seriesId).length + 1,
+          description: 'مستوردة من نتائج Google Forms',
+          slug: ensureUniqueSlug(buildCompetitionSlug({ title, partNumber: 1 }), db.competitions),
+          status: 'archived',
+          maxAttempts: 1,
+          showCorrectAnswersAfterSubmit: true,
+          timerMinutes: null,
+          publishedAt: now,
+          createdAt: now,
+          updatedAt: now,
+        };
+        db.competitions.push(comp);
+      }
+      const seriesTitle = db.series.find((s) => s.id === comp!.seriesId)?.title || '';
+      let successCount = 0;
+      let skippedCount = 0;
+      const issues: string[] = [];
+      const colName = String(body.colName || '');
+      const colPhone = String(body.colPhone || '');
+      const colScore = String(body.colScore || '');
+      const colTs = String(body.colTimestamp || '');
+      const defaultTotal = Math.max(1, Number(body.defaultTotalPoints) || 10);
+
+      rows.forEach((r, idx) => {
+        const fullName = String(r[colName] || '').trim();
+        const scoreRaw = String(r[colScore] || '').trim();
+        if (!fullName) {
+          skippedCount++;
+          issues.push(`صف ${idx + 1}: الاسم فارغ.`);
+          return;
+        }
+        const m = scoreRaw.match(/(\d+(?:\.\d+)?)\s*(?:\/|من)\s*(\d+(?:\.\d+)?)/);
+        const score = m ? Number(m[1]) : Number(scoreRaw) || 0;
+        const totalPoints = m ? Math.max(1, Number(m[2])) : defaultTotal;
+        const pct = computeExactPercentage(score, totalPoints);
+        const phone = String(r[colPhone] || '').trim();
+        const submittedAt = colTs && r[colTs] ? new Date(String(r[colTs])).toISOString() : now;
+        db.attempts.push({
+          id: makeId('att'),
+          userId: makeId('imp-u'),
+          userFullName: fullName,
+          userPhone: phone,
+          competitionId: comp!.id,
+          competitionTitle: comp!.title,
+          seriesId: comp!.seriesId,
+          seriesTitle,
+          score,
+          totalPoints,
+          exactPercentage: pct,
+          percentage: Math.round(pct),
+          stars: computeStarRating(pct),
+          correctCount: Math.round(score),
+          wrongCount: Math.max(0, Math.round(totalPoints - score)),
+          unansweredCount: 0,
+          startedAt: submittedAt,
+          submittedAt,
+          lastSavedAt: submittedAt,
+          durationSeconds: null,
+          source: 'google_forms',
+          status: 'completed',
+          draftAnswers: {},
+          answers: [],
+        });
+        successCount++;
+      });
+
+      const batch: ImportBatchRecord = {
+        id: makeId('imp'),
+        source: 'google_forms_results',
+        fileName: String(body.fileName || 'google-forms-results.csv'),
+        competitionId: comp.id,
+        competitionTitle: comp.title,
+        successCount,
+        skippedCount,
+        failedCount: 0,
+        importedByName: adminUser.fullName,
+        notes: issues.length ? issues.join(' | ') : undefined,
+        createdAt: now,
+      };
+      db.imports.unshift(batch);
+      saveDb(db);
+      return { ok: true, batch, competition: comp, successCount, skippedCount, failedCount: 0, issues };
     }
     const supMatch = pathname.match(/^\/admin\/support\/([^/]+)$/);
     if (supMatch && method === 'PATCH') {

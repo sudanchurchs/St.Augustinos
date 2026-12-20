@@ -510,7 +510,8 @@ export const AdminImportTab: React.FC<AdminImportTabProps> = ({
             </div>
             <div className="flex flex-col sm:flex-row gap-2.5">
               <input
-                type="url"
+                type="text"
+                inputMode="url"
                 dir="ltr"
                 required
                 data-testid="gf-url-input"

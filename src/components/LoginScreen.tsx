@@ -6,7 +6,6 @@ import {
   Lock,
   LogIn,
   Moon,
-  Phone,
   Sun,
   Trophy,
   User,
@@ -16,6 +15,11 @@ import { useApp } from '../context/AppContext';
 import { FAMILY_BRAND_NAME, FAMILY_LOGO_PATH, FAMILY_SHORT_NAME } from '../data/seedData';
 import type { Gender } from '../types/app';
 import { competitionsApi } from '../utils/competitionsApi';
+import {
+  validateCountryPhone,
+  type PhoneCountryCode,
+} from '../utils/competitionsShared';
+import { CountryPhoneInput } from './common/CountryPhoneInput';
 import { CompetitionsGateModal } from './competitions/CompetitionsGate';
 
 type AuthMode = 'login' | 'register';
@@ -38,7 +42,11 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onOpenCompetitions }) 
 
   // Servant registration form state
   const [regName, setRegName] = useState('');
+  const [regPhoneCountry, setRegPhoneCountry] = useState<PhoneCountryCode>('EG');
   const [regPhone, setRegPhone] = useState('');
+  const [regWhatsappSame, setRegWhatsappSame] = useState(false);
+  const [regWhatsappCountry, setRegWhatsappCountry] = useState<PhoneCountryCode>('EG');
+  const [regWhatsappDigits, setRegWhatsappDigits] = useState('');
   const [regGender, setRegGender] = useState<Gender>('male');
   const [regPassword, setRegPassword] = useState('');
   const [showRegPassword, setShowRegPassword] = useState(false);
@@ -85,9 +93,21 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onOpenCompetitions }) 
 
   const handleRegisterSubmit = (e: React.FormEvent) => {
     e.preventDefault();
+    const phoneCheck = validateCountryPhone(regPhoneCountry, regPhone, 'رقم التليفون');
+    if (!phoneCheck.ok) {
+      setRegError(phoneCheck.error);
+      return;
+    }
+    const waCheck = regWhatsappSame
+      ? phoneCheck
+      : validateCountryPhone(regWhatsappCountry, regWhatsappDigits, 'رقم الواتساب');
+    if (!waCheck.ok) {
+      setRegError(waCheck.error);
+      return;
+    }
     const res = registerServant({
       fullName: regName,
-      phone: regPhone,
+      phone: phoneCheck.fullNumber,
       gender: regGender,
       password: regPassword,
     });
@@ -100,6 +120,8 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onOpenCompetitions }) 
     setRegisteredSuccessName(savedName);
     setRegName('');
     setRegPhone('');
+    setRegWhatsappDigits('');
+    setRegWhatsappSame(false);
     setRegPassword('');
     setRegGender('male');
   };
@@ -382,28 +404,66 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onOpenCompetitions }) 
                       </div>
                     </div>
 
-                    <div>
-                      <label
-                        htmlFor="reg-phone"
-                        className="block text-sm font-semibold text-slate-700 dark:text-slate-300 mb-1.5"
-                      >
-                        رقم التليفون
-                      </label>
-                      <div className="relative">
-                        <Phone
-                          className="w-4 h-4 text-slate-400 absolute top-1/2 -translate-y-1/2 start-3.5 pointer-events-none"
-                          aria-hidden="true"
-                        />
-                        <input
-                          id="reg-phone"
-                          type="tel"
-                          value={regPhone}
-                          onChange={(e) => {
-                            setRegPhone(e.target.value);
+                    <div className="space-y-3.5">
+                      <CountryPhoneInput
+                        id="reg-phone"
+                        label="رقم التليفون"
+                        fieldLabel="رقم التليفون"
+                        country={regPhoneCountry}
+                        digits={regPhone}
+                        onCountryChange={(nextCountry) => {
+                          setRegPhoneCountry(nextCountry);
+                          if (regWhatsappSame) {
+                            setRegWhatsappCountry(nextCountry);
+                          }
+                          if (regError) setRegError('');
+                        }}
+                        onDigitsChange={(nextDigits) => {
+                          setRegPhone(nextDigits);
+                          if (regWhatsappSame) {
+                            setRegWhatsappDigits(nextDigits);
+                          }
+                          if (regError) setRegError('');
+                        }}
+                        testIdPrefix="login-reg-phone"
+                      />
+
+                      <div className="space-y-2">
+                        <label className="inline-flex items-center gap-2 text-xs font-bold text-[#0E2A47] dark:text-[#F2D17B] cursor-pointer select-none">
+                          <input
+                            type="checkbox"
+                            data-testid="login-reg-whatsapp-same-checkbox"
+                            checked={regWhatsappSame}
+                            onChange={(e) => {
+                              const checked = e.target.checked;
+                              setRegWhatsappSame(checked);
+                              if (checked) {
+                                setRegWhatsappCountry(regPhoneCountry);
+                                setRegWhatsappDigits(regPhone);
+                              }
+                              if (regError) setRegError('');
+                            }}
+                            className="w-4 h-4 rounded border-amber-300 accent-[#0E2A47] cursor-pointer"
+                          />
+                          <span>الرقم عليه واتساب</span>
+                        </label>
+
+                        <CountryPhoneInput
+                          id="reg-whatsapp"
+                          label="رقم الواتساب"
+                          fieldLabel="رقم الواتساب"
+                          country={regWhatsappSame ? regPhoneCountry : regWhatsappCountry}
+                          digits={regWhatsappSame ? regPhone : regWhatsappDigits}
+                          disabled={regWhatsappSame}
+                          onCountryChange={(nextCountry) => {
+                            setRegWhatsappCountry(nextCountry);
                             if (regError) setRegError('');
                           }}
-                          placeholder="01XXXXXXXXX"
-                          className="w-full ps-10 pe-3.5 py-2.5 text-sm font-mono bg-[#FCF9F2]/60 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-xl text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-[#1E3A8A] focus:border-[#1E3A8A]"
+                          onDigitsChange={(nextDigits) => {
+                            setRegWhatsappDigits(nextDigits);
+                            if (regError) setRegError('');
+                          }}
+                          testIdPrefix="login-reg-whatsapp"
                         />
                       </div>
                     </div>

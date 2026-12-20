@@ -235,9 +235,13 @@ export const CompetitionsPortal: React.FC<CompetitionsPortalProps> = ({
     <div className="min-h-[100dvh] bg-[#FCF9F2] dark:bg-slate-950 text-slate-900 dark:text-slate-100 flex flex-col">
       {/* Unified Competitions Header */}
       <header className="sticky top-0 z-30 bg-white/95 dark:bg-slate-900/95 backdrop-blur-sm border-b border-amber-200/80 dark:border-slate-800 shadow-xs">
-        <div className="max-w-7xl mx-auto px-3.5 sm:px-6 py-2.5 flex items-center justify-between gap-2 sm:gap-4">
+        <div
+          className={`max-w-7xl mx-auto px-3.5 sm:px-6 py-2.5 flex items-center justify-between gap-2 sm:gap-4 ${
+            user ? 'flex-wrap sm:flex-nowrap' : ''
+          }`}
+        >
           {/* Brand + Back Home (Back Home hidden in isolated #competition mode) */}
-          <div className="flex items-center gap-2 sm:gap-3 min-w-0">
+          <div className="flex items-center gap-2 sm:gap-3 min-w-0 flex-1 sm:flex-initial">
             {!isolatedMode && (
               <button
                 type="button"
@@ -265,7 +269,7 @@ export const CompetitionsPortal: React.FC<CompetitionsPortalProps> = ({
               <div className="min-w-0">
                 <span
                   data-testid="competitions-brand-title"
-                  className="block font-bold text-xs sm:text-sm text-[#0E2A47] dark:text-amber-100 leading-snug line-clamp-2"
+                  className="block font-bold text-xs sm:text-sm text-[#0E2A47] dark:text-amber-100 leading-snug"
                 >
                   {FAMILY_BRAND_NAME}
                 </span>
@@ -274,7 +278,11 @@ export const CompetitionsPortal: React.FC<CompetitionsPortalProps> = ({
           </div>
 
           {/* Right Action Controls */}
-          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+          <div
+            className={`flex items-center gap-1.5 sm:gap-2 shrink-0 ${
+              user ? 'w-full sm:w-auto justify-end pt-1 sm:pt-0 border-t border-amber-100/70 dark:border-slate-800/70 sm:border-t-0' : ''
+            }`}
+          >
             {!isolatedMode && (
               <button
                 type="button"

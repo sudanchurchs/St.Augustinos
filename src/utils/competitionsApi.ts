@@ -698,8 +698,40 @@ export const competitionsApi = {
    */
   downloadAdminFile: async (path: string, fallbackFileName: string) => {
     if (isUsingLocalCompetitionsFallback()) {
+      if (path.includes('questions-template')) {
+        const XLSX = await import('xlsx');
+        const rows = [
+          {
+            'النوع': 'mcq',
+            'السؤال': 'في أي مدينة وُلد الرب يسوع المسيح؟',
+            'الدرجة': 1,
+            'خيار 1': 'الناصرة',
+            'خيار 2': 'بيت لحم',
+            'خيار 3': 'أورشليم',
+            'خيار 4': 'كفر ناحوم',
+            'الإجابة': '2',
+            'الشرح': 'متى 2: 1',
+          },
+          {
+            'النوع': 'true_false',
+            'السؤال': 'إنجيل متى هو أول إنجيل في العهد الجديد',
+            'الدرجة': 1,
+            'خيار 1': '',
+            'خيار 2': '',
+            'خيار 3': '',
+            'خيار 4': '',
+            'الإجابة': 'صح',
+            'الشرح': '',
+          },
+        ];
+        const ws = XLSX.utils.json_to_sheet(rows);
+        const wb = XLSX.utils.book_new();
+        XLSX.utils.book_append_sheet(wb, ws, 'الأسئلة');
+        XLSX.writeFile(wb, fallbackFileName || 'competitions-questions-template.xlsx');
+        return;
+      }
       throw new CompetitionsApiError(
-        'تصدير الملفات من الخادم غير متاح على الاستضافة الثابتة (GitHub Pages). شغّل الموقع على خادم Node لتفعيل التصدير الكامل.',
+        'تصدير التقارير المتقدمة من الخادم غير متاح على الاستضافة الثابتة (GitHub Pages). شغّل الموقع على خادم Node لتفعيل التصدير الكامل.',
         501
       );
     }

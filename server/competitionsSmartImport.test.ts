@@ -160,3 +160,62 @@ describe('competitionsEvents sync state', () => {
     assert.equal(getCompetitionsSyncState().version, after.version);
   });
 });
+
+describe('parsePlainTextQuestions', () => {
+  it('parses Arabic MCQ, True/False, and answer markers from extracted PDF/camera text', async () => {
+    const { parsePlainTextQuestions } = await import('../src/utils/smartImportShared.ts');
+    const sample = `
+1. في أي مدينة وُلد الرب يسوع المسيح؟
+أ) الناصرة
+* ب) بيت لحم
+ج) أورشليم
+د) كفر ناحوم
+
+2. إنجيل متى هو أول إنجيل في العهد الجديد (صح / خطأ)
+الإجابة: صح
+`;
+    const res = parsePlainTextQuestions(sample, 'pdf_ai', 'matthew.pdf');
+    assert.equal(res.questions.length, 2);
+    assert.equal(res.questions[0].type, 'mcq');
+    assert.equal(res.questions[0].options?.length, 4);
+    assert.deepEqual(res.questions[0].correctOptionIds, ['opt-2']);
+    assert.equal(res.questions[0].needsAnswerReview, false);
+
+    assert.equal(res.questions[1].type, 'true_false');
+    assert.equal(res.questions[1].correctBoolean, true);
+    assert.equal(res.questions[1].needsAnswerReview, false);
+  });
+});
+
+describe('validateCountryPhone', () => {
+  it('validates Egypt (+20) exact 10 digits and Sudan (+249) exact 9 digits', async () => {
+    const { validateCountryPhone } = await import('../src/utils/competitionsShared.ts');
+
+    // Egypt
+    const egOk = validateCountryPhone('EG', '1012345678', 'رقم التليفون');
+    assert.equal(egOk.ok, true);
+    if (egOk.ok) assert.equal(egOk.fullNumber, '+201012345678');
+
+    const egShort = validateCountryPhone('EG', '101234567', 'رقم التليفون');
+    assert.equal(egShort.ok, false);
+    if (!egShort.ok) assert.ok(egShort.error.includes('ناقص'));
+
+    const egLong = validateCountryPhone('EG', '01012345678', 'رقم التليفون');
+    assert.equal(egLong.ok, false);
+    if (!egLong.ok) assert.ok(egLong.error.includes('زايد'));
+
+    // Sudan (Arabic digits supported too!)
+    const sdOk = validateCountryPhone('SD', '٩١٢٣٤٥٦٧٨', 'رقم التليفون');
+    assert.equal(sdOk.ok, true);
+    if (sdOk.ok) assert.equal(sdOk.fullNumber, '+249912345678');
+
+    const sdShort = validateCountryPhone('SD', '91234567', 'رقم التليفون');
+    assert.equal(sdShort.ok, false);
+    if (!sdShort.ok) assert.ok(sdShort.error.includes('ناقص'));
+
+    const sdLong = validateCountryPhone('SD', '0912345678', 'رقم التليفون');
+    assert.equal(sdLong.ok, false);
+    if (!sdLong.ok) assert.ok(sdLong.error.includes('زايد'));
+  });
+});
+

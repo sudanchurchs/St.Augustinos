@@ -580,3 +580,67 @@ export function removeSavedCompetitionAccount(fullName: string): SavedCompetitio
   }
   return next;
 }
+
+export type PhoneCountryCode = 'EG' | 'SD';
+
+export interface PhoneCountrySpec {
+  code: PhoneCountryCode;
+  dialCode: string;
+  label: string;
+  flag: string;
+  exactDigits: number;
+  placeholder: string;
+}
+
+export const PHONE_COUNTRIES: Record<PhoneCountryCode, PhoneCountrySpec> = {
+  EG: {
+    code: 'EG',
+    dialCode: '+20',
+    label: 'مصر',
+    flag: '🇪🇬',
+    exactDigits: 10,
+    placeholder: '1012345678',
+  },
+  SD: {
+    code: 'SD',
+    dialCode: '+249',
+    label: 'السودان',
+    flag: '🇸🇩',
+    exactDigits: 9,
+    placeholder: '912345678',
+  },
+};
+
+export function normalizePhoneDigitsOnly(raw: string): string {
+  return normalizeSlugDigits(raw).replace(/\D+/g, '');
+}
+
+export function validateCountryPhone(
+  country: PhoneCountryCode,
+  rawLocalDigits: string,
+  fieldLabel = 'الرقم'
+): { ok: true; fullNumber: string; digits: string } | { ok: false; error: string } {
+  const spec = PHONE_COUNTRIES[country];
+  const digits = normalizePhoneDigitsOnly(rawLocalDigits);
+  if (!digits.length) {
+    return { ok: false, error: `يرجى إدخال ${fieldLabel}.` };
+  }
+  if (digits.length < spec.exactDigits) {
+    return {
+      ok: false,
+      error: `خطأ: ${fieldLabel} ناقص (يجب إدخال ${spec.exactDigits} أرقام بعد ${spec.dialCode}، أدخلت ${digits.length}).`,
+    };
+  }
+  if (digits.length > spec.exactDigits) {
+    return {
+      ok: false,
+      error: `خطأ: ${fieldLabel} زايد (يجب إدخال ${spec.exactDigits} أرقام فقط بعد ${spec.dialCode}، أدخلت ${digits.length}).`,
+    };
+  }
+  return {
+    ok: true,
+    fullNumber: `${spec.dialCode}${digits}`,
+    digits,
+  };
+}
+

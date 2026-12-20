@@ -6,7 +6,6 @@ import {
   Lock,
   LogIn,
   Mail,
-  Phone,
   ShieldCheck,
   User,
   UserPlus,
@@ -18,8 +17,11 @@ import {
   getSavedCompetitionAccounts,
   removeSavedCompetitionAccount,
   saveCompetitionAccount,
+  validateCountryPhone,
+  type PhoneCountryCode,
   type SavedCompetitionAccount,
 } from '../../utils/competitionsShared';
+import { CountryPhoneInput } from '../common/CountryPhoneInput';
 
 interface CompetitionsAuthCardProps {
   adminConfigured: boolean;
@@ -49,7 +51,11 @@ export const CompetitionsAuthCard: React.FC<CompetitionsAuthCardProps> = ({
   const [fullName, setFullName] = useState(() =>
     effectiveInitialMode === 'login' ? getSavedCompetitionAccounts()[0]?.fullName || '' : ''
   );
+  const [phoneCountry, setPhoneCountry] = useState<PhoneCountryCode>('EG');
   const [phone, setPhone] = useState('');
+  const [whatsappSameAsPhone, setWhatsappSameAsPhone] = useState(false);
+  const [whatsappCountry, setWhatsappCountry] = useState<PhoneCountryCode>('EG');
+  const [whatsappDigits, setWhatsappDigits] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
@@ -101,9 +107,21 @@ export const CompetitionsAuthCard: React.FC<CompetitionsAuthCardProps> = ({
         setSavedAccounts(saveCompetitionAccount(res.user.fullName));
         onAuthenticated(res.user);
       } else if (mode === 'register') {
+        const phoneCheck = validateCountryPhone(phoneCountry, phone, 'رقم التليفون');
+        if (!phoneCheck.ok) {
+          setError(phoneCheck.error);
+          return;
+        }
+        const waCheck = whatsappSameAsPhone
+          ? phoneCheck
+          : validateCountryPhone(whatsappCountry, whatsappDigits, 'رقم الواتساب');
+        if (!waCheck.ok) {
+          setError(waCheck.error);
+          return;
+        }
         const res = await competitionsApi.register({
           fullName,
-          phone,
+          phone: phoneCheck.fullNumber,
           email: email.trim() || undefined,
           password,
           confirmPassword,
@@ -111,9 +129,14 @@ export const CompetitionsAuthCard: React.FC<CompetitionsAuthCardProps> = ({
         setSavedAccounts(saveCompetitionAccount(res.user.fullName));
         onAuthenticated(res.user);
       } else {
+        const adminPhoneCheck = validateCountryPhone(phoneCountry, phone, 'رقم التليفون');
+        if (!adminPhoneCheck.ok) {
+          setError(adminPhoneCheck.error);
+          return;
+        }
         const res = await competitionsApi.setupAdmin({
           fullName,
-          phone,
+          phone: adminPhoneCheck.fullNumber,
           password,
           confirmPassword,
         });
@@ -278,26 +301,70 @@ export const CompetitionsAuthCard: React.FC<CompetitionsAuthCardProps> = ({
         </div>
 
         {(mode === 'register' || mode === 'setup_admin') && (
-          <div>
-            <label htmlFor="comp-auth-phone" className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">
-              رقم التليفون
-            </label>
-            <div className="relative">
-              <Phone className="w-4 h-4 text-slate-400 absolute top-1/2 -translate-y-1/2 start-3.5 pointer-events-none" aria-hidden="true" />
-              <input
-                id="comp-auth-phone"
-                name="tel"
-                data-testid="comp-auth-phone-input"
-                type="tel"
-                dir="ltr"
-                autoComplete="tel"
-                value={phone}
-                onChange={(e) => setPhone(e.target.value)}
-                placeholder="01XXXXXXXXX / +2499XXXXXXXX"
-                required
-                className="w-full ps-10 pe-3.5 py-2.5 text-sm text-left font-mono bg-[#FCF9F2]/60 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-xl text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-[#1E3A8A]"
-              />
-            </div>
+          <div className="space-y-3.5">
+            <CountryPhoneInput
+              id="comp-auth-phone"
+              label="رقم التليفون"
+              fieldLabel="رقم التليفون"
+              country={phoneCountry}
+              digits={phone}
+              onCountryChange={(nextCountry) => {
+                setPhoneCountry(nextCountry);
+                if (whatsappSameAsPhone) {
+                  setWhatsappCountry(nextCountry);
+                }
+                if (error) setError('');
+              }}
+              onDigitsChange={(nextDigits) => {
+                setPhone(nextDigits);
+                if (whatsappSameAsPhone) {
+                  setWhatsappDigits(nextDigits);
+                }
+                if (error) setError('');
+              }}
+              testIdPrefix="comp-reg-phone"
+            />
+
+            {mode === 'register' && (
+              <div className="space-y-2">
+                <label className="inline-flex items-center gap-2 text-xs font-bold text-[#0E2A47] dark:text-[#F2D17B] cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    data-testid="comp-reg-whatsapp-same-checkbox"
+                    checked={whatsappSameAsPhone}
+                    onChange={(e) => {
+                      const checked = e.target.checked;
+                      setWhatsappSameAsPhone(checked);
+                      if (checked) {
+                        setWhatsappCountry(phoneCountry);
+                        setWhatsappDigits(phone);
+                      }
+                      if (error) setError('');
+                    }}
+                    className="w-4 h-4 rounded border-amber-300 accent-[#0E2A47] cursor-pointer"
+                  />
+                  <span>الرقم عليه واتساب</span>
+                </label>
+
+                <CountryPhoneInput
+                  id="comp-auth-whatsapp"
+                  label="رقم الواتساب"
+                  fieldLabel="رقم الواتساب"
+                  country={whatsappSameAsPhone ? phoneCountry : whatsappCountry}
+                  digits={whatsappSameAsPhone ? phone : whatsappDigits}
+                  disabled={whatsappSameAsPhone}
+                  onCountryChange={(nextCountry) => {
+                    setWhatsappCountry(nextCountry);
+                    if (error) setError('');
+                  }}
+                  onDigitsChange={(nextDigits) => {
+                    setWhatsappDigits(nextDigits);
+                    if (error) setError('');
+                  }}
+                  testIdPrefix="comp-reg-whatsapp"
+                />
+              </div>
+            )}
           </div>
         )}
 
