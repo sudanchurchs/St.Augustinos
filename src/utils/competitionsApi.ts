@@ -17,6 +17,31 @@ import type {
   SupportTicketStatus,
   SupportTicketType,
 } from '../types/competitions';
+import { handleLocalCompetitionsRequest } from './competitionsLocalFallback';
+
+// Optional remote Express backend URL (e.g. if hosting frontend on GitHub Pages with a separate API server)
+const CONFIGURED_API_BASE = (() => {
+  try {
+    const raw = (import.meta.env?.VITE_COMPETITIONS_API_URL || '').trim().replace(/\/+$/, '');
+    return raw ? `${raw}/api/competitions` : '/api/competitions';
+  } catch {
+    return '/api/competitions';
+  }
+})();
+
+let useLocalFallback = false;
+
+export function isUsingLocalCompetitionsFallback(): boolean {
+  if (useLocalFallback) return true;
+  if (typeof window !== 'undefined' && CONFIGURED_API_BASE === '/api/competitions') {
+    const host = window.location?.hostname?.toLowerCase() || '';
+    if (host.endsWith('.github.io')) {
+      useLocalFallback = true;
+      return true;
+    }
+  }
+  return false;
+}
 
 // In-memory Bearer & gate tokens fallback (never stored in localStorage or sessionStorage)
 let inMemoryBearerToken: string | null = null;
@@ -59,7 +84,27 @@ export class CompetitionsApiError extends Error {
   }
 }
 
+async function runLocalFallback<T>(path: string, options: RequestInit): Promise<T> {
+  try {
+    return (await handleLocalCompetitionsRequest(path, options)) as T;
+  } catch (err) {
+    const e = err as Error & { status?: number; gateLocked?: boolean; issues?: PublishValidationIssue[] };
+    throw new CompetitionsApiError(
+      e.message || 'حدث خطأ غير متوقع، يرجى المحاولة مرة أخرى.',
+      e.status || 400,
+      {
+        gateLocked: Boolean(e.gateLocked),
+        issues: e.issues,
+      }
+    );
+  }
+}
+
 async function apiRequest<T>(path: string, options: RequestInit = {}): Promise<T> {
+  if (isUsingLocalCompetitionsFallback()) {
+    return runLocalFallback<T>(path, options);
+  }
+
   const headers: Record<string, string> = {
     'X-Requested-With': 'StAugustinosCompetitions',
     ...(options.headers as Record<string, string> | undefined),
@@ -74,24 +119,63 @@ async function apiRequest<T>(path: string, options: RequestInit = {}): Promise<T
     headers['X-Competitions-Gate'] = inMemoryGateToken;
   }
 
-  const res = await fetch(`/api/competitions${path}`, {
-    ...options,
-    headers,
-    credentials: 'include',
-    cache: 'no-store',
-  });
+  let res: Response;
+  try {
+    res = await fetch(`${CONFIGURED_API_BASE}${path}`, {
+      ...options,
+      headers,
+      credentials: 'include',
+      cache: 'no-store',
+    });
+  } catch {
+    // Only fall back when network/server is truly unreachable on a relative path
+    if (CONFIGURED_API_BASE === '/api/competitions') {
+      useLocalFallback = true;
+      return runLocalFallback<T>(path, options);
+    }
+    throw new CompetitionsApiError('تعذر الاتصال بخادم المسابقات حالياً.', 503);
+  }
 
-  const data = await res.json().catch(() => ({ ok: false, error: 'تعذر قراءة استجابة الخادم' }));
-  if (!res.ok || data?.ok === false) {
+  const contentType = (res.headers.get('content-type') || '').toLowerCase();
+  const isJsonResponse = contentType.includes('application/json');
+
+  // If a static host (like GitHub Pages / Netlify / Vercel static) returns HTML 404/405 for /api/*,
+  // seamlessly switch to the built-in browser store instead of failing with "تعذر قراءة استجابة الخادم".
+  if (!isJsonResponse && (res.status === 404 || res.status === 405 || res.status === 501 || res.ok)) {
+    if (CONFIGURED_API_BASE === '/api/competitions') {
+      useLocalFallback = true;
+      return runLocalFallback<T>(path, options);
+    }
+  }
+
+  const text = await res.text();
+  let data: Record<string, unknown> | null = null;
+  if (text) {
+    try {
+      data = JSON.parse(text) as Record<string, unknown>;
+    } catch {
+      if (CONFIGURED_API_BASE === '/api/competitions' && (res.status === 404 || res.status === 405 || text.trimStart().startsWith('<'))) {
+        useLocalFallback = true;
+        return runLocalFallback<T>(path, options);
+      }
+      data = null;
+    }
+  }
+
+  if (!data) {
+    throw new CompetitionsApiError('تعذر الاتصال بخادم المسابقات حالياً. يرجى المحاولة مرة أخرى.', res.status || 502);
+  }
+
+  if (!res.ok || data.ok === false) {
     throw new CompetitionsApiError(
-      data?.error || 'حدث خطأ غير متوقع، يرجى المحاولة مرة أخرى.',
+      String(data.error || 'حدث خطأ غير متوقع، يرجى المحاولة مرة أخرى.'),
       res.status,
       {
-        gateLocked: Boolean(data?.gateLocked),
-        issues: data?.issues,
-        requiresConfirmation: data?.requiresConfirmation,
-        answerChanged: data?.answerChanged,
-        affectedAttemptsCount: data?.affectedAttemptsCount,
+        gateLocked: Boolean(data.gateLocked),
+        issues: data.issues as PublishValidationIssue[] | undefined,
+        requiresConfirmation: Boolean(data.requiresConfirmation),
+        answerChanged: Boolean(data.answerChanged),
+        affectedAttemptsCount: typeof data.affectedAttemptsCount === 'number' ? data.affectedAttemptsCount : undefined,
       }
     );
   }
@@ -613,6 +697,12 @@ export const competitionsApi = {
    * Secure file download helper that passes Authorization Bearer token when needed.
    */
   downloadAdminFile: async (path: string, fallbackFileName: string) => {
+    if (isUsingLocalCompetitionsFallback()) {
+      throw new CompetitionsApiError(
+        'تصدير الملفات من الخادم غير متاح على الاستضافة الثابتة (GitHub Pages). شغّل الموقع على خادم Node لتفعيل التصدير الكامل.',
+        501
+      );
+    }
     const headers: Record<string, string> = {
       'X-Requested-With': 'StAugustinosCompetitions',
     };

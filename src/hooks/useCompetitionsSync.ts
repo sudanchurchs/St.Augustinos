@@ -1,5 +1,5 @@
 import { useEffect, useRef } from 'react';
-import { competitionsApi } from '../utils/competitionsApi';
+import { competitionsApi, isUsingLocalCompetitionsFallback } from '../utils/competitionsApi';
 
 /**
  * Keeps every connected participant & admin screen synchronized in real time
@@ -15,7 +15,7 @@ export function useCompetitionsSync(
   onSyncRef.current = onSync;
 
   useEffect(() => {
-    if (!enabled || typeof window === 'undefined') return;
+    if (!enabled || typeof window === 'undefined' || isUsingLocalCompetitionsFallback()) return;
 
     let closed = false;
     let sseConnected = false;
@@ -34,9 +34,18 @@ export function useCompetitionsSync(
     };
 
     const pollVersion = async () => {
-      if (closed) return;
+      if (closed || isUsingLocalCompetitionsFallback()) {
+        es?.close();
+        es = null;
+        return;
+      }
       try {
         const res = await competitionsApi.getVersion();
+        if (isUsingLocalCompetitionsFallback()) {
+          es?.close();
+          es = null;
+          return;
+        }
         handleVersion(res.version);
       } catch {
         // ignore transient network errors
@@ -62,6 +71,10 @@ export function useCompetitionsSync(
       });
       es.onerror = () => {
         sseConnected = false;
+        if (isUsingLocalCompetitionsFallback()) {
+          es?.close();
+          es = null;
+        }
       };
     } catch {
       sseConnected = false;
@@ -82,6 +95,12 @@ export function useCompetitionsSync(
 
     // Gentle backup interval only when SSE isn't actively open
     const interval = window.setInterval(() => {
+      if (isUsingLocalCompetitionsFallback()) {
+        window.clearInterval(interval);
+        es?.close();
+        es = null;
+        return;
+      }
       if (!sseConnected && document.visibilityState === 'visible') {
         pollVersion();
       }

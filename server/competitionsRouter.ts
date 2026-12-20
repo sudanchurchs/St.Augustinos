@@ -195,19 +195,6 @@ function clearGateCookie(req: Request, res: Response): void {
   emitCookieValue(req, res, GATE_COOKIE_NAME, '', 0);
 }
 
-function requireCompetitionsGate(req: Request, res: Response, next: NextFunction): void {
-  const token = extractGateToken(req);
-  if (!isGateSessionValid(token)) {
-    res.status(401).json({
-      ok: false,
-      gateLocked: true,
-      error: 'لوحة المسابقات محمية بكلمة مرور. يرجى إدخال كلمة المرور أولاً.',
-    });
-    return;
-  }
-  next();
-}
-
 interface AuthedRequest extends Request {
   compUser?: CompetitionUser;
   compSessionToken?: string;
@@ -494,8 +481,10 @@ export function createCompetitionsRouter(): express.Router {
     });
   });
 
-  // Enforce the access gate on EVERY subsequent /api/competitions/* endpoint
-  router.use(requireCompetitionsGate);
+  // Note: Public/participant routes below are accessible directly via isolated #competition links
+  // so participants land straight on Login / Register without entering the dashboard gate password.
+  // The /gate/* endpoints stay enforced when entering from the main Attendance/Visitation login screen,
+  // and ALL /admin/* routes remain strictly protected by requireAdmin.
 
   // =====================================================================
   // REAL-TIME SYNC (Version ping + SSE push — no private data leaked)

@@ -1,0 +1,1338 @@
+import type {
+  AuditLogEntry,
+  AttemptAnswerRecord,
+  CompetitionAttempt,
+  CompetitionPart,
+  CompetitionQuestion,
+  CompetitionSeries,
+  CompetitionsSettings,
+  CompetitionUserPublic,
+  ImportBatchRecord,
+  PublicCompetitionQuestion,
+  PublicCompetitionSummary,
+  PublishValidationIssue,
+  SubmittedAnswerValue,
+  SupportTicket,
+  SupportTicketStatus,
+  SupportTicketType,
+} from '../types/competitions';
+import {
+  buildCompetitionSlug,
+  computeExactPercentage,
+  computeStarRating,
+  getCompetitionSlugAliases,
+} from './competitionsShared';
+
+const LOCAL_DB_KEY = 'st_aug_comp_local_db_v1';
+const LOCAL_USER_SESSION_KEY = 'st_aug_comp_local_uid_v1';
+const LOCAL_GATE_KEY = 'st_aug_comp_local_gate_v1';
+
+// Salted SHA-256 hashes (no plaintext passwords in client bundle)
+const DEFAULT_GATE_HASH =
+  'st_aug_gate_salt_v1_98a2f:52ce5c416337e66f3d5386ba29acd76e9356076e2d85b4c612786b1a3a87f2e6';
+const DEFAULT_PRIMARY_ADMIN_NAME = 'جرجس سمير';
+const DEFAULT_PRIMARY_ADMIN_HASH =
+  'st_aug_admin_salt_v1_4c7e1:fb5f5d964c7a50e05cc510aaaebaabd0c23163e2cbeb73fe5a4e9b0ab922ba8a';
+
+interface LocalUser {
+  id: string;
+  fullName: string;
+  phone: string;
+  rawPhone: string;
+  email?: string;
+  passwordHash: string;
+  role: 'admin' | 'participant';
+  isPrimaryAdmin?: boolean;
+  isActive: boolean;
+  isImportedPlaceholder?: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+interface LocalDb {
+  version: number;
+  updatedAt: string;
+  adminClaimed: boolean;
+  series: CompetitionSeries[];
+  competitions: CompetitionPart[];
+  questions: CompetitionQuestion[];
+  users: LocalUser[];
+  attempts: CompetitionAttempt[];
+  supportTickets: SupportTicket[];
+  auditLogs: AuditLogEntry[];
+  imports: ImportBatchRecord[];
+  settings: CompetitionsSettings;
+}
+
+function makeId(prefix: string): string {
+  return `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+}
+
+function normalizeDigits(raw: string): string {
+  return String(raw ?? '')
+    .replace(/[٠-٩]/g, (d) => String(d.charCodeAt(0) - 0x0660))
+    .replace(/[۰-۹]/g, (d) => String(d.charCodeAt(0) - 0x06f0));
+}
+
+function normalizeName(raw: string): string {
+  return normalizeDigits(raw)
+    .replace(/[\u200B-\u200F\u202A-\u202E\u2066-\u2069]/g, '')
+    .replace(/[\u064B-\u065F\u0670]/g, '')
+    .replace(/[أإآٱ]/g, 'ا')
+    .replace(/ة/g, 'ه')
+    .replace(/ى/g, 'ي')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
+}
+
+function validateTripartiteName(raw: string): { ok: true; fullName: string } | { ok: false; error: string } {
+  const cleaned = String(raw ?? '').replace(/\s+/g, ' ').trim();
+  const words = cleaned.split(/\s+/).filter(Boolean);
+  if (words.length < 3) {
+    return {
+      ok: false,
+      error: 'يرجى إدخال الاسم الثلاثي كاملاً (ثلاثة أسماء على الأقل، مثال: مينا عادل فوزي).',
+    };
+  }
+  return { ok: true, fullName: cleaned };
+}
+
+function validateAdminName(raw: string): { ok: true; fullName: string } | { ok: false; error: string } {
+  const cleaned = String(raw ?? '').replace(/\s+/g, ' ').trim();
+  if (cleaned.length < 2) {
+    return { ok: false, error: 'يرجى إدخال اسم حساب الأدمن.' };
+  }
+  return { ok: true, fullName: cleaned };
+}
+
+function normalizePhone(raw: string): { ok: true; phone: string; rawPhone: string } | { ok: false; error: string } {
+  const rawPhone = String(raw ?? '').trim();
+  const digits = normalizeDigits(rawPhone).replace(/[^\d]/g, '');
+  if (digits.length < 7) {
+    return { ok: false, error: 'يرجى إدخال رقم تليفون صحيح (7 أرقام على الأقل).' };
+  }
+  return { ok: true, phone: digits, rawPhone };
+}
+
+async function sha256Hex(text: string): Promise<string> {
+  if (typeof crypto !== 'undefined' && crypto.subtle) {
+    const data = new TextEncoder().encode(text);
+    const digest = await crypto.subtle.digest('SHA-256', data);
+    return Array.from(new Uint8Array(digest))
+      .map((b) => b.toString(16).padStart(2, '0'))
+      .join('');
+  }
+  // Minimal deterministic fallback (only if crypto.subtle unavailable)
+  let h1 = 0xdeadbeef ^ text.length;
+  let h2 = 0x41c6ce57 ^ text.length;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text.charCodeAt(i);
+    h1 = Math.imul(h1 ^ ch, 2654435761);
+    h2 = Math.imul(h2 ^ ch, 1597334677);
+  }
+  h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
+  h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
+  return `${(h1 >>> 0).toString(16).padStart(8, '0')}${(h2 >>> 0).toString(16).padStart(8, '0')}`;
+}
+
+async function hashPassword(password: string, salt?: string): Promise<string> {
+  const s = salt || `local_${Math.random().toString(36).slice(2, 12)}`;
+  const hex = await sha256Hex(`${s}:${password}`);
+  return `${s}:${hex}`;
+}
+
+async function verifyPassword(password: string, storedHash: string): Promise<boolean> {
+  const idx = storedHash.indexOf(':');
+  if (idx === -1) return false;
+  const salt = storedHash.slice(0, idx);
+  const expected = storedHash.slice(idx + 1);
+  const actual = await sha256Hex(`${salt}:${password}`);
+  return actual === expected;
+}
+
+function buildSeedDb(): LocalDb {
+  const now = new Date().toISOString();
+  const seriesId = 'series-matthew-demo';
+  const comp1Id = 'comp-matthew-part-1';
+
+  return {
+    version: 1,
+    updatedAt: now,
+    adminClaimed: true,
+    series: [
+      {
+        id: seriesId,
+        title: 'إنجيل متى',
+        description:
+          'مسابقة دراسية متسلسلة في إنجيل معلمنا متى البشير، مقسمة إلى أجزاء متتابعة لشباب الجامعة والخريجين.',
+        sortOrder: 1,
+        status: 'active',
+        createdAt: now,
+        updatedAt: now,
+      },
+    ],
+    competitions: [
+      {
+        id: comp1Id,
+        seriesId,
+        title: 'إنجيل متى - الجزء الأول (ج1)',
+        partNumber: 1,
+        description:
+          'الأصحاحات من 1 إلى 7: ميلاد الرب يسوع، المعمودية، التجربة على الجبل، والموعظة على الجبل.',
+        slug: 'matthew-1',
+        status: 'published',
+        maxAttempts: 1,
+        showCorrectAnswersAfterSubmit: true,
+        timerMinutes: null,
+        publishedAt: now,
+        createdAt: now,
+        updatedAt: now,
+      },
+      {
+        id: 'comp-matthew-part-2',
+        seriesId,
+        title: 'إنجيل متى - الجزء الثاني (ج2)',
+        partNumber: 2,
+        description: 'الأصحاحات من 8 إلى 14: المعجزات وإرسالية التلاميذ وأمثال الملكوت (مسودة).',
+        slug: 'matthew-2',
+        status: 'draft',
+        maxAttempts: 1,
+        showCorrectAnswersAfterSubmit: true,
+        timerMinutes: null,
+        publishedAt: null,
+        createdAt: now,
+        updatedAt: now,
+      },
+      {
+        id: 'comp-matthew-part-3',
+        seriesId,
+        title: 'إنجيل متى - الجزء الثالث (ج3)',
+        partNumber: 3,
+        description: 'الأصحاحات من 15 إلى 21: اعتراف بطرس، التجلي، ودخول أورشليم (مسودة).',
+        slug: 'matthew-3',
+        status: 'draft',
+        maxAttempts: 1,
+        showCorrectAnswersAfterSubmit: true,
+        timerMinutes: null,
+        publishedAt: null,
+        createdAt: now,
+        updatedAt: now,
+      },
+      {
+        id: 'comp-matthew-part-4',
+        seriesId,
+        title: 'إنجيل متى - الجزء الرابع (ج4)',
+        partNumber: 4,
+        description: 'الأصحاحات من 22 إلى 28: حديث الزيتون، الآلام، القيامة، والإرسالية العظمى (مسودة).',
+        slug: 'matthew-4',
+        status: 'draft',
+        maxAttempts: 1,
+        showCorrectAnswersAfterSubmit: true,
+        timerMinutes: null,
+        publishedAt: null,
+        createdAt: now,
+        updatedAt: now,
+      },
+    ],
+    questions: [
+      {
+        id: 'q-mat-1',
+        competitionId: comp1Id,
+        type: 'mcq',
+        text: 'في أي مدينة وُلد الرب يسوع المسيح كما ورد في الأصحاح الثاني من إنجيل متى؟',
+        points: 2,
+        sortOrder: 1,
+        allowMultiple: false,
+        options: [
+          { id: 'opt-m1-a', text: 'الناصرة' },
+          { id: 'opt-m1-b', text: 'بيت لحم اليهودية' },
+          { id: 'opt-m1-c', text: 'كفر ناحوم' },
+          { id: 'opt-m1-d', text: 'أريحا' },
+        ],
+        correctOptionIds: ['opt-m1-b'],
+        explanation: 'وُلد يسوع في بيت لحم اليهودية في أيام هيرودس الملك (متى 2: 1).',
+        createdAt: now,
+        updatedAt: now,
+      },
+      {
+        id: 'q-mat-2',
+        competitionId: comp1Id,
+        type: 'mcq',
+        text: 'اختر الهدايا التي قدمها المجوس للطفل يسوع (يمكن اختيار أكثر من إجابة):',
+        points: 3,
+        sortOrder: 2,
+        allowMultiple: true,
+        options: [
+          { id: 'opt-m2-a', text: 'ذهب' },
+          { id: 'opt-m2-b', text: 'فضة' },
+          { id: 'opt-m2-c', text: 'لبان' },
+          { id: 'opt-m2-d', text: 'مُرّ' },
+        ],
+        correctOptionIds: ['opt-m2-a', 'opt-m2-c', 'opt-m2-d'],
+        explanation: 'فتحوا كنوزهم وقدموا له هدايا: ذهباً ولباناً ومراً (متى 2: 11).',
+        createdAt: now,
+        updatedAt: now,
+      },
+      {
+        id: 'q-mat-3',
+        competitionId: comp1Id,
+        type: 'true_false',
+        text: 'مكث الرب يسوع في البرية أربعين نهاراً وأربعين ليلة صائماً قبل أن يتقدم إليه المجرب.',
+        points: 2,
+        sortOrder: 3,
+        correctBoolean: true,
+        explanation: 'صحيح، صام الرب أربعين نهاراً وأربعين ليلة ثم جاع أخيراً (متى 4: 2).',
+        createdAt: now,
+        updatedAt: now,
+      },
+      {
+        id: 'q-mat-4',
+        competitionId: comp1Id,
+        type: 'table_matching',
+        text: 'صل كل عبارة من التطويبات (متى 5) بالوعد المقابل لها:',
+        points: 3,
+        sortOrder: 4,
+        partialCredit: true,
+        choices: [
+          { id: 'ch-m4-1', text: 'لأن لهم ملكوت السماوات' },
+          { id: 'ch-m4-2', text: 'لأنهم يرثون الأرض' },
+          { id: 'ch-m4-3', text: 'لأنهم يعاينون الله' },
+          { id: 'ch-m4-4', text: 'لأنهم يُدعون أبناء الله' },
+        ],
+        rows: [
+          { id: 'rw-m4-1', prompt: 'طوبى للمساكين بالروح', correctChoiceId: 'ch-m4-1' },
+          { id: 'rw-m4-2', prompt: 'طوبى للودعاء', correctChoiceId: 'ch-m4-2' },
+          { id: 'rw-m4-3', prompt: 'طوبى لأنقياء القلب', correctChoiceId: 'ch-m4-3' },
+          { id: 'rw-m4-4', prompt: 'طوبى لصانعي السلام', correctChoiceId: 'ch-m4-4' },
+        ],
+        explanation: 'وردت التطويبات في بداية الموعظة على الجبل (متى 5: 3-9).',
+        createdAt: now,
+        updatedAt: now,
+      },
+    ],
+    users: [
+      {
+        id: 'usr-adm-primary',
+        fullName: DEFAULT_PRIMARY_ADMIN_NAME,
+        phone: 'admin-primary-gerges',
+        rawPhone: '',
+        passwordHash: DEFAULT_PRIMARY_ADMIN_HASH,
+        role: 'admin',
+        isPrimaryAdmin: true,
+        isActive: true,
+        createdAt: now,
+        updatedAt: now,
+      },
+    ],
+    attempts: [],
+    supportTickets: [],
+    auditLogs: [],
+    imports: [],
+    settings: {
+      supportWhatsAppNumber: '',
+      supportWelcomeText:
+        'هل تواجه مشكلة في تسجيل الدخول أو المسابقات؟ أرسل رسالتك وسيتواصل معك مسؤول المسابقات قريباً.',
+    },
+  };
+}
+
+let memoryDb: LocalDb | null = null;
+
+function loadDb(): LocalDb {
+  if (memoryDb) return memoryDb;
+  try {
+    const raw = typeof localStorage !== 'undefined' ? localStorage.getItem(LOCAL_DB_KEY) : null;
+    if (raw) {
+      const parsed = JSON.parse(raw) as LocalDb;
+      if (parsed && Array.isArray(parsed.series) && Array.isArray(parsed.competitions)) {
+        memoryDb = parsed;
+        return parsed;
+      }
+    }
+  } catch {
+    // ignore corrupt localStorage
+  }
+  const seeded = buildSeedDb();
+  saveDb(seeded);
+  return seeded;
+}
+
+function saveDb(db: LocalDb): void {
+  db.version = (db.version || 0) + 1;
+  db.updatedAt = new Date().toISOString();
+  memoryDb = db;
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(LOCAL_DB_KEY, JSON.stringify(db));
+    }
+  } catch {
+    // ignore quota errors
+  }
+}
+
+function getCurrentUser(db: LocalDb): LocalUser | null {
+  try {
+    const uid =
+      typeof localStorage !== 'undefined' ? localStorage.getItem(LOCAL_USER_SESSION_KEY) : null;
+    if (!uid) return null;
+    return db.users.find((u) => u.id === uid && u.isActive) || null;
+  } catch {
+    return null;
+  }
+}
+
+function setCurrentUserId(id: string | null): void {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    if (id) localStorage.setItem(LOCAL_USER_SESSION_KEY, id);
+    else localStorage.removeItem(LOCAL_USER_SESSION_KEY);
+  } catch {
+    // ignore
+  }
+}
+
+function toPublicUser(u: LocalUser, attemptCount = 0): CompetitionUserPublic {
+  return {
+    id: u.id,
+    fullName: u.fullName,
+    phone: u.phone,
+    rawPhone: u.rawPhone,
+    email: u.email,
+    role: u.role,
+    isPrimaryAdmin: u.isPrimaryAdmin,
+    isActive: u.isActive,
+    isImportedPlaceholder: u.isImportedPlaceholder,
+    attemptCount,
+    createdAt: u.createdAt,
+  };
+}
+
+function sanitizeQuestion(q: CompetitionQuestion): PublicCompetitionQuestion {
+  return {
+    id: q.id,
+    competitionId: q.competitionId,
+    type: q.type,
+    text: q.text,
+    points: q.points,
+    sortOrder: q.sortOrder,
+    allowMultiple: q.allowMultiple,
+    options: q.options?.map((o) => ({ id: o.id, text: o.text })),
+    choices: q.choices?.map((c) => ({ id: c.id, text: c.text })),
+    rows: q.rows?.map((r) => ({ id: r.id, prompt: r.prompt })),
+  };
+}
+
+function buildSummary(
+  comp: CompetitionPart,
+  seriesTitle: string,
+  allQuestions: CompetitionQuestion[],
+  userAttempts: CompetitionAttempt[]
+): PublicCompetitionSummary {
+  const qs = allQuestions.filter((q) => q.competitionId === comp.id);
+  const totalPoints = Math.round(qs.reduce((s, q) => s + (Number(q.points) || 0), 0) * 100) / 100;
+  const mine = userAttempts.filter((a) => a.competitionId === comp.id);
+  const finished = mine.filter((a) => a.status !== 'in_progress');
+  const inProgress = mine.find((a) => a.status === 'in_progress');
+  let best: CompetitionAttempt | null = null;
+  for (const att of finished) {
+    if (!best || (att.exactPercentage ?? att.percentage) > (best.exactPercentage ?? best.percentage)) {
+      best = att;
+    }
+  }
+  const bestPct = best ? best.exactPercentage ?? computeExactPercentage(best.score, best.totalPoints) : null;
+  const bestStars = best ? best.stars ?? computeStarRating(bestPct ?? 0) : null;
+  const userStatus: 'not_started' | 'in_progress' | 'completed' = inProgress
+    ? 'in_progress'
+    : finished.length > 0
+    ? 'completed'
+    : 'not_started';
+  const sorted = [...mine].sort(
+    (a, b) =>
+      new Date(b.submittedAt || b.startedAt).getTime() -
+      new Date(a.submittedAt || a.startedAt).getTime()
+  );
+
+  return {
+    ...comp,
+    seriesTitle,
+    questionCount: qs.length,
+    totalPoints,
+    userAttemptsCount: finished.length,
+    userBestScore: best ? best.score : null,
+    userBestPercentage: best ? best.percentage : null,
+    userBestExactPercentage: bestPct,
+    userBestStars: bestStars,
+    userLastAttemptId: sorted[0]?.id ?? null,
+    userHasInProgress: Boolean(inProgress),
+    userCanStart: comp.status === 'published' && (Boolean(inProgress) || finished.length < (comp.maxAttempts || 1)),
+    userStatus,
+  };
+}
+
+function gradeQuestionLocal(
+  q: CompetitionQuestion,
+  ans: SubmittedAnswerValue | undefined
+): { isCorrect: boolean; earnedPoints: number } {
+  const maxPts = Number(q.points) || 0;
+  if (!ans) return { isCorrect: false, earnedPoints: 0 };
+
+  if (q.type === 'true_false' && ans.type === 'true_false') {
+    const ok = typeof ans.selectedBoolean === 'boolean' && ans.selectedBoolean === q.correctBoolean;
+    return { isCorrect: ok, earnedPoints: ok ? maxPts : 0 };
+  }
+  if (q.type === 'mcq' && ans.type === 'mcq') {
+    const expected = new Set(q.correctOptionIds || []);
+    const got = new Set(ans.selectedOptionIds || []);
+    const ok = expected.size > 0 && expected.size === got.size && [...expected].every((id) => got.has(id));
+    return { isCorrect: ok, earnedPoints: ok ? maxPts : 0 };
+  }
+  if (q.type === 'table_matching' && ans.type === 'table_matching') {
+    const rows = q.rows || [];
+    if (rows.length === 0) return { isCorrect: false, earnedPoints: 0 };
+    let matched = 0;
+    for (const r of rows) {
+      if (ans.rowSelections?.[r.id] === r.correctChoiceId) matched++;
+    }
+    const allCorrect = matched === rows.length;
+    if (q.partialCredit !== false) {
+      const earned = Math.round(((matched / rows.length) * maxPts) * 100) / 100;
+      return { isCorrect: allCorrect, earnedPoints: earned };
+    }
+    return { isCorrect: allCorrect, earnedPoints: allCorrect ? maxPts : 0 };
+  }
+  return { isCorrect: false, earnedPoints: 0 };
+}
+
+function validateForPublish(comp: CompetitionPart, qs: CompetitionQuestion[]): PublishValidationIssue[] {
+  const issues: PublishValidationIssue[] = [];
+  if (!comp.title.trim()) issues.push({ message: 'عنوان المسابقة مطلوب.' });
+  if (qs.length === 0) issues.push({ message: 'يجب إضافة سؤال واحد على الأقل قبل النشر.' });
+  qs.forEach((q, idx) => {
+    if (!q.text.trim()) issues.push({ message: `السؤال ${idx + 1} فارغ.` });
+    if (q.type === 'true_false' && typeof q.correctBoolean !== 'boolean') {
+      issues.push({ message: `السؤال ${idx + 1} (صح/خطأ) بدون إجابة صحيحة محددة.` });
+    }
+    if (q.type === 'mcq' && (!q.options || q.options.length < 2 || !q.correctOptionIds?.length)) {
+      issues.push({ message: `السؤال ${idx + 1} (اختيار من متعدد) يحتاج خيارين وإجابة صحيحة.` });
+    }
+    if (q.type === 'table_matching' && (!q.rows?.length || !q.choices?.length)) {
+      issues.push({ message: `السؤال ${idx + 1} (مطابقة) غير مكتمل.` });
+    }
+  });
+  return issues;
+}
+
+function fail(error: string, status = 400, extra?: Record<string, unknown>): never {
+  const err = new Error(error) as Error & { status: number } & Record<string, unknown>;
+  err.status = status;
+  if (extra) Object.assign(err, extra);
+  throw err;
+}
+
+function ensureAdminLocal(db: LocalDb): LocalUser {
+  const u = getCurrentUser(db);
+  if (!u) fail('يرجى تسجيل الدخول بحساب المسؤول.', 401);
+  if (u.role !== 'admin') fail('هذه العملية متاحة لمسؤول المسابقات فقط.', 403);
+  return u;
+}
+
+function ensureUniqueSlug(desired: string, existing: CompetitionPart[], ignoreId?: string): string {
+  const base = desired || 'competition';
+  let candidate = base;
+  let counter = 2;
+  const used = new Set(existing.filter((c) => c.id !== ignoreId).map((c) => c.slug.toLowerCase()));
+  while (used.has(candidate.toLowerCase())) {
+    candidate = `${base}-${counter++}`;
+  }
+  return candidate;
+}
+
+export async function handleLocalCompetitionsRequest(
+  path: string,
+  options: RequestInit = {}
+): Promise<unknown> {
+  const method = (options.method || 'GET').toUpperCase();
+  const [pathname, queryString = ''] = path.split('?');
+  const params = new URLSearchParams(queryString);
+  const body = options.body ? (JSON.parse(String(options.body)) as Record<string, unknown>) : {};
+  const db = loadDb();
+
+  // ---- Gate ----
+  if (pathname === '/gate/status' && method === 'GET') {
+    const unlocked =
+      typeof sessionStorage !== 'undefined' && sessionStorage.getItem(LOCAL_GATE_KEY) === '1';
+    return { ok: true, unlocked };
+  }
+  if (pathname === '/gate/verify' && method === 'POST') {
+    const pw = String(body.password ?? '');
+    const ok = await verifyPassword(normalizeDigits(pw).trim(), DEFAULT_GATE_HASH);
+    if (!ok) {
+      fail('كلمة المرور غير صحيحة. لا يمكن فتح لوحة المسابقات بدون كلمة المرور الصحيحة.', 401);
+    }
+    if (typeof sessionStorage !== 'undefined') sessionStorage.setItem(LOCAL_GATE_KEY, '1');
+    return { ok: true, unlocked: true, gateToken: 'local-gate-unlocked' };
+  }
+  if (pathname === '/gate/lock' && method === 'POST') {
+    if (typeof sessionStorage !== 'undefined') sessionStorage.removeItem(LOCAL_GATE_KEY);
+    return { ok: true, unlocked: false };
+  }
+
+  // ---- Version & Meta ----
+  if (pathname === '/version' && method === 'GET') {
+    return { ok: true, version: db.version, updatedAt: db.updatedAt };
+  }
+  if (pathname === '/meta' && method === 'GET') {
+    return {
+      ok: true,
+      adminConfigured: true,
+      envAdminActive: false,
+      supportWhatsAppNumber: db.settings.supportWhatsAppNumber,
+      supportWelcomeText: db.settings.supportWelcomeText,
+    };
+  }
+
+  // ---- Auth ----
+  if (pathname === '/auth/me' && method === 'GET') {
+    const u = getCurrentUser(db);
+    const cnt = u ? db.attempts.filter((a) => a.userId === u.id && a.status !== 'in_progress').length : 0;
+    return { ok: true, user: u ? toPublicUser(u, cnt) : null };
+  }
+  if (pathname === '/auth/logout' && method === 'POST') {
+    setCurrentUserId(null);
+    return { ok: true };
+  }
+  if (pathname === '/auth/login' && method === 'POST') {
+    const rawName = String(body.fullName ?? '').trim();
+    const pw = String(body.password ?? '');
+    const norm = normalizeName(rawName);
+    if (!norm || !pw) fail('يرجى إدخال الاسم وكلمة المرور.', 400);
+    const found = db.users.find(
+      (u) => !u.isImportedPlaceholder && normalizeName(u.fullName) === norm
+    );
+    if (!found) fail('لم يتم العثور على حساب بهذا الاسم.', 401);
+    if (!found.isActive) fail('تم إيقاف هذا الحساب مؤقتاً.', 403);
+    const valid =
+      (await verifyPassword(pw, found.passwordHash)) ||
+      (await verifyPassword(normalizeDigits(pw).trim(), found.passwordHash));
+    if (!valid) fail('كلمة المرور غير صحيحة.', 401);
+    setCurrentUserId(found.id);
+    const cnt = db.attempts.filter((a) => a.userId === found.id && a.status !== 'in_progress').length;
+    return { ok: true, token: `local_${found.id}`, user: toPublicUser(found, cnt) };
+  }
+  if (pathname === '/auth/register' && method === 'POST') {
+    const nameCheck = validateTripartiteName(String(body.fullName ?? ''));
+    if (!nameCheck.ok) fail(nameCheck.error, 400);
+    const phoneCheck = normalizePhone(String(body.phone ?? ''));
+    if (!phoneCheck.ok) fail(phoneCheck.error, 400);
+    const pw = String(body.password ?? '');
+    const cpw = String(body.confirmPassword ?? '');
+    if (pw.length < 4) fail('كلمة المرور يجب أن تكون 4 أحرف أو أرقام على الأقل.', 400);
+    if (pw !== cpw) fail('كلمتا المرور غير متطابقتين.', 400);
+    const normName = normalizeName(nameCheck.fullName);
+    if (db.users.some((u) => !u.isImportedPlaceholder && normalizeName(u.fullName) === normName)) {
+      fail('يوجد حساب مسجل بهذا الاسم بالفعل. يمكنك تسجيل الدخول مباشرة.', 409);
+    }
+    if (db.users.some((u) => !u.isImportedPlaceholder && u.phone === phoneCheck.phone)) {
+      fail('رقم التليفون مسجل بحساب آخر بالفعل.', 409);
+    }
+    const now = new Date().toISOString();
+    const user: LocalUser = {
+      id: makeId('usr'),
+      fullName: nameCheck.fullName,
+      phone: phoneCheck.phone,
+      rawPhone: phoneCheck.rawPhone,
+      email: String(body.email ?? '').trim() || undefined,
+      passwordHash: await hashPassword(pw),
+      role: 'participant',
+      isActive: true,
+      createdAt: now,
+      updatedAt: now,
+    };
+    db.users.push(user);
+    saveDb(db);
+    setCurrentUserId(user.id);
+    return { ok: true, token: `local_${user.id}`, user: toPublicUser(user, 0) };
+  }
+  if (pathname === '/auth/change-password' && method === 'POST') {
+    const u = getCurrentUser(db);
+    if (!u) fail('يرجى تسجيل الدخول أولاً.', 401);
+    const cur = String(body.currentPassword ?? '');
+    const next = String(body.newPassword ?? '');
+    const conf = String(body.confirmPassword ?? '');
+    if (!(await verifyPassword(cur, u.passwordHash))) fail('كلمة المرور الحالية غير صحيحة.', 400);
+    if (next.length < 4) fail('كلمة المرور الجديدة قصيرة جداً.', 400);
+    if (next !== conf) fail('تأكيد كلمة المرور غير مطابق.', 400);
+    u.passwordHash = await hashPassword(next);
+    u.updatedAt = new Date().toISOString();
+    saveDb(db);
+    return { ok: true };
+  }
+
+  // ---- Support ----
+  if (pathname === '/support' && method === 'POST') {
+    const u = getCurrentUser(db);
+    const now = new Date().toISOString();
+    const ticket: SupportTicket = {
+      id: makeId('tkt'),
+      userId: u?.id,
+      fullName: String(body.fullName ?? '').trim(),
+      phone: String(body.phone ?? '').trim(),
+      type: (body.type as SupportTicketType) || 'other',
+      message: String(body.message ?? '').trim(),
+      status: 'new',
+      createdAt: now,
+      updatedAt: now,
+    };
+    if (!ticket.fullName || !ticket.phone || ticket.message.length < 5) {
+      fail('يرجى تعبئة الاسم ورقم التليفون وتفاصيل المشكلة.', 400);
+    }
+    db.supportTickets.unshift(ticket);
+    saveDb(db);
+    return { ok: true, ticket };
+  }
+
+  // ---- Public list & play ----
+  if (pathname === '/public' && method === 'GET') {
+    const u = getCurrentUser(db);
+    const userAttempts = u ? db.attempts.filter((a) => a.userId === u.id) : [];
+    const series = [...db.series]
+      .filter((s) => s.status === 'active')
+      .sort((a, b) => a.sortOrder - b.sortOrder)
+      .map((s) => ({
+        ...s,
+        competitions: db.competitions
+          .filter((c) => c.seriesId === s.id && (c.status === 'published' || c.status === 'archived'))
+          .sort((a, b) => a.partNumber - b.partNumber)
+          .map((c) => buildSummary(c, s.title, db.questions, userAttempts)),
+      }))
+      .filter((s) => s.competitions.length > 0);
+    return { ok: true, series };
+  }
+
+  const bySlugMatch = pathname.match(/^\/by-slug\/(.+)$/);
+  if (bySlugMatch && method === 'GET') {
+    const rawSlug = decodeURIComponent(bySlugMatch[1]).trim();
+    const aliases = new Set(getCompetitionSlugAliases(rawSlug).map((s) => s.toLowerCase()));
+    aliases.add(rawSlug.toLowerCase());
+    const u = getCurrentUser(db);
+    const comp = db.competitions.find((c) => aliases.has(c.slug.toLowerCase()));
+    if (!comp) fail('المسابقة المطلوبة غير موجودة.', 404);
+    if (u?.role !== 'admin' && comp.status !== 'published' && comp.status !== 'archived') {
+      fail('هذه المسابقة غير منشورة حالياً.', 404);
+    }
+    const series = db.series.find((s) => s.id === comp.seriesId);
+    const userAttempts = u ? db.attempts.filter((a) => a.userId === u.id && a.competitionId === comp.id) : [];
+    return {
+      ok: true,
+      competition: buildSummary(comp, series?.title || 'سلسلة عامة', db.questions, userAttempts),
+      attempts: userAttempts
+        .sort((a, b) => new Date(b.startedAt).getTime() - new Date(a.startedAt).getTime())
+        .map((a) => ({
+          id: a.id,
+          status: a.status,
+          score: a.score,
+          totalPoints: a.totalPoints,
+          percentage: a.percentage,
+          exactPercentage: a.exactPercentage ?? a.percentage,
+          stars: a.stars ?? computeStarRating(a.exactPercentage ?? a.percentage),
+          submittedAt: a.submittedAt,
+          startedAt: a.startedAt,
+        })),
+      requiresAuth: !u,
+    };
+  }
+
+  const startMatch = pathname.match(/^\/([^/]+)\/attempts\/start$/);
+  if (startMatch && method === 'POST') {
+    const u = getCurrentUser(db);
+    if (!u) fail('يجب تسجيل الدخول أولاً قبل بدء المسابقة.', 401);
+    const compId = decodeURIComponent(startMatch[1]);
+    const comp = db.competitions.find((c) => c.id === compId);
+    if (!comp || comp.status !== 'published') fail('هذه المسابقة غير متاحة حالياً.', 404);
+    const existing = db.attempts.find(
+      (a) => a.userId === u.id && a.competitionId === comp.id && a.status === 'in_progress'
+    );
+    const qs = db.questions
+      .filter((q) => q.competitionId === comp.id)
+      .sort((a, b) => a.sortOrder - b.sortOrder);
+    if (existing) {
+      return {
+        ok: true,
+        attempt: {
+          id: existing.id,
+          competitionId: comp.id,
+          startedAt: existing.startedAt,
+          draftAnswers: existing.draftAnswers || {},
+          status: existing.status,
+          timerMinutes: comp.timerMinutes,
+          lastSavedAt: existing.lastSavedAt || existing.startedAt,
+        },
+        competition: {
+          id: comp.id,
+          title: comp.title,
+          slug: comp.slug,
+          description: comp.description,
+          timerMinutes: comp.timerMinutes,
+          showCorrectAnswersAfterSubmit: comp.showCorrectAnswersAfterSubmit,
+        },
+        questions: qs.map(sanitizeQuestion),
+      };
+    }
+    const finishedCount = db.attempts.filter(
+      (a) => a.userId === u.id && a.competitionId === comp.id && a.status !== 'in_progress'
+    ).length;
+    if (finishedCount >= (comp.maxAttempts || 1)) {
+      fail('لقد استنفدت عدد المحاولات المسموح بها لهذه المسابقة.', 400);
+    }
+    const now = new Date().toISOString();
+    const totalPoints = Math.round(qs.reduce((s, q) => s + q.points, 0) * 100) / 100;
+    const att: CompetitionAttempt = {
+      id: makeId('att'),
+      competitionId: comp.id,
+      competitionTitle: comp.title,
+      seriesId: comp.seriesId,
+      seriesTitle: db.series.find((s) => s.id === comp.seriesId)?.title || '',
+      userId: u.id,
+      userFullName: u.fullName,
+      userPhone: u.rawPhone || u.phone,
+      source: 'website',
+      status: 'in_progress',
+      startedAt: now,
+      submittedAt: null,
+      lastSavedAt: now,
+      durationSeconds: null,
+      score: 0,
+      totalPoints,
+      percentage: 0,
+      exactPercentage: 0,
+      stars: 1,
+      correctCount: 0,
+      wrongCount: 0,
+      unansweredCount: qs.length,
+      draftAnswers: {},
+      answers: [],
+    };
+    db.attempts.push(att);
+    saveDb(db);
+    return {
+      ok: true,
+      attempt: {
+        id: att.id,
+        competitionId: comp.id,
+        startedAt: att.startedAt,
+        draftAnswers: {},
+        status: att.status,
+        timerMinutes: comp.timerMinutes,
+        lastSavedAt: now,
+      },
+      competition: {
+        id: comp.id,
+        title: comp.title,
+        slug: comp.slug,
+        description: comp.description,
+        timerMinutes: comp.timerMinutes,
+        showCorrectAnswersAfterSubmit: comp.showCorrectAnswersAfterSubmit,
+      },
+      questions: qs.map(sanitizeQuestion),
+    };
+  }
+
+  const draftMatch = pathname.match(/^\/attempts\/([^/]+)\/draft$/);
+  if (draftMatch && method === 'PUT') {
+    const u = getCurrentUser(db);
+    if (!u) fail('يرجى تسجيل الدخول.', 401);
+    const att = db.attempts.find((a) => a.id === decodeURIComponent(draftMatch[1]) && a.userId === u.id);
+    if (!att || att.status !== 'in_progress') fail('المحاولة غير متاحة للتعديل.', 404);
+    att.draftAnswers = (body.draftAnswers as Record<string, SubmittedAnswerValue>) || {};
+    att.lastSavedAt = new Date().toISOString();
+    saveDb(db);
+    return { ok: true, lastSavedAt: att.lastSavedAt };
+  }
+
+  const submitMatch = pathname.match(/^\/attempts\/([^/]+)\/submit$/);
+  if (submitMatch && method === 'POST') {
+    const u = getCurrentUser(db);
+    if (!u) fail('يرجى تسجيل الدخول.', 401);
+    const att = db.attempts.find((a) => a.id === decodeURIComponent(submitMatch[1]) && a.userId === u.id);
+    if (!att) fail('المحاولة غير موجودة.', 404);
+    const comp = db.competitions.find((c) => c.id === att.competitionId);
+    if (att.status !== 'in_progress') {
+      return {
+        ok: true,
+        alreadySubmitted: true,
+        attempt: att,
+        showCorrectAnswersAfterSubmit: comp?.showCorrectAnswersAfterSubmit !== false,
+      };
+    }
+    const answersMap = (body.answers as Record<string, SubmittedAnswerValue>) || att.draftAnswers || {};
+    const qs = db.questions
+      .filter((q) => q.competitionId === att.competitionId)
+      .sort((a, b) => a.sortOrder - b.sortOrder);
+    let score = 0;
+    let totalPoints = 0;
+    let correctCount = 0;
+    let wrongCount = 0;
+    let unansweredCount = 0;
+    const records: AttemptAnswerRecord[] = qs.map((q) => {
+      const val = answersMap[q.id];
+      const hasVal =
+        val &&
+        ((val.type === 'mcq' && val.selectedOptionIds.length > 0) ||
+          (val.type === 'true_false' && typeof val.selectedBoolean === 'boolean') ||
+          (val.type === 'table_matching' && Object.keys(val.rowSelections || {}).length > 0));
+      const { isCorrect, earnedPoints } = gradeQuestionLocal(q, val);
+      const maxPoints = Number(q.points) || 0;
+      const isPartiallyCorrect = !isCorrect && earnedPoints > 0 && earnedPoints < maxPoints;
+      score += earnedPoints;
+      totalPoints += maxPoints;
+      if (!hasVal) unansweredCount++;
+      else if (isCorrect) correctCount++;
+      else wrongCount++;
+      return {
+        questionId: q.id,
+        answer: val || null,
+        earnedPoints,
+        maxPoints,
+        isCorrect,
+        ...(isPartiallyCorrect ? { isPartiallyCorrect: true } : {}),
+        snapshot: {
+          questionId: q.id,
+          type: q.type,
+          text: q.text,
+          points: maxPoints,
+          sortOrder: q.sortOrder,
+          explanation: q.explanation,
+          allowMultiple: q.allowMultiple,
+          options: q.options,
+          correctOptionIds: q.correctOptionIds,
+          correctBoolean: q.correctBoolean,
+          choices: q.choices,
+          rows: q.rows,
+          partialCredit: q.partialCredit,
+        },
+      };
+    });
+    const now = new Date().toISOString();
+    score = Math.round(score * 100) / 100;
+    totalPoints = Math.round(totalPoints * 100) / 100;
+    const exactPercentage = computeExactPercentage(score, totalPoints);
+    att.score = score;
+    att.totalPoints = totalPoints;
+    att.exactPercentage = exactPercentage;
+    att.percentage = Math.round(exactPercentage);
+    att.stars = computeStarRating(exactPercentage);
+    att.correctCount = correctCount;
+    att.wrongCount = wrongCount;
+    att.unansweredCount = unansweredCount;
+    att.answers = records;
+    att.draftAnswers = {};
+    att.submittedAt = now;
+    att.durationSeconds = Math.max(
+      1,
+      Math.round((new Date(now).getTime() - new Date(att.startedAt).getTime()) / 1000)
+    );
+    att.status = 'completed';
+    saveDb(db);
+    return {
+      ok: true,
+      alreadySubmitted: false,
+      attempt: att,
+      showCorrectAnswersAfterSubmit: comp?.showCorrectAnswersAfterSubmit !== false,
+    };
+  }
+
+  if (pathname === '/my-attempts' && method === 'GET') {
+    const u = getCurrentUser(db);
+    if (!u) fail('يرجى تسجيل الدخول.', 401);
+    const list = db.attempts
+      .filter((a) => a.userId === u.id)
+      .sort((a, b) => new Date(b.submittedAt || b.startedAt).getTime() - new Date(a.submittedAt || a.startedAt).getTime())
+      .map((a) => {
+        const comp = db.competitions.find((c) => c.id === a.competitionId);
+        return {
+          id: a.id,
+          competitionId: a.competitionId,
+          competitionSlug: comp?.slug || '',
+          competitionTitle: a.competitionTitle,
+          seriesId: a.seriesId,
+          seriesTitle: a.seriesTitle,
+          score: a.score,
+          totalPoints: a.totalPoints,
+          percentage: a.percentage,
+          exactPercentage: a.exactPercentage ?? a.percentage,
+          stars: a.stars ?? computeStarRating(a.exactPercentage ?? a.percentage),
+          correctCount: a.correctCount,
+          wrongCount: a.wrongCount,
+          unansweredCount: a.unansweredCount,
+          startedAt: a.startedAt,
+          submittedAt: a.submittedAt,
+          durationSeconds: a.durationSeconds,
+          source: a.source,
+          status: a.status,
+          showCorrectAnswersAfterSubmit: comp?.showCorrectAnswersAfterSubmit !== false,
+        };
+      });
+    return { ok: true, attempts: list };
+  }
+
+  const attDetailMatch = pathname.match(/^\/attempts\/([^/]+)$/);
+  if (attDetailMatch && method === 'GET') {
+    const u = getCurrentUser(db);
+    if (!u) fail('يرجى تسجيل الدخول.', 401);
+    const att = db.attempts.find((a) => a.id === decodeURIComponent(attDetailMatch[1]));
+    if (!att) fail('المحاولة غير موجودة.', 404);
+    if (att.userId !== u.id && u.role !== 'admin') fail('غير مصرح.', 403);
+    const comp = db.competitions.find((c) => c.id === att.competitionId);
+    return {
+      ok: true,
+      attempt: att,
+      competitionSlug: comp?.slug || '',
+      showCorrectAnswersAfterSubmit: comp?.showCorrectAnswersAfterSubmit !== false || u.role === 'admin',
+    };
+  }
+
+  // ---- Admin APIs ----
+  if (pathname.startsWith('/admin/')) {
+    const adminUser = ensureAdminLocal(db);
+
+    if (pathname === '/admin/overview' && method === 'GET') {
+      const done = db.attempts.filter((a) => a.status !== 'in_progress');
+      const avgStars = done.length
+        ? Math.round((done.reduce((s, a) => s + (a.stars || 1), 0) / done.length) * 10) / 10
+        : 0;
+      return {
+        ok: true,
+        stats: {
+          seriesCount: db.series.length,
+          competitionsCount: db.competitions.length,
+          publishedCount: db.competitions.filter((c) => c.status === 'published').length,
+          draftCount: db.competitions.filter((c) => c.status === 'draft').length,
+          unpublishedCount: db.competitions.filter((c) => c.status === 'unpublished').length,
+          archivedCount: db.competitions.filter((c) => c.status === 'archived').length,
+          participantsCount: db.users.filter((u) => u.role === 'participant').length,
+          attemptsCount: done.length,
+          openTicketsCount: db.supportTickets.filter((t) => t.status !== 'resolved').length,
+          avgStars,
+        },
+      };
+    }
+
+    if (pathname === '/admin/covers/upload' && method === 'POST') {
+      const dataUrl = String(body.dataUrl ?? '');
+      if (!dataUrl.startsWith('data:image/')) fail('صيغة الصورة غير مدعومة.', 400);
+      return { ok: true, coverImageUrl: dataUrl, mimeType: 'image/jpeg' };
+    }
+
+    if (pathname === '/admin/series' && method === 'GET') {
+      return {
+        ok: true,
+        series: [...db.series]
+          .sort((a, b) => a.sortOrder - b.sortOrder)
+          .map((s) => ({
+            ...s,
+            competitionCount: db.competitions.filter((c) => c.seriesId === s.id).length,
+          })),
+      };
+    }
+    if (pathname === '/admin/series' && method === 'POST') {
+      const now = new Date().toISOString();
+      const s: CompetitionSeries = {
+        id: makeId('ser'),
+        title: String(body.title ?? '').trim(),
+        description: String(body.description ?? '').trim(),
+        sortOrder: Number(body.sortOrder) || db.series.length + 1,
+        status: 'active',
+        createdAt: now,
+        updatedAt: now,
+      };
+      if (!s.title) fail('يرجى إدخال عنوان السلسلة.', 400);
+      db.series.push(s);
+      saveDb(db);
+      return { ok: true, series: s };
+    }
+    const serIdMatch = pathname.match(/^\/admin\/series\/([^/]+)$/);
+    if (serIdMatch && method === 'PUT') {
+      const s = db.series.find((x) => x.id === decodeURIComponent(serIdMatch[1]));
+      if (!s) fail('السلسلة غير موجودة.', 404);
+      if (body.title !== undefined) s.title = String(body.title).trim();
+      if (body.description !== undefined) s.description = String(body.description).trim();
+      if (body.sortOrder !== undefined) s.sortOrder = Number(body.sortOrder) || s.sortOrder;
+      if (body.status === 'active' || body.status === 'archived') s.status = body.status;
+      s.updatedAt = new Date().toISOString();
+      saveDb(db);
+      return { ok: true, series: s };
+    }
+    if (serIdMatch && method === 'DELETE') {
+      const id = decodeURIComponent(serIdMatch[1]);
+      if (db.competitions.some((c) => c.seriesId === id)) {
+        fail('لا يمكن حذف سلسلة تحتوي على أجزاء.', 400);
+      }
+      db.series = db.series.filter((s) => s.id !== id);
+      saveDb(db);
+      return { ok: true };
+    }
+
+    if (pathname === '/admin/competitions' && method === 'GET') {
+      const sm = new Map(db.series.map((s) => [s.id, s.title]));
+      return {
+        ok: true,
+        competitions: db.competitions.map((c) => {
+          const qs = db.questions.filter((q) => q.competitionId === c.id);
+          return {
+            ...c,
+            seriesTitle: sm.get(c.seriesId) || 'سلسلة عامة',
+            questionCount: qs.length,
+            totalPoints: Math.round(qs.reduce((acc, q) => acc + q.points, 0) * 100) / 100,
+            attemptCount: db.attempts.filter((a) => a.competitionId === c.id && a.status !== 'in_progress').length,
+          };
+        }),
+      };
+    }
+    if (pathname === '/admin/competitions' && method === 'POST') {
+      const now = new Date().toISOString();
+      const series = db.series.find((s) => s.id === body.seriesId);
+      if (!series) fail('يرجى اختيار سلسلة صالحة.', 400);
+      const title = String(body.title ?? '').trim();
+      if (!title) fail('يرجى إدخال عنوان المسابقة.', 400);
+      const partNumber = Math.max(1, Math.round(Number(body.partNumber) || 1));
+      const slug = ensureUniqueSlug(
+        buildCompetitionSlug({
+          seriesTitle: series.title,
+          title,
+          partNumber,
+          customSlug: String(body.slug ?? '').trim() || undefined,
+        }),
+        db.competitions
+      );
+      const comp: CompetitionPart = {
+        id: makeId('comp'),
+        seriesId: series.id,
+        title,
+        partNumber,
+        description: String(body.description ?? '').trim(),
+        slug,
+        coverImageUrl: String(body.coverImageUrl ?? '').trim() || undefined,
+        status: 'draft',
+        maxAttempts: Math.max(1, Math.round(Number(body.maxAttempts) || 1)),
+        showCorrectAnswersAfterSubmit: body.showCorrectAnswersAfterSubmit !== false,
+        timerMinutes: body.timerMinutes ? Math.max(1, Math.round(Number(body.timerMinutes))) : null,
+        publishedAt: null,
+        createdAt: now,
+        updatedAt: now,
+      };
+      db.competitions.push(comp);
+      saveDb(db);
+      return { ok: true, competition: comp };
+    }
+    const compActionMatch = pathname.match(/^\/admin\/competitions\/([^/]+)\/(publish|unpublish|archive|duplicate|preview|questions)$/);
+    if (compActionMatch) {
+      const cid = decodeURIComponent(compActionMatch[1]);
+      const action = compActionMatch[2];
+      const comp = db.competitions.find((c) => c.id === cid);
+      if (!comp) fail('المسابقة غير موجودة.', 404);
+      if (action === 'publish' && method === 'POST') {
+        const qs = db.questions.filter((q) => q.competitionId === comp.id);
+        const issues = validateForPublish(comp, qs);
+        if (issues.length > 0) fail(issues[0].message, 400, { issues });
+        comp.status = 'published';
+        comp.publishedAt = new Date().toISOString();
+        comp.updatedAt = comp.publishedAt;
+        saveDb(db);
+        return { ok: true, competition: comp };
+      }
+      if (action === 'unpublish' && method === 'POST') {
+        comp.status = 'unpublished';
+        comp.updatedAt = new Date().toISOString();
+        saveDb(db);
+        return { ok: true, competition: comp };
+      }
+      if (action === 'archive' && method === 'POST') {
+        comp.status = 'archived';
+        comp.updatedAt = new Date().toISOString();
+        saveDb(db);
+        return { ok: true, competition: comp };
+      }
+      if (action === 'duplicate' && method === 'POST') {
+        const now = new Date().toISOString();
+        const newId = makeId('comp');
+        const copy: CompetitionPart = {
+          ...comp,
+          id: newId,
+          title: `${comp.title} (نسخة)`,
+          partNumber: comp.partNumber + 1,
+          slug: ensureUniqueSlug(`${comp.slug}-copy`, db.competitions),
+          status: 'draft',
+          publishedAt: null,
+          createdAt: now,
+          updatedAt: now,
+        };
+        db.competitions.push(copy);
+        db.questions
+          .filter((q) => q.competitionId === comp.id)
+          .forEach((q) => {
+            db.questions.push({ ...JSON.parse(JSON.stringify(q)), id: makeId('q'), competitionId: newId, createdAt: now, updatedAt: now });
+          });
+        saveDb(db);
+        return { ok: true, competition: copy };
+      }
+      if (action === 'preview' && method === 'GET') {
+        const qs = db.questions.filter((q) => q.competitionId === comp.id).sort((a, b) => a.sortOrder - b.sortOrder);
+        return {
+          ok: true,
+          competition: {
+            ...comp,
+            seriesTitle: db.series.find((s) => s.id === comp.seriesId)?.title || '',
+            totalPoints: Math.round(qs.reduce((s, q) => s + q.points, 0) * 100) / 100,
+          },
+          questions: qs.map(sanitizeQuestion),
+        };
+      }
+      if (action === 'questions' && method === 'GET') {
+        const qs = db.questions.filter((q) => q.competitionId === comp.id).sort((a, b) => a.sortOrder - b.sortOrder);
+        return {
+          ok: true,
+          competition: comp,
+          questions: qs,
+          attemptCount: db.attempts.filter((a) => a.competitionId === comp.id).length,
+        };
+      }
+      if (action === 'questions' && method === 'POST') {
+        const now = new Date().toISOString();
+        const qsCount = db.questions.filter((q) => q.competitionId === comp.id).length;
+        const q: CompetitionQuestion = {
+          ...(body as unknown as CompetitionQuestion),
+          id: makeId('q'),
+          competitionId: comp.id,
+          sortOrder: qsCount + 1,
+          points: Number(body.points) || 1,
+          createdAt: now,
+          updatedAt: now,
+        };
+        db.questions.push(q);
+        saveDb(db);
+        return { ok: true, question: q };
+      }
+    }
+    const compIdMatch = pathname.match(/^\/admin\/competitions\/([^/]+)$/);
+    if (compIdMatch && method === 'PUT') {
+      const comp = db.competitions.find((c) => c.id === decodeURIComponent(compIdMatch[1]));
+      if (!comp) fail('المسابقة غير موجودة.', 404);
+      if (body.seriesId !== undefined) comp.seriesId = String(body.seriesId);
+      if (body.title !== undefined) comp.title = String(body.title).trim();
+      if (body.description !== undefined) comp.description = String(body.description).trim();
+      if (body.partNumber !== undefined) comp.partNumber = Math.max(1, Math.round(Number(body.partNumber) || 1));
+      if (body.slug !== undefined && String(body.slug).trim()) {
+        comp.slug = ensureUniqueSlug(String(body.slug).trim(), db.competitions, comp.id);
+      }
+      if (body.coverImageUrl !== undefined) comp.coverImageUrl = String(body.coverImageUrl).trim() || undefined;
+      if (body.maxAttempts !== undefined) comp.maxAttempts = Math.max(1, Math.round(Number(body.maxAttempts) || 1));
+      if (body.showCorrectAnswersAfterSubmit !== undefined) {
+        comp.showCorrectAnswersAfterSubmit = Boolean(body.showCorrectAnswersAfterSubmit);
+      }
+      if (body.timerMinutes !== undefined) {
+        comp.timerMinutes = body.timerMinutes ? Math.max(1, Math.round(Number(body.timerMinutes))) : null;
+      }
+      comp.updatedAt = new Date().toISOString();
+      saveDb(db);
+      return { ok: true, competition: comp };
+    }
+    if (compIdMatch && method === 'DELETE') {
+      const id = decodeURIComponent(compIdMatch[1]);
+      db.competitions = db.competitions.filter((c) => c.id !== id);
+      db.questions = db.questions.filter((q) => q.competitionId !== id);
+      db.attempts = db.attempts.filter((a) => a.competitionId !== id);
+      saveDb(db);
+      return { ok: true };
+    }
+
+    const qIdMatch = pathname.match(/^\/admin\/questions\/([^/]+)$/);
+    if (qIdMatch && method === 'PUT') {
+      const q = db.questions.find((x) => x.id === decodeURIComponent(qIdMatch[1]));
+      if (!q) fail('السؤال غير موجود.', 404);
+      Object.assign(q, body, { id: q.id, competitionId: q.competitionId, updatedAt: new Date().toISOString() });
+      saveDb(db);
+      return { ok: true, question: q, recalculatedCount: 0 };
+    }
+    if (qIdMatch && method === 'DELETE') {
+      const id = decodeURIComponent(qIdMatch[1]);
+      db.questions = db.questions.filter((x) => x.id !== id);
+      saveDb(db);
+      return { ok: true, recalculatedCount: 0 };
+    }
+
+    if (pathname === '/admin/attempts' && method === 'GET') {
+      return { ok: true, attempts: db.attempts };
+    }
+    if (pathname === '/admin/users' && method === 'GET') {
+      const q = (params.get('search') || '').trim().toLowerCase();
+      const users = db.users
+        .filter((u) => !q || u.fullName.toLowerCase().includes(q) || u.rawPhone.includes(q))
+        .map((u) => toPublicUser(u, db.attempts.filter((a) => a.userId === u.id && a.status !== 'in_progress').length));
+      return { ok: true, users };
+    }
+    if (pathname === '/admin/users' && method === 'POST') {
+      const role = body.role === 'admin' ? 'admin' : 'participant';
+      if (role === 'admin' && !adminUser.isPrimaryAdmin) {
+        fail('إضافة حساب أدمن جديد متاحة فقط من داخل حساب الأدمن الرئيسي (جرجس سمير).', 403);
+      }
+      const nc = role === 'admin' ? validateAdminName(String(body.fullName ?? '')) : validateTripartiteName(String(body.fullName ?? ''));
+      if (!nc.ok) fail(nc.error, 400);
+      const pw = String(body.password ?? '');
+      if (pw.length < 4 || pw !== String(body.confirmPassword ?? '')) fail('تحقق من كلمة المرور وتأكيدها.', 400);
+      const now = new Date().toISOString();
+      const newUser: LocalUser = {
+        id: makeId('usr'),
+        fullName: nc.fullName,
+        phone: String(body.phone ?? '').replace(/\D/g, '') || makeId('ph'),
+        rawPhone: String(body.phone ?? '').trim(),
+        passwordHash: await hashPassword(pw),
+        role,
+        isActive: true,
+        createdAt: now,
+        updatedAt: now,
+      };
+      db.users.push(newUser);
+      saveDb(db);
+      return { ok: true, user: toPublicUser(newUser, 0) };
+    }
+    if (pathname === '/admin/support' && method === 'GET') {
+      return { ok: true, tickets: db.supportTickets };
+    }
+    if (pathname === '/admin/settings' && method === 'GET') {
+      return { ok: true, settings: db.settings };
+    }
+    if (pathname === '/admin/settings' && method === 'PUT') {
+      db.settings = {
+        supportWhatsAppNumber: String(body.supportWhatsAppNumber ?? '').trim(),
+        supportWelcomeText: String(body.supportWelcomeText ?? '').trim(),
+      };
+      saveDb(db);
+      return { ok: true, settings: db.settings };
+    }
+    if (pathname === '/admin/audit-logs' && method === 'GET') {
+      return { ok: true, logs: db.auditLogs };
+    }
+    if (pathname === '/admin/imports' && method === 'GET') {
+      return { ok: true, imports: db.imports };
+    }
+    if (pathname === '/admin/imports/smart-save' && method === 'POST') {
+      fail('الاستيراد التلقائي بالذكاء الاصطناعي يتطلب خادم التطبيق الكامل. يمكنك إضافة الأسئلة يدوياً من تبويب الأسئلة.', 400);
+    }
+    if (pathname.startsWith('/admin/imports/extract-') || pathname === '/admin/imports/google-form-url') {
+      fail('هذه الميزة تتطلب خادم التطبيق الكامل (غير متاحة على استضافة GitHub Pages الثابتة).', 400);
+    }
+    const supMatch = pathname.match(/^\/admin\/support\/([^/]+)$/);
+    if (supMatch && method === 'PATCH') {
+      const t = db.supportTickets.find((x) => x.id === decodeURIComponent(supMatch[1]));
+      if (!t) fail('الرسالة غير موجودة.', 404);
+      if (body.status) t.status = body.status as SupportTicketStatus;
+      if (body.adminNote !== undefined) t.adminNote = String(body.adminNote);
+      t.updatedAt = new Date().toISOString();
+      saveDb(db);
+      return { ok: true, ticket: t };
+    }
+  }
+
+  fail('هذه العملية غير مدعومة في الوضع المحلي.', 404);
+}

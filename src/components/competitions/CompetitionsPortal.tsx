@@ -31,8 +31,14 @@ const CompetitionsAdminView = lazy(() =>
   }))
 );
 
-// Use root-relative path so nested routes like /competitions/matthew-part-1 load the logo reliably.
-const COMPETITIONS_LOGO_PATH = '/assets/aistudio/IMG_20261128_195447_1e944f14.png';
+// Resolve logo path cleanly on both GitHub Pages (/St.Augustinos/) and nested Express routes (/competitions/:slug).
+function resolveCompetitionsLogoPath(): string {
+  if (typeof window !== 'undefined' && /^\/competitions(\/|$)/.test(window.location.pathname)) {
+    return '/assets/aistudio/IMG_20261128_195447_1e944f14.png';
+  }
+  const base = (import.meta.env?.BASE_URL || './').replace(/\/?$/, '/');
+  return `${base}assets/aistudio/IMG_20261128_195447_1e944f14.png`;
+}
 
 interface CompetitionsPortalProps {
   pathname: string;
@@ -76,8 +82,12 @@ export const CompetitionsPortal: React.FC<CompetitionsPortalProps> = ({
     supportWhatsAppNumber: '',
     supportWelcomeText: '',
   });
-  const [gateState, setGateState] = useState<'checking' | 'locked' | 'unlocked'>('checking');
+  const requiresGate = !isolatedMode && route.view !== 'play';
+  const [gateState, setGateState] = useState<'checking' | 'locked' | 'unlocked'>(() =>
+    requiresGate ? 'checking' : 'unlocked'
+  );
   const [bootLoading, setBootLoading] = useState(true);
+  const [browseAsGuest, setBrowseAsGuest] = useState(false);
   const [authModalOpen, setAuthModalOpen] = useState(false);
   const [authInitialMode, setAuthInitialMode] = useState<'login' | 'register' | 'setup_admin'>(
     'login'
@@ -90,7 +100,7 @@ export const CompetitionsPortal: React.FC<CompetitionsPortalProps> = ({
       const [metaRes, meRes] = await Promise.all([
         competitionsApi.getMeta(),
         competitionsApi.me().catch((err) => {
-          if (err instanceof CompetitionsApiError && err.gateLocked) {
+          if (requiresGate && err instanceof CompetitionsApiError && err.gateLocked) {
             throw err;
           }
           return { ok: true as const, user: null };
@@ -100,18 +110,26 @@ export const CompetitionsPortal: React.FC<CompetitionsPortalProps> = ({
       setUser(meRes.user);
       setGateState('unlocked');
     } catch (err) {
-      if (err instanceof CompetitionsApiError && (err.gateLocked || err.status === 401)) {
+      if (requiresGate && err instanceof CompetitionsApiError && (err.gateLocked || err.status === 401)) {
         setUser(null);
         setGateState('locked');
       }
     } finally {
       setBootLoading(false);
     }
-  }, []);
+  }, [requiresGate]);
 
   useEffect(() => {
     let active = true;
     (async () => {
+      // Isolated participant links (#competition, #competition/<slug>) and direct play links
+      // NEVER ask for the dashboard gate password — participants go straight to Login / Register.
+      if (!requiresGate) {
+        if (!active) return;
+        setGateState('unlocked');
+        await loadBootstrap();
+        return;
+      }
       try {
         const gateRes = await competitionsApi.getGateStatus();
         if (!active) return;
@@ -131,7 +149,7 @@ export const CompetitionsPortal: React.FC<CompetitionsPortalProps> = ({
     return () => {
       active = false;
     };
-  }, [loadBootstrap]);
+  }, [loadBootstrap, requiresGate]);
 
   const handleLiveSyncUpdate = useCallback(() => {
     setRefreshTick((t) => t + 1);
@@ -239,7 +257,7 @@ export const CompetitionsPortal: React.FC<CompetitionsPortalProps> = ({
               className="flex items-center gap-2.5 min-w-0 cursor-pointer text-start"
             >
               <img
-                src={COMPETITIONS_LOGO_PATH}
+                src={resolveCompetitionsLogoPath()}
                 alt={FAMILY_SHORT_NAME}
                 referrerPolicy="no-referrer"
                 className="w-9 h-9 rounded-full object-cover border-2 border-[#C99B3B] bg-white shrink-0"
@@ -258,17 +276,19 @@ export const CompetitionsPortal: React.FC<CompetitionsPortalProps> = ({
 
           {/* Right Action Controls */}
           <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
-            <button
-              type="button"
-              onClick={handleLockGate}
-              title="قفل بوابة المسابقات"
-              aria-label="قفل بوابة المسابقات"
-              data-testid="competitions-lock-btn"
-              className="inline-flex items-center gap-1 p-2 sm:px-2.5 sm:py-1.5 rounded-lg border border-amber-200 dark:border-slate-700 text-[#0E2A47] dark:text-amber-200 hover:bg-amber-50 dark:hover:bg-slate-800 text-xs font-bold transition-colors cursor-pointer"
-            >
-              <Lock className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-              <span className="hidden md:inline">قفل</span>
-            </button>
+            {!isolatedMode && (
+              <button
+                type="button"
+                onClick={handleLockGate}
+                title="قفل بوابة المسابقات"
+                aria-label="قفل بوابة المسابقات"
+                data-testid="competitions-lock-btn"
+                className="inline-flex items-center gap-1 p-2 sm:px-2.5 sm:py-1.5 rounded-lg border border-amber-200 dark:border-slate-700 text-[#0E2A47] dark:text-amber-200 hover:bg-amber-50 dark:hover:bg-slate-800 text-xs font-bold transition-colors cursor-pointer"
+              >
+                <Lock className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                <span className="hidden md:inline">قفل</span>
+              </button>
+            )}
             <button
               type="button"
               onClick={toggleTheme}
@@ -389,13 +409,40 @@ export const CompetitionsPortal: React.FC<CompetitionsPortalProps> = ({
             جاري تحميل نظام المسابقات...
           </div>
         ) : route.view === 'hub' ? (
-          <CompetitionsHubView
-            user={user}
-            refreshTick={refreshTick}
-            adminConfigured={meta.adminConfigured}
-            onOpenCompetition={(slug) => onNavigate(`/competitions/${encodeURIComponent(slug)}`)}
-            onRequestAuth={openAuthModal}
-          />
+          isolatedMode && !user && !browseAsGuest ? (
+            <div className="max-w-lg mx-auto space-y-5 py-2 sm:py-6" data-testid="isolated-auth-entry">
+              <div className="text-center space-y-2">
+                <h1 className="text-2xl sm:text-3xl font-bold text-[#0E2A47] dark:text-amber-100">
+                  مسابقات {FAMILY_SHORT_NAME}
+                </h1>
+                <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-400 leading-relaxed">
+                  سجّل دخولك أو أنشئ حساباً جديداً للبدء في المسابقات ومتابعة نتائجك
+                </p>
+              </div>
+              <CompetitionsAuthCard
+                adminConfigured={meta.adminConfigured}
+                initialMode="login"
+                onAuthenticated={handleAuthenticated}
+              />
+              <div className="text-center">
+                <button
+                  type="button"
+                  onClick={() => setBrowseAsGuest(true)}
+                  className="text-xs font-bold text-[#1E3A8A] dark:text-[#F2D17B] hover:underline cursor-pointer"
+                >
+                  تصفح المسابقات المتاحة أولاً
+                </button>
+              </div>
+            </div>
+          ) : (
+            <CompetitionsHubView
+              user={user}
+              refreshTick={refreshTick}
+              adminConfigured={meta.adminConfigured}
+              onOpenCompetition={(slug) => onNavigate(`/competitions/${encodeURIComponent(slug)}`)}
+              onRequestAuth={openAuthModal}
+            />
+          )
         ) : route.view === 'play' ? (
           <CompetitionPlayView
             slug={route.slug}
