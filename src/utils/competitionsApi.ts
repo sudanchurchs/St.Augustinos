@@ -662,8 +662,20 @@ export const competitionsApi = {
       { method: 'POST', body: JSON.stringify(payload) }
     ),
 
+  adminExtractWord: (payload: { fileName: string; dataBase64: string }) =>
+    apiRequest<{ ok: true; result: SmartImportExtractionResult }>(
+      '/admin/imports/extract-word',
+      { method: 'POST', body: JSON.stringify(payload) }
+    ),
+
+  adminExtractPlainText: (payload: { text: string; sourceLabel?: string }) =>
+    apiRequest<{ ok: true; result: SmartImportExtractionResult }>(
+      '/admin/imports/extract-text',
+      { method: 'POST', body: JSON.stringify(payload) }
+    ),
+
   adminSmartSave: (payload: {
-    sourceType: 'google_forms_url' | 'pdf_ai' | 'camera_ai';
+    sourceType: 'google_forms_url' | 'pdf_ai' | 'camera_ai' | 'word_doc' | 'plain_text';
     sourceLabel: string;
     mode: 'new' | 'existing';
     competitionId?: string;

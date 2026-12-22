@@ -136,7 +136,10 @@ export const CompetitionsAccountView: React.FC<CompetitionsAccountViewProps> = (
     return map;
   }, [publishedCompetitions]);
 
+  const isAdmin = user?.role === 'admin';
+
   const handleCopyLink = async (key: string, slug: string) => {
+    if (!isAdmin) return;
     const ok = await copyTextToClipboard(buildCompetitionShareUrl(slug));
     if (ok) {
       setCopiedKey(key);
@@ -371,25 +374,27 @@ export const CompetitionsAccountView: React.FC<CompetitionsAccountViewProps> = (
                       </div>
 
                       <div className="flex items-center gap-2 shrink-0">
-                        <button
-                          type="button"
-                          onClick={() => handleCopyLink(key, comp.slug)}
-                          title={`نسخ رابط المسابقة (#competition/${comp.slug})`}
-                          aria-label={`نسخ رابط ${comp.title}`}
-                          data-testid={`account-copy-link-${comp.slug}`}
-                          className={`inline-flex items-center justify-center gap-1 px-2.5 py-2 rounded-lg border text-xs font-bold transition-colors cursor-pointer ${
-                            copied
-                              ? 'bg-emerald-50 dark:bg-emerald-950/50 border-emerald-300 dark:border-emerald-800 text-emerald-700 dark:text-emerald-300'
-                              : 'bg-white dark:bg-slate-900 border-amber-200 dark:border-slate-700 text-[#0E2A47] dark:text-[#F2D17B] hover:border-[#C99B3B]'
-                          }`}
-                        >
-                          {copied ? (
-                            <Check className="w-3.5 h-3.5" aria-hidden="true" />
-                          ) : (
-                            <Link2 className="w-3.5 h-3.5" aria-hidden="true" />
-                          )}
-                          <span className="hidden sm:inline">{copied ? 'تم النسخ' : 'نسخ'}</span>
-                        </button>
+                        {isAdmin && (
+                          <button
+                            type="button"
+                            onClick={() => handleCopyLink(key, comp.slug)}
+                            title={`نسخ رابط المسابقة (#competition/${comp.slug})`}
+                            aria-label={`نسخ رابط ${comp.title}`}
+                            data-testid={`account-copy-link-${comp.slug}`}
+                            className={`inline-flex items-center justify-center gap-1 px-2.5 py-2 rounded-lg border text-xs font-bold transition-colors cursor-pointer ${
+                              copied
+                                ? 'bg-emerald-50 dark:bg-emerald-950/50 border-emerald-300 dark:border-emerald-800 text-emerald-700 dark:text-emerald-300'
+                                : 'bg-white dark:bg-slate-900 border-amber-200 dark:border-slate-700 text-[#0E2A47] dark:text-[#F2D17B] hover:border-[#C99B3B]'
+                            }`}
+                          >
+                            {copied ? (
+                              <Check className="w-3.5 h-3.5" aria-hidden="true" />
+                            ) : (
+                              <Link2 className="w-3.5 h-3.5" aria-hidden="true" />
+                            )}
+                            <span className="hidden sm:inline">{copied ? 'تم النسخ' : 'نسخ'}</span>
+                          </button>
+                        )}
                         <button
                           type="button"
                           onClick={() => onOpenCompetition(comp.slug)}
@@ -467,7 +472,7 @@ export const CompetitionsAccountView: React.FC<CompetitionsAccountViewProps> = (
                       </div>
 
                       <div className="flex flex-wrap items-center gap-2 shrink-0">
-                        {a.competitionSlug && (
+                        {isAdmin && a.competitionSlug && (
                           <button
                             type="button"
                             onClick={() => handleCopyLink(key, a.competitionSlug)}

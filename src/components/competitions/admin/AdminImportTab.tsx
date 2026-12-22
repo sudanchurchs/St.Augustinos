@@ -1,9 +1,11 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import * as XLSX from 'xlsx';
 import {
+  AlignRight,
   Camera,
   CheckCircle2,
   Download,
+  FileCode2,
   FileSpreadsheet,
   FileText,
   History,
@@ -41,7 +43,7 @@ interface AdminImportTabProps {
   onEditQuestions?: (competitionId: string) => void;
 }
 
-type ImportModeTab = 'google_url' | 'pdf' | 'camera' | 'excel' | 'manual';
+type ImportModeTab = 'word' | 'plain_text' | 'google_url' | 'pdf' | 'camera' | 'excel' | 'manual';
 
 const SOURCE_LABELS: Record<ImportBatchRecord['source'], string> = {
   google_forms_results: 'نتائج Google Forms (Excel/CSV)',
@@ -49,6 +51,8 @@ const SOURCE_LABELS: Record<ImportBatchRecord['source'], string> = {
   google_forms_url: 'استخراج من رابط Google Forms',
   pdf_ai: 'استخراج من ملف PDF',
   camera_ai: 'استخراج من الكاميرا / صور الأسئلة',
+  word_doc: 'استخراج من ملف Word (.docx)',
+  plain_text: 'استخراج من نص مباشر (Plain Text)',
 };
 
 function fileToBase64DataUrl(file: File): Promise<string> {
@@ -95,6 +99,16 @@ export const AdminImportTab: React.FC<AdminImportTabProps> = ({
   const [selectedImages, setSelectedImages] = useState<CapturedQuizImage[]>([]);
   const [imagesHint, setImagesHint] = useState('');
   const [imagesLoading, setImagesLoading] = useState(false);
+
+  // 3b) Word (.docx) extraction
+  const [wordFileName, setWordFileName] = useState('');
+  const [wordBase64, setWordBase64] = useState('');
+  const [wordLoading, setWordLoading] = useState(false);
+
+  // 3c) Plain Text (paste or .txt/.md file) extraction
+  const [plainText, setPlainText] = useState('');
+  const [plainTextFileName, setPlainTextFileName] = useState('');
+  const [plainTextLoading, setPlainTextLoading] = useState(false);
 
   // 4) Excel Template & Google Forms Results CSV State
   const draftCompetitions = competitionsList.filter((c) => c.status === 'draft');
@@ -260,6 +274,112 @@ export const AdminImportTab: React.FC<AdminImportTabProps> = ({
     }
   };
 
+  // --- Handlers: Word (.docx) ---
+  const handlePickWord = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    const lower = file.name.toLowerCase();
+    if (lower.endsWith('.doc') && !lower.endsWith('.docx')) {
+      setFeedback({
+        tone: 'err',
+        text: 'هذا الملف بصيغة Word القديمة (.doc). افتحه في Word أو Google Docs واحفظه بصيغة (.docx) ثم ارفعه هنا.',
+      });
+      return;
+    }
+    if (!lower.endsWith('.docx') && !file.type.includes('wordprocessingml')) {
+      setFeedback({ tone: 'err', text: 'يرجى اختيار ملف Word بصيغة (.docx) فقط.' });
+      return;
+    }
+    if (file.size > 12 * 1024 * 1024) {
+      setFeedback({ tone: 'err', text: 'حجم ملف Word يتجاوز 12 ميجابايت. يرجى تقسيم الملف أو تقليل حجم الصور داخله.' });
+      return;
+    }
+    setFeedback(null);
+    try {
+      const b64 = await fileToBase64DataUrl(file);
+      setWordFileName(file.name);
+      setWordBase64(b64);
+    } catch (err) {
+      setFeedback({ tone: 'err', text: err instanceof Error ? err.message : 'تعذر قراءة ملف Word.' });
+    }
+  };
+
+  const handleExtractWord = async () => {
+    if (!wordBase64 || wordLoading) return;
+    setFeedback(null);
+    setWordLoading(true);
+    try {
+      const res = await competitionsApi.adminExtractWord({
+        fileName: wordFileName || 'competition.docx',
+        dataBase64: wordBase64,
+      });
+      setExtraction(res.result);
+      const answeredCount = res.result.questions.filter((q) => !q.needsAnswerReview).length;
+      setFeedback({
+        tone: 'ok',
+        text:
+          answeredCount > 0
+            ? `تم استخراج ${res.result.questions.length} سؤال من ملف Word بدقة عالية (مع اكتشاف الإجابة الصحيحة لـ ${answeredCount} سؤال وتجاهل العناوين). راجع ثم احفظ أو انشر فوراً.`
+            : `تم استخراج ${res.result.questions.length} سؤال من ملف Word بدقة عالية مع تجاهل العناوين. راجع الأسئلة وحدد الإجابات الصحيحة ثم احفظ.`,
+      });
+    } catch (err) {
+      setFeedback({
+        tone: 'err',
+        text: err instanceof Error ? err.message : 'تعذر استخراج الأسئلة من ملف Word.',
+      });
+    } finally {
+      setWordLoading(false);
+    }
+  };
+
+  // --- Handlers: Plain Text (.txt / .md / direct paste) ---
+  const handlePickPlainTextFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    if (file.size > 2 * 1024 * 1024) {
+      setFeedback({ tone: 'err', text: 'حجم الملف النصي كبير جداً (الحد الأقصى 2 ميجابايت).' });
+      return;
+    }
+    setFeedback(null);
+    try {
+      const textContent = await file.text();
+      setPlainText(textContent);
+      setPlainTextFileName(file.name);
+    } catch (err) {
+      setFeedback({ tone: 'err', text: err instanceof Error ? err.message : 'تعذر قراءة الملف النصي.' });
+    }
+  };
+
+  const handleExtractPlainText = async () => {
+    if (!plainText.trim() || plainTextLoading) return;
+    setFeedback(null);
+    setPlainTextLoading(true);
+    try {
+      const res = await competitionsApi.adminExtractPlainText({
+        text: plainText,
+        sourceLabel: plainTextFileName || 'نص مباشر (Plain Text)',
+      });
+      setExtraction(res.result);
+      const answeredCount = res.result.questions.filter((q) => !q.needsAnswerReview).length;
+      setFeedback({
+        tone: 'ok',
+        text:
+          answeredCount > 0
+            ? `تم استخراج ${res.result.questions.length} سؤال من النص بدقة عالية (مع اكتشاف الإجابة الصحيحة لـ ${answeredCount} سؤال وتجاهل العناوين). راجع ثم احفظ أو انشر فوراً.`
+            : `تم استخراج ${res.result.questions.length} سؤال من النص بدقة عالية مع تجاهل العناوين. راجع الأسئلة وحدد الإجابات الصحيحة ثم احفظ.`,
+      });
+    } catch (err) {
+      setFeedback({
+        tone: 'err',
+        text: err instanceof Error ? err.message : 'تعذر استخراج الأسئلة من النص.',
+      });
+    } finally {
+      setPlainTextLoading(false);
+    }
+  };
+
   // --- Handlers: Excel & Google Forms CSV ---
   const parseSpreadsheet = async (file: File): Promise<Array<Record<string, unknown>>> => {
     const buf = await file.arrayBuffer();
@@ -412,6 +532,8 @@ export const AdminImportTab: React.FC<AdminImportTabProps> = ({
     icon: React.ComponentType<{ className?: string }>;
   }> = [
     { id: 'google_url', label: 'رابط Google Forms', icon: Link2 },
+    { id: 'word', label: 'ملف Word (.docx)', icon: FileCode2 },
+    { id: 'plain_text', label: 'نص مباشر (Text)', icon: AlignRight },
     { id: 'pdf', label: 'ملف PDF', icon: FileText },
     { id: 'camera', label: 'الكاميرا والصور', icon: Camera },
     { id: 'excel', label: 'Excel / ردود قديمة', icon: FileSpreadsheet },
@@ -468,7 +590,7 @@ export const AdminImportTab: React.FC<AdminImportTabProps> = ({
             <span>إضافة واستيراد المسابقات الذكي</span>
           </h2>
           <p className="text-xs text-slate-500 dark:text-slate-400">
-            اختر مصدر المسابقة: رابط Google Forms مباشر، ملف PDF، تصوير الأسئلة بالكاميرا، ملف Excel، أو الإضافة اليدوية.
+            اختر مصدر المسابقة: رابط Google Forms، ملف Word (.docx)، نص مباشر (Plain Text)، ملف PDF، تصوير بالكاميرا، ملف Excel، أو الإضافة اليدوية.
           </p>
         </div>
 
@@ -540,6 +662,147 @@ export const AdminImportTab: React.FC<AdminImportTabProps> = ({
               </button>
             </div>
           </form>
+        )}
+
+        {/* 1b) Word (.docx) Upload */}
+        {sourceTab === 'word' && (
+          <div className="space-y-4 pt-2 border-t border-amber-100 dark:border-slate-800">
+            <div className="space-y-1">
+              <h3 className="text-sm font-bold text-[#0E2A47] dark:text-amber-100">
+                استخراج الأسئلة بدقة عالية من ملف Word (.docx)
+              </h3>
+              <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
+                يركّز تلقائياً على <strong>الأسئلة والاختيارات والإجابات فقط</strong> ويتجاهل العناوين والترويسات والتعليمات وبيانات المتسابقين. يتعرف على الأسئلة المرقّمة، الاختياري (أ، ب، ج، د)، صح وغلط، الجداول، الترقيم التلقائي في Word، والإجابات المميّزة بالتظليل أو اللون أو الخط العريض أو جدول «نموذج الإجابة».
+              </p>
+            </div>
+
+            <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-3">
+              <label className="flex-1 inline-flex items-center justify-center gap-2 px-4 py-5 rounded-xl border-2 border-dashed border-[#C99B3B]/70 bg-[#FCF9F2]/70 dark:bg-slate-950 hover:bg-amber-50/70 dark:hover:bg-slate-800 text-xs font-bold text-[#0E2A47] dark:text-[#F2D17B] cursor-pointer transition-colors">
+                <FileCode2 className="w-5 h-5 shrink-0" aria-hidden="true" />
+                <span className="truncate">
+                  {wordFileName ? `الملف المحدد: ${wordFileName}` : 'اضغط لاختيار ملف Word (.docx) للأسئلة'}
+                </span>
+                <input
+                  type="file"
+                  accept=".docx,.doc,application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+                  data-testid="word-file-input"
+                  className="hidden"
+                  onChange={handlePickWord}
+                />
+              </label>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                disabled={!wordBase64 || wordLoading}
+                data-testid="word-extract-btn"
+                onClick={handleExtractWord}
+                className="inline-flex items-center justify-center gap-2 px-5 py-2.5 rounded-xl bg-gradient-to-l from-[#0E2A47] to-[#1E3A8A] text-white text-xs font-bold cursor-pointer disabled:opacity-60"
+              >
+                {wordLoading ? (
+                  <>
+                    <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
+                    <span>جاري تحليل ملف Word واستخراج الأسئلة...</span>
+                  </>
+                ) : (
+                  <>
+                    <Sparkles className="w-4 h-4 text-[#F2D17B]" aria-hidden="true" />
+                    <span>استخراج الأسئلة من ملف Word</span>
+                  </>
+                )}
+              </button>
+              {wordFileName && !wordLoading && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setWordFileName('');
+                    setWordBase64('');
+                  }}
+                  className="px-3 py-2 text-xs font-bold text-slate-600 dark:text-slate-300 cursor-pointer"
+                >
+                  مسح الملف
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* 1c) Plain Text Paste or .txt/.md Upload */}
+        {sourceTab === 'plain_text' && (
+          <div className="space-y-4 pt-2 border-t border-amber-100 dark:border-slate-800">
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div className="space-y-1">
+                <h3 className="text-sm font-bold text-[#0E2A47] dark:text-amber-100">
+                  استخراج الأسئلة بدقة عالية من نص مباشر (Plain Text)
+                </h3>
+                <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
+                  الصق الأسئلة مباشرةً أو ارفع ملف نصي (<span dir="ltr" className="font-mono">.txt / .md</span>). سيتم تجاهل العناوين والمقدمات والتعليمات والتركيز فقط على <strong>الأسئلة والاختيارات والإجابات</strong> (بما في ذلك الاختيارات في سطر واحد وعلامة ✓ أو سطر «الإجابة:» أو قسم «نموذج الإجابة» في النهاية).
+                </p>
+              </div>
+              <label className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-amber-100/90 dark:bg-amber-950/50 border border-amber-300 dark:border-amber-800 text-[#0E2A47] dark:text-[#F2D17B] text-xs font-bold cursor-pointer shrink-0">
+                <Upload className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>{plainTextFileName ? plainTextFileName : 'رفع ملف نصي (.txt)'}</span>
+                <input
+                  type="file"
+                  accept=".txt,.md,text/plain,text/markdown"
+                  data-testid="plain-text-file-input"
+                  className="hidden"
+                  onChange={handlePickPlainTextFile}
+                />
+              </label>
+            </div>
+
+            <textarea
+              rows={9}
+              data-testid="plain-text-input"
+              value={plainText}
+              onChange={(e) => setPlainText(e.target.value)}
+              placeholder={`الصق نص المسابقة هنا مباشرةً، مثال:\n1. في أي مدينة وُلد الرب يسوع المسيح؟\nأ) الناصرة\nب) بيت لحم ✓\nج) أورشليم\nد) أريحا\n\n2. كان داود نبياً وملكاً على إسرائيل (صح / خطأ)\nالإجابة: صح`}
+              className="w-full p-3.5 text-sm leading-relaxed bg-[#FCF9F2]/70 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-xl focus:outline-none focus:ring-2 focus:ring-[#1E3A8A]"
+            />
+
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={!plainText.trim() || plainTextLoading}
+                  data-testid="plain-text-extract-btn"
+                  onClick={handleExtractPlainText}
+                  className="inline-flex items-center justify-center gap-2 px-5 py-2.5 rounded-xl bg-gradient-to-l from-[#0E2A47] to-[#1E3A8A] text-white text-xs font-bold cursor-pointer disabled:opacity-60"
+                >
+                  {plainTextLoading ? (
+                    <>
+                      <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
+                      <span>جاري استخراج الأسئلة...</span>
+                    </>
+                  ) : (
+                    <>
+                      <Sparkles className="w-4 h-4 text-[#F2D17B]" aria-hidden="true" />
+                      <span>استخراج الأسئلة من النص</span>
+                    </>
+                  )}
+                </button>
+                {plainText && !plainTextLoading && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPlainText('');
+                      setPlainTextFileName('');
+                    }}
+                    className="px-3 py-2 text-xs font-bold text-slate-600 dark:text-slate-300 cursor-pointer"
+                  >
+                    مسح النص
+                  </button>
+                )}
+              </div>
+              {plainText.trim() && (
+                <span className="text-[11px] text-slate-500 font-mono">
+                  {plainText.split(/\r?\n/).filter((l) => l.trim()).length} سطر
+                </span>
+              )}
+            </div>
+          </div>
         )}
 
         {/* 2) PDF Upload */}
@@ -978,6 +1241,10 @@ export const AdminImportTab: React.FC<AdminImportTabProps> = ({
             setExtraction(null);
             setPdfFileName('');
             setPdfBase64('');
+            setWordFileName('');
+            setWordBase64('');
+            setPlainText('');
+            setPlainTextFileName('');
             setSelectedImages([]);
             setGfUrl('');
             setFeedback({

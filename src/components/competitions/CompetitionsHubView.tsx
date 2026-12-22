@@ -44,7 +44,10 @@ export const CompetitionsHubView: React.FC<CompetitionsHubViewProps> = ({
   const [selectedSeriesId, setSelectedSeriesId] = useState<string>('all');
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
+  const isAdmin = user?.role === 'admin';
+
   const handleCopyLink = async (compId: string, slug: string) => {
+    if (!isAdmin) return;
     const ok = await copyTextToClipboard(buildCompetitionShareUrl(slug));
     if (ok) {
       setCopiedId(compId);
@@ -349,24 +352,26 @@ export const CompetitionsHubView: React.FC<CompetitionsHubViewProps> = ({
                             : 'فتح المسابقة'}
                         </span>
                       </button>
-                      <button
-                        type="button"
-                        onClick={() => handleCopyLink(comp.id, comp.slug)}
-                        title={`نسخ رابط المسابقة (#competition/${comp.slug})`}
-                        aria-label={`نسخ رابط ${comp.title}`}
-                        data-testid={`hub-copy-link-${comp.slug}`}
-                        className={`shrink-0 inline-flex items-center justify-center gap-1 py-2.5 px-3 rounded-xl border text-xs font-bold transition-colors cursor-pointer ${
-                          copiedId === comp.id
-                            ? 'bg-emerald-50 dark:bg-emerald-950/50 border-emerald-300 dark:border-emerald-800 text-emerald-700 dark:text-emerald-300'
-                            : 'bg-[#FCF9F2] dark:bg-slate-950 border-amber-200 dark:border-slate-700 text-[#0E2A47] dark:text-[#F2D17B] hover:border-[#C99B3B]'
-                        }`}
-                      >
-                        {copiedId === comp.id ? (
-                          <Check className="w-4 h-4" aria-hidden="true" />
-                        ) : (
-                          <Link2 className="w-4 h-4" aria-hidden="true" />
-                        )}
-                      </button>
+                      {isAdmin && (
+                        <button
+                          type="button"
+                          onClick={() => handleCopyLink(comp.id, comp.slug)}
+                          title={`نسخ رابط المسابقة (#competition/${comp.slug})`}
+                          aria-label={`نسخ رابط ${comp.title}`}
+                          data-testid={`hub-copy-link-${comp.slug}`}
+                          className={`shrink-0 inline-flex items-center justify-center gap-1 py-2.5 px-3 rounded-xl border text-xs font-bold transition-colors cursor-pointer ${
+                            copiedId === comp.id
+                              ? 'bg-emerald-50 dark:bg-emerald-950/50 border-emerald-300 dark:border-emerald-800 text-emerald-700 dark:text-emerald-300'
+                              : 'bg-[#FCF9F2] dark:bg-slate-950 border-amber-200 dark:border-slate-700 text-[#0E2A47] dark:text-[#F2D17B] hover:border-[#C99B3B]'
+                          }`}
+                        >
+                          {copiedId === comp.id ? (
+                            <Check className="w-4 h-4" aria-hidden="true" />
+                          ) : (
+                            <Link2 className="w-4 h-4" aria-hidden="true" />
+                          )}
+                        </button>
+                      )}
                     </div>
                     </div>
                   </article>

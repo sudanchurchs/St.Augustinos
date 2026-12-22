@@ -64,6 +64,8 @@ import {
 import {
   extractQuestionsFromImages,
   extractQuestionsFromPdf,
+  extractQuestionsFromPlainText,
+  extractQuestionsFromWord,
   fetchAndParseGoogleForm,
   normalizeExtractedQuestions,
 } from './competitionsSmartImport.ts';
@@ -3062,11 +3064,66 @@ export function createCompetitionsRouter(): express.Router {
     }
   });
 
+  admin.post('/imports/extract-word', async (req: AuthedRequest, res) => {
+    const ip = getClientIp(req);
+    if (!checkRateLimit(`smart-imp:${ip}`, 30, 15 * 60 * 1000)) {
+      res.status(429).json({
+        ok: false,
+        error: 'تم تجاوز الحد المؤقت لطلبات الاستخراج. يرجى الانتظار قليلاً والمحاولة مرة أخرى.',
+      });
+      return;
+    }
+    const fileName = String(req.body?.fileName || 'competition.docx').trim();
+    const dataBase64 = String(req.body?.dataBase64 || '').trim();
+    if (!dataBase64) {
+      res.status(400).json({ ok: false, error: 'يرجى اختيار ملف Word (.docx) صالح.' });
+      return;
+    }
+    try {
+      const result = await extractQuestionsFromWord({ fileName, dataBase64 });
+      res.json({ ok: true, result });
+    } catch (err) {
+      res.status(400).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'تعذر استخراج الأسئلة من ملف Word.',
+      });
+    }
+  });
+
+  admin.post('/imports/extract-text', (req: AuthedRequest, res) => {
+    const ip = getClientIp(req);
+    if (!checkRateLimit(`smart-imp:${ip}`, 60, 15 * 60 * 1000)) {
+      res.status(429).json({
+        ok: false,
+        error: 'تم تجاوز الحد المؤقت لطلبات الاستخراج. يرجى الانتظار قليلاً والمحاولة مرة أخرى.',
+      });
+      return;
+    }
+    const text = String(req.body?.text || '');
+    const sourceLabel = String(req.body?.sourceLabel || '').trim() || undefined;
+    if (!text.trim()) {
+      res.status(400).json({ ok: false, error: 'يرجى لصق النص أو رفع ملف نصي يحتوي على أسئلة أولاً.' });
+      return;
+    }
+    try {
+      const result = extractQuestionsFromPlainText({ text, sourceLabel });
+      res.json({ ok: true, result });
+    } catch (err) {
+      res.status(400).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'تعذر استخراج الأسئلة من النص.',
+      });
+    }
+  });
+
   admin.post('/imports/smart-save', (req: AuthedRequest, res) => {
     const db = loadCompetitionsDb();
     const sourceTypeRaw = String(req.body?.sourceType || 'pdf_ai');
-    const sourceType: 'google_forms_url' | 'camera_ai' | 'pdf_ai' =
-      sourceTypeRaw === 'google_forms_url' || sourceTypeRaw === 'camera_ai'
+    const sourceType: 'google_forms_url' | 'camera_ai' | 'pdf_ai' | 'word_doc' | 'plain_text' =
+      sourceTypeRaw === 'google_forms_url' ||
+      sourceTypeRaw === 'camera_ai' ||
+      sourceTypeRaw === 'word_doc' ||
+      sourceTypeRaw === 'plain_text'
         ? sourceTypeRaw
         : 'pdf_ai';
     const sourceLabel = String(req.body?.sourceLabel || 'استيراد ذكي').trim().slice(0, 180);
@@ -3251,6 +3308,10 @@ export function createCompetitionsRouter(): express.Router {
         ? 'رابط Google Forms'
         : sourceType === 'camera_ai'
         ? 'الكاميرا / صور الأسئلة'
+        : sourceType === 'word_doc'
+        ? 'ملف Word (.docx)'
+        : sourceType === 'plain_text'
+        ? 'نص مباشر (Plain Text)'
         : 'ملف PDF';
 
     const batch = {

@@ -4,6 +4,7 @@ import {
   parseGoogleFormHtml,
   parsePlainTextQuestions,
 } from './smartImportShared';
+import { extractQuestionsFromWordBytes } from './wordDocxExtractor';
 
 function decodeBase64ToUint8Array(dataOrBase64: string): Uint8Array {
   const s = String(dataOrBase64 || '').trim();
@@ -203,5 +204,31 @@ export async function extractImagesInBrowser(params: {
     recognizedText,
     'camera_ai',
     `${params.images.length} صورة من الكاميرا/المعرض`
+  );
+}
+
+/**
+ * Extracts structured quiz questions directly from a Word (.docx) file in the browser.
+ */
+export async function extractWordInBrowser(params: {
+  fileName: string;
+  dataBase64: string;
+}): Promise<SmartImportExtractionResult> {
+  const bytes = decodeBase64ToUint8Array(params.dataBase64);
+  return extractQuestionsFromWordBytes(bytes, params.fileName || 'competition.docx');
+}
+
+/**
+ * Extracts structured quiz questions directly from plain text (pasted or uploaded .txt/.md)
+ * strictly focusing on questions & answers while filtering out titles and headings.
+ */
+export async function extractPlainTextInBrowser(params: {
+  text: string;
+  sourceLabel?: string;
+}): Promise<SmartImportExtractionResult> {
+  return parsePlainTextQuestions(
+    String(params.text || ''),
+    'plain_text',
+    String(params.sourceLabel || '').trim() || 'نص مباشر (Plain Text)'
   );
 }

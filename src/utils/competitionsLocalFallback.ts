@@ -26,6 +26,8 @@ import {
   extractGoogleFormInBrowser,
   extractImagesInBrowser,
   extractPdfInBrowser,
+  extractPlainTextInBrowser,
+  extractWordInBrowser,
 } from './browserSmartExtractors';
 import { normalizeExtractedQuestions } from './smartImportShared';
 import {
@@ -1726,10 +1728,27 @@ export async function handleLocalCompetitionsRequest(
       const result = await extractImagesInBrowser({ images });
       return { ok: true, result };
     }
+    if (pathname === '/admin/imports/extract-word' && method === 'POST') {
+      const result = await extractWordInBrowser({
+        fileName: String(body.fileName || 'competition.docx'),
+        dataBase64: String(body.dataBase64 || ''),
+      });
+      return { ok: true, result };
+    }
+    if (pathname === '/admin/imports/extract-text' && method === 'POST') {
+      const result = await extractPlainTextInBrowser({
+        text: String(body.text || ''),
+        sourceLabel: String(body.sourceLabel || '').trim() || undefined,
+      });
+      return { ok: true, result };
+    }
     if (pathname === '/admin/imports/smart-save' && method === 'POST') {
       const now = new Date().toISOString();
       const sourceType =
-        body.sourceType === 'pdf_ai' || body.sourceType === 'camera_ai'
+        body.sourceType === 'pdf_ai' ||
+        body.sourceType === 'camera_ai' ||
+        body.sourceType === 'word_doc' ||
+        body.sourceType === 'plain_text'
           ? body.sourceType
           : 'google_forms_url';
       const sourceLabel = String(body.sourceLabel || '').trim() || sourceType;

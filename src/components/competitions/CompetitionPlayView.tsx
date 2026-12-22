@@ -121,8 +121,10 @@ export const CompetitionPlayView: React.FC<CompetitionPlayViewProps> = ({
   const [showAnswersAfterSubmit, setShowAnswersAfterSubmit] = useState(true);
   const [linkCopied, setLinkCopied] = useState(false);
 
+  const isAdmin = user?.role === 'admin';
+
   const handleCopyCurrentLink = async () => {
-    if (!competition) return;
+    if (!isAdmin || !competition) return;
     const ok = await copyTextToClipboard(buildCompetitionShareUrl(competition.slug));
     if (ok) {
       setLinkCopied(true);
@@ -964,30 +966,32 @@ export const CompetitionPlayView: React.FC<CompetitionPlayViewProps> = ({
                 </span>
               )}
             </div>
-            <button
-              type="button"
-              onClick={handleCopyCurrentLink}
-              data-testid="play-copy-link-btn"
-              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs font-bold transition-colors cursor-pointer ${
-                linkCopied
-                  ? 'bg-emerald-50 dark:bg-emerald-950/50 border-emerald-300 dark:border-emerald-800 text-emerald-800 dark:text-emerald-300'
-                  : 'bg-[#FCF9F2] dark:bg-slate-950 border-amber-200 dark:border-slate-700 text-[#0E2A47] dark:text-[#F2D17B] hover:border-[#C99B3B]'
-              }`}
-            >
-              {linkCopied ? (
-                <>
-                  <Check className="w-3.5 h-3.5" aria-hidden="true" />
-                  <span>تم نسخ الرابط</span>
-                </>
-              ) : (
-                <>
-                  <Link2 className="w-3.5 h-3.5" aria-hidden="true" />
-                  <span dir="ltr" className="font-mono text-[11px]">
-                    #competition/{competition.slug}
-                  </span>
-                </>
-              )}
-            </button>
+            {isAdmin && (
+              <button
+                type="button"
+                onClick={handleCopyCurrentLink}
+                data-testid="play-copy-link-btn"
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs font-bold transition-colors cursor-pointer ${
+                  linkCopied
+                    ? 'bg-emerald-50 dark:bg-emerald-950/50 border-emerald-300 dark:border-emerald-800 text-emerald-800 dark:text-emerald-300'
+                    : 'bg-[#FCF9F2] dark:bg-slate-950 border-amber-200 dark:border-slate-700 text-[#0E2A47] dark:text-[#F2D17B] hover:border-[#C99B3B]'
+                }`}
+              >
+                {linkCopied ? (
+                  <>
+                    <Check className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span>تم نسخ الرابط</span>
+                  </>
+                ) : (
+                  <>
+                    <Link2 className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span dir="ltr" className="font-mono text-[11px]">
+                      #competition/{competition.slug}
+                    </span>
+                  </>
+                )}
+              </button>
+            )}
           </div>
           <h1 className="text-2xl font-bold text-[#0E2A47] dark:text-slate-100">
             {competition.title}

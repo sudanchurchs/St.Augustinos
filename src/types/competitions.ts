@@ -246,7 +246,9 @@ export interface ImportBatchRecord {
     | 'questions_template'
     | 'google_forms_url'
     | 'pdf_ai'
-    | 'camera_ai';
+    | 'camera_ai'
+    | 'word_doc'
+    | 'plain_text';
   fileName: string;
   competitionId: string;
   competitionTitle: string;
@@ -276,7 +278,7 @@ export interface ExtractedQuestionDraft {
 }
 
 export interface SmartImportExtractionResult {
-  sourceType: 'google_forms_url' | 'pdf_ai' | 'camera_ai';
+  sourceType: 'google_forms_url' | 'pdf_ai' | 'camera_ai' | 'word_doc' | 'plain_text';
   sourceLabel: string;
   suggestedTitle: string;
   suggestedDescription: string;

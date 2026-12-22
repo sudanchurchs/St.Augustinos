@@ -6,12 +6,15 @@ import {
   isAllowedGoogleFormUrl,
   normalizeExtractedQuestions,
   parseGoogleFormHtml,
+  parsePlainTextQuestions,
 } from '../src/utils/smartImportShared.ts';
+import { extractQuestionsFromWordBytes } from '../src/utils/wordDocxExtractor.ts';
 
 export {
   isAllowedGoogleFormUrl,
   normalizeExtractedQuestions,
   parseGoogleFormHtml,
+  parsePlainTextQuestions,
 };
 
 const MAX_GOOGLE_FORM_BYTES = 3 * 1024 * 1024; // 3 MB HTML safety cap
@@ -421,4 +424,44 @@ export async function extractQuestionsFromImages(params: {
     }
     throw new Error(translateGeminiError(err));
   }
+}
+
+const MAX_WORD_BYTES = 12 * 1024 * 1024; // 12 MB Word .docx cap
+
+/**
+ * Extracts structured questions from a Word (.docx) file using the exact same
+ * deterministic XML parser as the browser (zero divergence between server & GitHub Pages).
+ */
+export async function extractQuestionsFromWord(params: {
+  fileName: string;
+  dataBase64: string;
+}): Promise<SmartImportExtractionResult> {
+  const { base64 } = stripBase64DataUrl(params.dataBase64);
+  if (!base64) {
+    throw new Error('ملف Word فارغ أو غير صالح.');
+  }
+  if (estimateBase64Bytes(base64) > MAX_WORD_BYTES) {
+    throw new Error('حجم ملف Word يتجاوز 12 ميجابايت. يرجى ضغط الملف أو تقسيمه.');
+  }
+  const bytes = new Uint8Array(Buffer.from(base64, 'base64'));
+  return extractQuestionsFromWordBytes(bytes, params.fileName || 'competition.docx');
+}
+
+/**
+ * Extracts structured questions from plain text (pasted or uploaded .txt/.md)
+ * strictly filtering out titles, headings, instructions, and metadata.
+ */
+export function extractQuestionsFromPlainText(params: {
+  text: string;
+  sourceLabel?: string;
+}): SmartImportExtractionResult {
+  const text = String(params.text || '');
+  if (text.length > 1024 * 1024) {
+    throw new Error('النص طويل جداً. الحد الأقصى 1 ميجابايت.');
+  }
+  return parsePlainTextQuestions(
+    text,
+    'plain_text',
+    String(params.sourceLabel || '').trim() || 'نص مباشر (Plain Text)'
+  );
 }

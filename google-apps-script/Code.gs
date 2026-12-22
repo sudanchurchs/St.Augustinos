@@ -19,7 +19,7 @@ var TELEGRAM_CHAT_IDS = [];
 // رابط Web App الخاص بمشروعك (محفوظ مسبقاً):
 var WEB_APP_URL = 'https://script.google.com/macros/s/AKfycbwa52cb5kJIOhtEI2Us07KZYuT7JCK00jU5xUSkBATMt6pbTUPIq3j4qN3Un0Ujtm7A/exec';
 var TELEGRAM_SUBS_SHEET = 'مشتركي التليجرام';
-var BOT_SCRIPT_VERSION = 'v12-competitions-atomic-sync';
+var BOT_SCRIPT_VERSION = 'v13-competitions-word-text';
 var BOT_LITE_CACHE_KEY = 'tg_bot_lite_v2';
 var BOT_SUBS_CACHE_KEY = 'tg_subs_v2';
 var BOT_TRACE_CACHE_KEY = 'tg_trace_v5';
@@ -1440,6 +1440,19 @@ function writeCompetitionsReadableSheets_(ss, data) {
     })
   );
 
+  function formatCompImportSource_(src) {
+    var map = {
+      word_doc: 'ملف Word (.docx)',
+      plain_text: 'نص مباشر (Plain Text)',
+      google_forms_url: 'رابط Google Forms',
+      pdf_ai: 'ملف PDF',
+      camera_ai: 'الكاميرا / صور الأسئلة',
+      questions_template: 'قالب أسئلة Excel',
+      google_forms_results: 'نتائج Google Forms (Excel/CSV)'
+    };
+    return map[String(src || '')] || String(src || '');
+  }
+
   // 7) سجل الاستيراد
   writeTable_(
     ss,
@@ -1448,7 +1461,7 @@ function writeCompetitionsReadableSheets_(ss, data) {
     imports.map(function (im) {
       return [
         safeCellText_(im.id),
-        safeCellText_(im.source),
+        safeCellText_(formatCompImportSource_(im.source)),
         safeCellText_(im.fileName),
         safeCellText_(im.competitionTitle || compTitleById[im.competitionId] || ''),
         Number(im.successCount) || 0,
