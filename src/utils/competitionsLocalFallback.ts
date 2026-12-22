@@ -350,6 +350,9 @@ function buildSeedDb(): LocalDb {
   };
 }
 
+const LOCAL_PENDING_PUSH_KEY = 'st_aug_comp_pending_push_v1';
+const RETRY_DELAYS_MS = [2000, 5000, 12000, 30000];
+
 let memoryDb: LocalDb | null = null;
 let lastSheetsPullAt = 0;
 let lastSheetsKnownTs = '';
@@ -357,6 +360,27 @@ let inFlightPull: Promise<boolean> | null = null;
 let inFlightPush: Promise<void> | null = null;
 let pendingPushDb: LocalDb | null = null;
 let pushTimer: ReturnType<typeof setTimeout> | null = null;
+let retryTimer: ReturnType<typeof setTimeout> | null = null;
+let retryAttempt = 0;
+let lifecycleListenersBound = false;
+
+function hasPendingPushFlag(): boolean {
+  try {
+    return typeof localStorage !== 'undefined' && localStorage.getItem(LOCAL_PENDING_PUSH_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+function setPendingPushFlag(dirty: boolean): void {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    if (dirty) localStorage.setItem(LOCAL_PENDING_PUSH_KEY, '1');
+    else localStorage.removeItem(LOCAL_PENDING_PUSH_KEY);
+  } catch {
+    // ignore storage errors
+  }
+}
 
 function persistDbLocalOnly(db: LocalDb): void {
   memoryDb = db;
@@ -369,7 +393,43 @@ function persistDbLocalOnly(db: LocalDb): void {
   }
 }
 
+function scheduleRetryPush(): void {
+  if (retryTimer) return;
+  const delay = RETRY_DELAYS_MS[Math.min(retryAttempt, RETRY_DELAYS_MS.length - 1)];
+  retryAttempt += 1;
+  retryTimer = setTimeout(() => {
+    retryTimer = null;
+    if (hasPendingPushFlag()) {
+      pendingPushDb = JSON.parse(JSON.stringify(loadDb())) as LocalDb;
+      void flushPushQueue(false);
+    }
+  }, delay);
+}
+
+function bindLifecycleSyncListeners(): void {
+  if (lifecycleListenersBound || typeof window === 'undefined') return;
+  lifecycleListenersBound = true;
+  const flushIfDirty = (keepalive = false) => {
+    if (!hasPendingPushFlag()) return;
+    pendingPushDb = JSON.parse(JSON.stringify(loadDb())) as LocalDb;
+    void flushPushQueue(keepalive);
+  };
+  window.addEventListener('online', () => {
+    retryAttempt = 0;
+    flushIfDirty(false);
+  });
+  window.addEventListener('focus', () => flushIfDirty(false));
+  window.addEventListener('pagehide', () => flushIfDirty(true));
+  if (typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'hidden') flushIfDirty(true);
+      else if (document.visibilityState === 'visible') flushIfDirty(false);
+    });
+  }
+}
+
 function loadDb(): LocalDb {
+  bindLifecycleSyncListeners();
   if (memoryDb) return memoryDb;
   try {
     const raw = typeof localStorage !== 'undefined' ? localStorage.getItem(LOCAL_DB_KEY) : null;
@@ -388,7 +448,7 @@ function loadDb(): LocalDb {
   return seeded;
 }
 
-function flushPushQueue(): Promise<void> {
+function flushPushQueue(keepalive = false): Promise<void> {
   if (pushTimer) {
     clearTimeout(pushTimer);
     pushTimer = null;
@@ -398,9 +458,28 @@ function flushPushQueue(): Promise<void> {
     while (pendingPushDb) {
       const snapshot = pendingPushDb;
       pendingPushDb = null;
-      const res = await pushCompetitionsToSheets(snapshot);
-      if (res.ok && res.lastUpdated) {
-        lastSheetsKnownTs = res.lastUpdated;
+      const res = await pushCompetitionsToSheets(snapshot, undefined, { keepalive });
+      if (res.ok) {
+        retryAttempt = 0;
+        if (retryTimer) {
+          clearTimeout(retryTimer);
+          retryTimer = null;
+        }
+        if (res.lastUpdated) {
+          lastSheetsKnownTs = res.lastUpdated;
+        }
+        if (res.mergedData) {
+          const merged = mergeCompetitionsDbs(loadDb(), res.mergedData) as LocalDb;
+          persistDbLocalOnly(merged);
+        }
+        if (!pendingPushDb) {
+          setPendingPushFlag(false);
+        }
+      } else if (res.retryable !== false) {
+        // Keep dirty flag set and schedule automatic retry so ZERO edits are ever lost
+        setPendingPushFlag(true);
+        scheduleRetryPush();
+        break;
       }
     }
   };
@@ -411,14 +490,15 @@ function flushPushQueue(): Promise<void> {
 }
 
 function schedulePushToSheets(db: LocalDb, immediate = false): Promise<void> | void {
+  setPendingPushFlag(true);
   pendingPushDb = JSON.parse(JSON.stringify(db)) as LocalDb;
   if (immediate) {
-    return flushPushQueue();
+    return flushPushQueue(false);
   }
   if (pushTimer) clearTimeout(pushTimer);
   pushTimer = setTimeout(() => {
     pushTimer = null;
-    void flushPushQueue();
+    void flushPushQueue(false);
   }, 180);
 }
 
@@ -446,7 +526,8 @@ async function saveDbAndFlush(db: LocalDb): Promise<void> {
 async function syncFromSheetsIfNeeded(force = false): Promise<LocalDb> {
   const local = loadDb();
   const now = Date.now();
-  if (!force && now - lastSheetsPullAt < 2500) {
+  const hadDirtyLocal = hasPendingPushFlag();
+  if (!force && !hadDirtyLocal && now - lastSheetsPullAt < 2500) {
     return local;
   }
   if (inFlightPull) {
@@ -457,7 +538,10 @@ async function syncFromSheetsIfNeeded(force = false): Promise<LocalDb> {
     try {
       const remoteRes = await fetchCompetitionsFromSheets();
       lastSheetsPullAt = Date.now();
-      if (!remoteRes || !remoteRes.supported) return false;
+      if (!remoteRes || !remoteRes.supported) {
+        if (hadDirtyLocal) scheduleRetryPush();
+        return false;
+      }
       if (remoteRes.lastUpdated) {
         lastSheetsKnownTs = remoteRes.lastUpdated;
       }
@@ -468,8 +552,12 @@ async function syncFromSheetsIfNeeded(force = false): Promise<LocalDb> {
       }
       const merged = mergeCompetitionsDbs(local, remoteRes.data) as LocalDb;
       persistDbLocalOnly(merged);
+      if (hadDirtyLocal) {
+        await schedulePushToSheets(merged, true);
+      }
       return true;
     } catch {
+      if (hadDirtyLocal) scheduleRetryPush();
       return false;
     } finally {
       inFlightPull = null;
@@ -789,7 +877,7 @@ export async function handleLocalCompetitionsRequest(
     if (next !== conf) fail('تأكيد كلمة المرور غير مطابق.', 400);
     u.passwordHash = await hashPassword(next);
     u.updatedAt = new Date().toISOString();
-    saveDb(db);
+    await saveDbAndFlush(db);
     return { ok: true };
   }
 
@@ -938,7 +1026,7 @@ export async function handleLocalCompetitionsRequest(
       answers: [],
     };
     db.attempts.push(att);
-    saveDb(db);
+    await saveDbAndFlush(db);
     return {
       ok: true,
       attempt: {
@@ -1172,7 +1260,7 @@ export async function handleLocalCompetitionsRequest(
       };
       if (!s.title) fail('يرجى إدخال عنوان السلسلة.', 400);
       db.series.push(s);
-      saveDb(db);
+      await saveDbAndFlush(db);
       return { ok: true, series: s };
     }
     const serIdMatch = pathname.match(/^\/admin\/series\/([^/]+)$/);
@@ -1184,7 +1272,7 @@ export async function handleLocalCompetitionsRequest(
       if (body.sortOrder !== undefined) s.sortOrder = Number(body.sortOrder) || s.sortOrder;
       if (body.status === 'active' || body.status === 'archived') s.status = body.status;
       s.updatedAt = new Date().toISOString();
-      saveDb(db);
+      await saveDbAndFlush(db);
       return { ok: true, series: s };
     }
     if (serIdMatch && method === 'DELETE') {
@@ -1194,7 +1282,7 @@ export async function handleLocalCompetitionsRequest(
       }
       db.series = db.series.filter((s) => s.id !== id);
       markDeleted(db, id);
-      saveDb(db);
+      await saveDbAndFlush(db);
       return { ok: true };
     }
 
@@ -1247,7 +1335,7 @@ export async function handleLocalCompetitionsRequest(
         updatedAt: now,
       };
       db.competitions.push(comp);
-      saveDb(db);
+      await saveDbAndFlush(db);
       return { ok: true, competition: comp };
     }
     const compActionMatch = pathname.match(/^\/admin\/competitions\/([^/]+)\/(publish|unpublish|archive|duplicate|preview|questions)$/);
@@ -1269,13 +1357,13 @@ export async function handleLocalCompetitionsRequest(
       if (action === 'unpublish' && method === 'POST') {
         comp.status = 'unpublished';
         comp.updatedAt = new Date().toISOString();
-        saveDb(db);
+        await saveDbAndFlush(db);
         return { ok: true, competition: comp };
       }
       if (action === 'archive' && method === 'POST') {
         comp.status = 'archived';
         comp.updatedAt = new Date().toISOString();
-        saveDb(db);
+        await saveDbAndFlush(db);
         return { ok: true, competition: comp };
       }
       if (action === 'duplicate' && method === 'POST') {
@@ -1298,7 +1386,7 @@ export async function handleLocalCompetitionsRequest(
           .forEach((q) => {
             db.questions.push({ ...JSON.parse(JSON.stringify(q)), id: makeId('q'), competitionId: newId, createdAt: now, updatedAt: now });
           });
-        saveDb(db);
+        await saveDbAndFlush(db);
         return { ok: true, competition: copy };
       }
       if (action === 'preview' && method === 'GET') {
@@ -1335,7 +1423,7 @@ export async function handleLocalCompetitionsRequest(
           updatedAt: now,
         };
         db.questions.push(q);
-        saveDb(db);
+        await saveDbAndFlush(db);
         return { ok: true, question: q };
       }
     }
@@ -1359,7 +1447,7 @@ export async function handleLocalCompetitionsRequest(
         comp.timerMinutes = body.timerMinutes ? Math.max(1, Math.round(Number(body.timerMinutes))) : null;
       }
       comp.updatedAt = new Date().toISOString();
-      saveDb(db);
+      await saveDbAndFlush(db);
       return { ok: true, competition: comp };
     }
     if (compIdMatch && method === 'DELETE') {
@@ -1370,7 +1458,7 @@ export async function handleLocalCompetitionsRequest(
       db.questions = db.questions.filter((q) => q.competitionId !== id);
       db.attempts = db.attempts.filter((a) => a.competitionId !== id);
       markDeleted(db, id);
-      saveDb(db);
+      await saveDbAndFlush(db);
       return { ok: true };
     }
 
@@ -1379,19 +1467,96 @@ export async function handleLocalCompetitionsRequest(
       const q = db.questions.find((x) => x.id === decodeURIComponent(qIdMatch[1]));
       if (!q) fail('السؤال غير موجود.', 404);
       Object.assign(q, body, { id: q.id, competitionId: q.competitionId, updatedAt: new Date().toISOString() });
-      saveDb(db);
+      await saveDbAndFlush(db);
       return { ok: true, question: q, recalculatedCount: 0 };
     }
     if (qIdMatch && method === 'DELETE') {
       const id = decodeURIComponent(qIdMatch[1]);
       db.questions = db.questions.filter((x) => x.id !== id);
       markDeleted(db, id);
-      saveDb(db);
+      await saveDbAndFlush(db);
       return { ok: true, recalculatedCount: 0 };
     }
 
+    const qDupMatch = pathname.match(/^\/admin\/questions\/([^/]+)\/duplicate$/);
+    if (qDupMatch && method === 'POST') {
+      const orig = db.questions.find((x) => x.id === decodeURIComponent(qDupMatch[1]));
+      if (!orig) fail('السؤال غير موجود.', 404);
+      const siblings = db.questions.filter((x) => x.competitionId === orig.competitionId);
+      const now = new Date().toISOString();
+      const copy: CompetitionQuestion = {
+        ...(JSON.parse(JSON.stringify(orig)) as CompetitionQuestion),
+        id: makeId('q'),
+        sortOrder: siblings.length + 1,
+        createdAt: now,
+        updatedAt: now,
+      } as CompetitionQuestion;
+      db.questions.push(copy);
+      await saveDbAndFlush(db);
+      return { ok: true, question: copy };
+    }
+
+    const qReorderMatch = pathname.match(/^\/admin\/competitions\/([^/]+)\/questions\/reorder$/);
+    if (qReorderMatch && method === 'POST') {
+      const cid = decodeURIComponent(qReorderMatch[1]);
+      const orderedIds = Array.isArray(body.orderedIds) ? body.orderedIds.map(String) : [];
+      const orderMap = new Map(orderedIds.map((id, i) => [id, i + 1]));
+      const now = new Date().toISOString();
+      db.questions.forEach((q) => {
+        if (q.competitionId === cid && orderMap.has(q.id)) {
+          q.sortOrder = orderMap.get(q.id)!;
+          (q as CompetitionQuestion & { updatedAt?: string }).updatedAt = now;
+        }
+      });
+      await saveDbAndFlush(db);
+      const questions = db.questions
+        .filter((q) => q.competitionId === cid)
+        .sort((a, b) => a.sortOrder - b.sortOrder);
+      return { ok: true, questions };
+    }
+
     if (pathname === '/admin/attempts' && method === 'GET') {
-      return { ok: true, attempts: db.attempts };
+      let list = [...db.attempts];
+      const fSeries = params.get('seriesId') || '';
+      const fComp = params.get('competitionId') || '';
+      const fStatus = params.get('status') || '';
+      const fSource = params.get('source') || '';
+      const fSearch = (params.get('search') || '').trim().toLowerCase();
+      if (fSeries) list = list.filter((a) => a.seriesId === fSeries);
+      if (fComp) list = list.filter((a) => a.competitionId === fComp);
+      if (fStatus) list = list.filter((a) => a.status === fStatus);
+      if (fSource) list = list.filter((a) => a.source === fSource);
+      if (fSearch) {
+        list = list.filter(
+          (a) =>
+            (a.userFullName || '').toLowerCase().includes(fSearch) ||
+            (a.userPhone || '').includes(fSearch)
+        );
+      }
+      return { ok: true, attempts: list };
+    }
+
+    const attDelMatch = pathname.match(/^\/admin\/attempts\/([^/]+)$/);
+    if (attDelMatch && method === 'DELETE') {
+      const id = decodeURIComponent(attDelMatch[1]);
+      const target = db.attempts.find((a) => a.id === id);
+      if (!target) fail('المحاولة غير موجودة.', 404);
+      db.attempts = db.attempts.filter((a) => a.id !== id);
+      markDeleted(db, id);
+      db.auditLogs.unshift({
+        id: makeId('log'),
+        action: 'حذف محاولة',
+        entityType: 'attempt',
+        entityId: id,
+        entityTitle: `${target.userFullName} — ${target.competitionTitle}`,
+        actorId: adminUser.id,
+        actorName: adminUser.fullName,
+        actorRole: adminUser.role,
+        details: String(body.reason || 'حذف من الأرشيف'),
+        createdAt: new Date().toISOString(),
+      });
+      await saveDbAndFlush(db);
+      return { ok: true };
     }
     if (pathname === '/admin/users' && method === 'GET') {
       const q = (params.get('search') || '').trim().toLowerCase();
@@ -1679,7 +1844,7 @@ export async function handleLocalCompetitionsRequest(
         createdAt: now,
       };
       db.imports.unshift(batch);
-      saveDb(db);
+      await saveDbAndFlush(db);
       return {
         ok: true,
         batch,
@@ -1774,7 +1939,7 @@ export async function handleLocalCompetitionsRequest(
         createdAt: now,
       };
       db.imports.unshift(batch);
-      saveDb(db);
+      await saveDbAndFlush(db);
       return { ok: true, batch, successCount, skippedCount, failedCount: 0, issues };
     }
     if (pathname === '/admin/imports/google-forms' && method === 'POST') {
@@ -1871,7 +2036,7 @@ export async function handleLocalCompetitionsRequest(
         createdAt: now,
       };
       db.imports.unshift(batch);
-      saveDb(db);
+      await saveDbAndFlush(db);
       return { ok: true, batch, competition: comp, successCount, skippedCount, failedCount: 0, issues };
     }
     const supMatch = pathname.match(/^\/admin\/support\/([^/]+)$/);
@@ -1881,7 +2046,7 @@ export async function handleLocalCompetitionsRequest(
       if (body.status) t.status = body.status as SupportTicketStatus;
       if (body.adminNote !== undefined) t.adminNote = String(body.adminNote);
       t.updatedAt = new Date().toISOString();
-      saveDb(db);
+      await saveDbAndFlush(db);
       return { ok: true, ticket: t };
     }
   }

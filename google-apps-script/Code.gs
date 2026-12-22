@@ -19,7 +19,7 @@ var TELEGRAM_CHAT_IDS = [];
 // رابط Web App الخاص بمشروعك (محفوظ مسبقاً):
 var WEB_APP_URL = 'https://script.google.com/macros/s/AKfycbwa52cb5kJIOhtEI2Us07KZYuT7JCK00jU5xUSkBATMt6pbTUPIq3j4qN3Un0Ujtm7A/exec';
 var TELEGRAM_SUBS_SHEET = 'مشتركي التليجرام';
-var BOT_SCRIPT_VERSION = 'v11-competitions-sync';
+var BOT_SCRIPT_VERSION = 'v12-competitions-atomic-sync';
 var BOT_LITE_CACHE_KEY = 'tg_bot_lite_v2';
 var BOT_SUBS_CACHE_KEY = 'tg_subs_v2';
 var BOT_TRACE_CACHE_KEY = 'tg_trace_v5';
@@ -1069,10 +1069,14 @@ function readFastCache_() {
 
 function writeTable_(ss, sheetName, headers, rows) {
   var sheet = getOrCreateSheet_(ss, sheetName);
-  sheet.clearContents();
+  var prevLastRow = sheet.getLastRow();
+  var prevLastCol = Math.max(sheet.getLastColumn(), headers.length);
   sheet.setRightToLeft(true);
   var allRows = [headers].concat(rows);
   sheet.getRange(1, 1, allRows.length, headers.length).setValues(allRows);
+  if (prevLastRow > allRows.length) {
+    sheet.getRange(allRows.length + 1, 1, prevLastRow - allRows.length, prevLastCol).clearContent();
+  }
   sheet.getRange(1, 1, 1, headers.length).setFontWeight('bold').setBackground('#0E2A47').setFontColor('#FFFFFF');
   sheet.setFrozenRows(1);
 }
@@ -1124,7 +1128,11 @@ function safeCellText_(val, maxLen) {
   if (s.indexOf('data:image/') === 0 && s.length > 250) {
     return '[صورة غلاف مضمّنة]';
   }
-  return s.length > limit ? s.slice(0, limit) + '…' : s;
+  if (s.length > limit) s = s.slice(0, limit) + '…';
+  if (s && (s.charAt(0) === '=' || s.charAt(0) === '+' || s.charAt(0) === '@' || (s.charAt(0) === '-' && isNaN(Number(s))))) {
+    return "'" + s;
+  }
+  return s;
 }
 
 function saveCompFastCache_(rawJson, lastUpdated) {
@@ -1188,7 +1196,7 @@ function readCompFastCache_() {
 
 function saveCompChunkedState_(ss, rawJson, lastUpdated) {
   var sheet = getOrCreateSheet_(ss, COMP_STATE_SHEET);
-  sheet.clearContents();
+  var prevLastRow = sheet.getLastRow();
   var ts = String(lastUpdated || Date.now());
   var rows = [['ChunkIndex', 'LastUpdated', 'SavedAt', 'PayloadChunk']];
   var savedAt = new Date().toISOString();
@@ -1201,6 +1209,9 @@ function saveCompChunkedState_(ss, rawJson, lastUpdated) {
     ]);
   }
   sheet.getRange(1, 1, rows.length, 4).setValues(rows);
+  if (prevLastRow > rows.length) {
+    sheet.getRange(rows.length + 1, 1, prevLastRow - rows.length, 4).clearContent();
+  }
 }
 
 function readCompSheetLastUpdated_(ss) {
@@ -1494,27 +1505,143 @@ function compMarkDeleted_(db, id) {
   db.deletedIds[id] = new Date().toISOString();
 }
 
-function handleCompetitionsPostAction_(action, payload) {
-  // Fast cache update before lock when full snapshot is supplied
-  var reqTs = String(payload && payload.lastUpdated ? payload.lastUpdated : Date.now());
-  if (action === 'comp_save' && payload && payload.data && typeof payload.data === 'object') {
-    try {
-      saveCompFastCache_(JSON.stringify(payload.data), reqTs);
-    } catch (ePre) {}
-  }
+function parseIsoMsServer_(iso) {
+  if (!iso) return 0;
+  var ms = Date.parse(String(iso));
+  return isNaN(ms) ? 0 : ms;
+}
 
+function mergeTombstonesServer_(a, b) {
+  var out = {};
+  var maps = [a, b];
+  for (var m = 0; m < maps.length; m++) {
+    var map = maps[m];
+    if (!map || typeof map !== 'object') continue;
+    var keys = Object.keys(map);
+    for (var i = 0; i < keys.length; i++) {
+      var k = keys[i];
+      var v = map[k];
+      if (!k || typeof v !== 'string') continue;
+      if (!out[k] || parseIsoMsServer_(v) > parseIsoMsServer_(out[k])) {
+        out[k] = v;
+      }
+    }
+  }
+  var allKeys = Object.keys(out);
+  if (allKeys.length > 600) {
+    allKeys.sort(function (x, y) { return parseIsoMsServer_(out[y]) - parseIsoMsServer_(out[x]); });
+    var trimmed = {};
+    for (var j = 0; j < 600; j++) trimmed[allKeys[j]] = out[allKeys[j]];
+    return trimmed;
+  }
+  return out;
+}
+
+function mergeListByIdServer_(existingList, incomingList, getTs, deletedIds, protectPrimary) {
+  var byId = {};
+  var lists = [existingList || [], incomingList || []];
+  for (var l = 0; l < lists.length; l++) {
+    var list = Array.isArray(lists[l]) ? lists[l] : [];
+    for (var i = 0; i < list.length; i++) {
+      var item = list[i];
+      if (!item || typeof item.id !== 'string' || !item.id) continue;
+      var isProt = protectPrimary && Boolean(item.isPrimaryAdmin);
+      var itemTs = getTs(item);
+      var delTs = parseIsoMsServer_(deletedIds[item.id]);
+      if (!isProt && delTs > 0 && delTs >= itemTs) {
+        delete byId[item.id];
+        continue;
+      }
+      var cur = byId[item.id];
+      if (!cur || itemTs >= getTs(cur)) {
+        byId[item.id] = item;
+      }
+    }
+  }
+  var res = [];
+  var ids = Object.keys(byId);
+  for (var r = 0; r < ids.length; r++) res.push(byId[ids[r]]);
+  return res;
+}
+
+function mergeCompetitionsDbsServer_(existing, incoming) {
+  var deletedIds = mergeTombstonesServer_(existing.deletedIds, incoming.deletedIds);
+  var exUp = parseIsoMsServer_(existing.updatedAt);
+  var inUp = parseIsoMsServer_(incoming.updatedAt);
+  var exSetTs = parseIsoMsServer_(existing.settingsUpdatedAt) || exUp;
+  var inSetTs = parseIsoMsServer_(incoming.settingsUpdatedAt) || inUp;
+  var useInSet = inSetTs >= exSetTs;
+
+  var merged = {
+    version: Math.max(Number(existing.version) || 0, Number(incoming.version) || 0) + 1,
+    updatedAt: inUp >= exUp ? (incoming.updatedAt || new Date().toISOString()) : (existing.updatedAt || new Date().toISOString()),
+    adminClaimed: Boolean(existing.adminClaimed || incoming.adminClaimed),
+    series: mergeListByIdServer_(existing.series, incoming.series, function (s) {
+      return Math.max(parseIsoMsServer_(s.updatedAt), parseIsoMsServer_(s.createdAt));
+    }, deletedIds, false).sort(function (a, b) { return (Number(a.sortOrder) || 0) - (Number(b.sortOrder) || 0); }),
+    competitions: mergeListByIdServer_(existing.competitions, incoming.competitions, function (c) {
+      return Math.max(parseIsoMsServer_(c.updatedAt), parseIsoMsServer_(c.createdAt));
+    }, deletedIds, false).sort(function (a, b) { return (Number(a.partNumber) || 0) - (Number(b.partNumber) || 0); }),
+    questions: mergeListByIdServer_(existing.questions, incoming.questions, function (q) {
+      return Math.max(parseIsoMsServer_(q.updatedAt), parseIsoMsServer_(q.createdAt), inUp >= exUp ? inUp : exUp);
+    }, deletedIds, false).sort(function (a, b) { return (Number(a.sortOrder) || 0) - (Number(b.sortOrder) || 0); }),
+    users: mergeListByIdServer_(existing.users, incoming.users, function (u) {
+      return Math.max(parseIsoMsServer_(u.updatedAt), parseIsoMsServer_(u.createdAt));
+    }, deletedIds, true),
+    attempts: mergeListByIdServer_(existing.attempts, incoming.attempts, function (a) {
+      return Math.max(parseIsoMsServer_(a.submittedAt), parseIsoMsServer_(a.lastSavedAt), parseIsoMsServer_(a.startedAt));
+    }, deletedIds, false).sort(function (a, b) {
+      return parseIsoMsServer_(b.submittedAt || b.startedAt) - parseIsoMsServer_(a.submittedAt || a.startedAt);
+    }),
+    supportTickets: mergeListByIdServer_(existing.supportTickets, incoming.supportTickets, function (t) {
+      return Math.max(parseIsoMsServer_(t.updatedAt), parseIsoMsServer_(t.createdAt));
+    }, deletedIds, false).sort(function (a, b) { return parseIsoMsServer_(b.createdAt) - parseIsoMsServer_(a.createdAt); }),
+    auditLogs: mergeListByIdServer_(existing.auditLogs, incoming.auditLogs, function (l) {
+      return parseIsoMsServer_(l.createdAt);
+    }, deletedIds, false).sort(function (a, b) { return parseIsoMsServer_(b.createdAt) - parseIsoMsServer_(a.createdAt); }).slice(0, 300),
+    imports: mergeListByIdServer_(existing.imports, incoming.imports, function (i) {
+      return parseIsoMsServer_(i.createdAt);
+    }, deletedIds, false).sort(function (a, b) { return parseIsoMsServer_(b.createdAt) - parseIsoMsServer_(a.createdAt); }),
+    settings: useInSet ? (incoming.settings || existing.settings) : (existing.settings || incoming.settings),
+    settingsUpdatedAt: useInSet ? (incoming.settingsUpdatedAt || incoming.updatedAt) : (existing.settingsUpdatedAt || existing.updatedAt),
+    deletedIds: deletedIds
+  };
+  return merged;
+}
+
+function handleCompetitionsPostAction_(action, payload) {
+  var reqTs = String(Math.max(Number(payload && payload.lastUpdated) || 0, Date.now()));
   var lock = LockService.getScriptLock();
-  lock.waitLock(20000);
+  try {
+    lock.waitLock(20000);
+  } catch (lockErr) {
+    return { ok: false, scope: 'competitions', retryable: true, error: 'lock_busy' };
+  }
   try {
     var ss = SpreadsheetApp.getActiveSpreadsheet();
     var now = new Date().toISOString();
     var db;
 
     if (action === 'comp_save') {
-      db = payload && payload.data && typeof payload.data === 'object' ? payload.data : emptyCompetitionsDb_();
+      var incomingDb = payload && payload.data && typeof payload.data === 'object' ? payload.data : emptyCompetitionsDb_();
+      var existingRaw = readCompChunkedState_(ss) || readCompFastCache_();
+      if (existingRaw) {
+        try {
+          var existingParsed = JSON.parse(existingRaw);
+          if (existingParsed && typeof existingParsed === 'object') {
+            db = mergeCompetitionsDbsServer_(existingParsed, incomingDb);
+          } else {
+            db = incomingDb;
+          }
+        } catch (eMerge) {
+          db = incomingDb;
+        }
+      } else {
+        db = incomingDb;
+      }
       db.updatedAt = db.updatedAt || now;
       var savedTs = persistCompetitionsDb_(ss, db, reqTs);
-      return { ok: true, scope: 'competitions', lastUpdated: savedTs };
+      return { ok: true, scope: 'competitions', lastUpdated: savedTs, version: db.version, data: db };
     }
 
     db = loadCompetitionsDb_(ss);
@@ -1643,7 +1770,7 @@ function handleCompetitionsPostAction_(action, payload) {
     var finalTs = persistCompetitionsDb_(ss, db, reqTs);
     return { ok: true, scope: 'competitions', lastUpdated: finalTs, version: db.version };
   } catch (err) {
-    return { ok: false, scope: 'competitions', error: String(err) };
+    return { ok: false, scope: 'competitions', retryable: true, error: String(err) };
   } finally {
     lock.releaseLock();
   }

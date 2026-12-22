@@ -86,6 +86,11 @@ function mergeTombstones(
       }
     }
   }
+  const entries = Object.entries(out);
+  if (entries.length > 600) {
+    entries.sort((x, y) => parseIsoMs(y[1]) - parseIsoMs(x[1]));
+    return Object.fromEntries(entries.slice(0, 600));
+  }
   return out;
 }
 
@@ -349,36 +354,61 @@ export async function fetchCompetitionsFromSheets(
 
 export async function pushCompetitionsToSheets(
   db: SyncableCompetitionsDb,
-  webAppUrl: string = resolveCompetitionsSheetsUrl()
-): Promise<{ ok: boolean; lastUpdated: string; unsupported?: boolean }> {
+  webAppUrl: string = resolveCompetitionsSheetsUrl(),
+  options?: { keepalive?: boolean }
+): Promise<{
+  ok: boolean;
+  lastUpdated: string;
+  unsupported?: boolean;
+  retryable?: boolean;
+  mergedData?: SyncableCompetitionsDb;
+}> {
   if (!webAppUrl || typeof fetch === 'undefined') {
-    return { ok: false, lastUpdated: '' };
+    return { ok: false, lastUpdated: '', retryable: true };
   }
   const lastUpdated = String(Date.now());
-  const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
-  const timer = ctrl ? setTimeout(() => ctrl.abort(), 15000) : null;
+  const payload = JSON.stringify({
+    action: 'comp_save',
+    lastUpdated,
+    data: db,
+  });
+  const canKeepalive = Boolean(options?.keepalive && payload.length < 58000);
+  const ctrl = !canKeepalive && typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timer = ctrl ? setTimeout(() => ctrl.abort(), 20000) : null;
   try {
     // Use text/plain so browsers skip CORS preflight OPTIONS on Google Apps Script Web Apps
     const res = await fetch(webAppUrl, {
       method: 'POST',
       headers: { 'Content-Type': 'text/plain;charset=utf-8' },
       redirect: 'follow',
-      body: JSON.stringify({
-        action: 'comp_save',
-        lastUpdated,
-        data: db,
-      }),
+      keepalive: canKeepalive,
+      body: payload,
       signal: ctrl?.signal,
     });
-    if (!res.ok) return { ok: false, lastUpdated: '' };
+    if (!res.ok) return { ok: false, lastUpdated: '', retryable: true };
     const text = await res.text();
     const parsed = JSON.parse(text) as Record<string, unknown>;
     if (parsed && parsed.ok === true && parsed.scope === 'competitions') {
-      return { ok: true, lastUpdated: String(parsed.lastUpdated || lastUpdated) };
+      const mergedCandidate = parsed.data as Record<string, unknown> | undefined;
+      const mergedData =
+        mergedCandidate &&
+        Array.isArray(mergedCandidate.users) &&
+        Array.isArray(mergedCandidate.competitions) &&
+        Array.isArray(mergedCandidate.series)
+          ? (mergedCandidate as unknown as SyncableCompetitionsDb)
+          : undefined;
+      return {
+        ok: true,
+        lastUpdated: String(parsed.lastUpdated || lastUpdated),
+        mergedData,
+      };
     }
-    return { ok: false, lastUpdated: '', unsupported: true };
+    if (parsed && parsed.retryable === true) {
+      return { ok: false, lastUpdated: '', retryable: true };
+    }
+    return { ok: false, lastUpdated: '', unsupported: true, retryable: false };
   } catch {
-    return { ok: false, lastUpdated: '' };
+    return { ok: false, lastUpdated: '', retryable: true };
   } finally {
     if (timer) clearTimeout(timer);
   }
