@@ -51,10 +51,23 @@ function isIsolatedCompetitionHash(hash: string): boolean {
   return /^#competition(?:s)?(?:\/|$)/i.test(hash.trim());
 }
 
+function isPortalCompetitionHash(hash: string): boolean {
+  return /^#portal\/competition(?:s)?(?:\/|$)/i.test(hash.trim());
+}
+
 function parseIsolatedCompetitionSubPath(hash: string): string {
   const cleaned = hash
     .trim()
     .replace(/^#competition(?:s)?/i, '')
+    .replace(/^\/+|\/+$/g, '');
+  if (!cleaned) return '/competitions';
+  return `/competitions/${cleaned}`;
+}
+
+function parsePortalCompetitionSubPath(hash: string): string {
+  const cleaned = hash
+    .trim()
+    .replace(/^#portal\/competition(?:s)?/i, '')
     .replace(/^\/+|\/+$/g, '');
   if (!cleaned) return '/competitions';
   return `/competitions/${cleaned}`;
@@ -68,6 +81,24 @@ function toIsolatedCompetitionHash(to: string): string {
   }
   return '#competition';
 }
+
+function toPortalCompetitionHash(to: string): string {
+  const clean = to.replace(/\/+$/, '') || '/competitions';
+  if (clean === '/competitions') return '#portal/competitions';
+  if (clean.startsWith('/competitions/')) {
+    return `#portal/competitions/${clean.slice('/competitions/'.length)}`;
+  }
+  return '';
+}
+
+const USE_HASH_PORTAL_ROUTING = (() => {
+  if (typeof window === 'undefined') return false;
+  if (window.location.hostname.toLowerCase().endsWith('.github.io')) return true;
+  const p = window.location.pathname || '/';
+  // Non-root static subpaths (e.g. /St.Augustinos/) must keep pathname intact to avoid 404 & broken relative assets
+  if (!isCompetitionsPath(p) && p !== '/' && p !== '/index.html') return true;
+  return false;
+})();
 
 const ViewLoadingFallback: React.FC = () => (
   <div
@@ -179,6 +210,7 @@ const RootApp: React.FC = () => {
   }, []);
 
   const isolatedMode = isIsolatedCompetitionHash(locationState.hash);
+  const portalHashMode = isPortalCompetitionHash(locationState.hash);
 
   const navigate = useCallback(
     (to: string) => {
@@ -195,18 +227,41 @@ const RootApp: React.FC = () => {
         return;
       }
 
+      if (USE_HASH_PORTAL_ROUTING || portalHashMode) {
+        const cleanTo = to.replace(/\/+$/, '') || '/';
+        if (cleanTo === '/') {
+          const targetUrl = `${window.location.pathname}${window.location.search}`;
+          if (window.location.hash) {
+            window.history.pushState({}, '', targetUrl);
+          }
+          setLocationState({ pathname: window.location.pathname, hash: '' });
+          window.scrollTo({ top: 0 });
+          return;
+        }
+        const nextHash = toPortalCompetitionHash(cleanTo);
+        const targetUrl = `${window.location.pathname}${window.location.search}${nextHash}`;
+        if (window.location.hash !== nextHash) {
+          window.history.pushState({}, '', targetUrl);
+        }
+        setLocationState({ pathname: window.location.pathname, hash: nextHash });
+        window.scrollTo({ top: 0 });
+        return;
+      }
+
       if (window.location.pathname !== to || window.location.hash) {
         window.history.pushState({}, '', to);
       }
       setLocationState({ pathname: to, hash: '' });
       window.scrollTo({ top: 0 });
     },
-    [isolatedMode]
+    [isolatedMode, portalHashMode]
   );
 
-  if (isolatedMode || isCompetitionsPath(locationState.pathname)) {
+  if (isolatedMode || portalHashMode || isCompetitionsPath(locationState.pathname)) {
     const effectivePathname = isolatedMode
       ? parseIsolatedCompetitionSubPath(locationState.hash)
+      : portalHashMode
+      ? parsePortalCompetitionSubPath(locationState.hash)
       : locationState.pathname;
 
     return (

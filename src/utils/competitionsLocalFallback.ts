@@ -28,6 +28,11 @@ import {
   extractPdfInBrowser,
 } from './browserSmartExtractors';
 import { normalizeExtractedQuestions } from './smartImportShared';
+import {
+  fetchCompetitionsFromSheets,
+  mergeCompetitionsDbs,
+  pushCompetitionsToSheets,
+} from './competitionsSheetsSync';
 
 const LOCAL_DB_KEY = 'st_aug_comp_local_db_v1';
 const LOCAL_USER_SESSION_KEY = 'st_aug_comp_local_uid_v1';
@@ -68,6 +73,8 @@ interface LocalDb {
   auditLogs: AuditLogEntry[];
   imports: ImportBatchRecord[];
   settings: CompetitionsSettings;
+  settingsUpdatedAt?: string;
+  deletedIds?: Record<string, string>;
 }
 
 function makeId(prefix: string): string {
@@ -344,6 +351,23 @@ function buildSeedDb(): LocalDb {
 }
 
 let memoryDb: LocalDb | null = null;
+let lastSheetsPullAt = 0;
+let lastSheetsKnownTs = '';
+let inFlightPull: Promise<boolean> | null = null;
+let inFlightPush: Promise<void> | null = null;
+let pendingPushDb: LocalDb | null = null;
+let pushTimer: ReturnType<typeof setTimeout> | null = null;
+
+function persistDbLocalOnly(db: LocalDb): void {
+  memoryDb = db;
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(LOCAL_DB_KEY, JSON.stringify(db));
+    }
+  } catch {
+    // ignore quota errors
+  }
+}
 
 function loadDb(): LocalDb {
   if (memoryDb) return memoryDb;
@@ -360,21 +384,109 @@ function loadDb(): LocalDb {
     // ignore corrupt localStorage
   }
   const seeded = buildSeedDb();
-  saveDb(seeded);
+  persistDbLocalOnly(seeded);
   return seeded;
 }
 
-function saveDb(db: LocalDb): void {
+function flushPushQueue(): Promise<void> {
+  if (pushTimer) {
+    clearTimeout(pushTimer);
+    pushTimer = null;
+  }
+  if (inFlightPush) return inFlightPush;
+  const run = async () => {
+    while (pendingPushDb) {
+      const snapshot = pendingPushDb;
+      pendingPushDb = null;
+      const res = await pushCompetitionsToSheets(snapshot);
+      if (res.ok && res.lastUpdated) {
+        lastSheetsKnownTs = res.lastUpdated;
+      }
+    }
+  };
+  inFlightPush = run().finally(() => {
+    inFlightPush = null;
+  });
+  return inFlightPush;
+}
+
+function schedulePushToSheets(db: LocalDb, immediate = false): Promise<void> | void {
+  pendingPushDb = JSON.parse(JSON.stringify(db)) as LocalDb;
+  if (immediate) {
+    return flushPushQueue();
+  }
+  if (pushTimer) clearTimeout(pushTimer);
+  pushTimer = setTimeout(() => {
+    pushTimer = null;
+    void flushPushQueue();
+  }, 180);
+}
+
+function markDeleted(db: LocalDb, id: string): void {
+  if (!db.deletedIds) db.deletedIds = {};
+  db.deletedIds[id] = new Date().toISOString();
+}
+
+function saveDb(db: LocalDb, options?: { skipRemotePush?: boolean }): void {
   db.version = (db.version || 0) + 1;
   db.updatedAt = new Date().toISOString();
-  memoryDb = db;
-  try {
-    if (typeof localStorage !== 'undefined') {
-      localStorage.setItem(LOCAL_DB_KEY, JSON.stringify(db));
-    }
-  } catch {
-    // ignore quota errors
+  persistDbLocalOnly(db);
+  if (!options?.skipRemotePush) {
+    void schedulePushToSheets(db, false);
   }
+}
+
+async function saveDbAndFlush(db: LocalDb): Promise<void> {
+  db.version = (db.version || 0) + 1;
+  db.updatedAt = new Date().toISOString();
+  persistDbLocalOnly(db);
+  await schedulePushToSheets(db, true);
+}
+
+async function syncFromSheetsIfNeeded(force = false): Promise<LocalDb> {
+  const local = loadDb();
+  const now = Date.now();
+  if (!force && now - lastSheetsPullAt < 2500) {
+    return local;
+  }
+  if (inFlightPull) {
+    await inFlightPull;
+    return loadDb();
+  }
+  inFlightPull = (async () => {
+    try {
+      const remoteRes = await fetchCompetitionsFromSheets();
+      lastSheetsPullAt = Date.now();
+      if (!remoteRes || !remoteRes.supported) return false;
+      if (remoteRes.lastUpdated) {
+        lastSheetsKnownTs = remoteRes.lastUpdated;
+      }
+      if (!remoteRes.data) {
+        // Brand-new empty _CompetitionsStateJSON sheet: seed it once so every device sees the primary admin & initial series
+        void schedulePushToSheets(local, false);
+        return false;
+      }
+      const merged = mergeCompetitionsDbs(local, remoteRes.data) as LocalDb;
+      persistDbLocalOnly(merged);
+      return true;
+    } catch {
+      return false;
+    } finally {
+      inFlightPull = null;
+    }
+  })();
+  await inFlightPull;
+  return loadDb();
+}
+
+export function getLastSheetsTimestamp(): string {
+  return lastSheetsKnownTs;
+}
+
+export async function forceRefreshCompetitionsFromSheets(): Promise<boolean> {
+  const before = memoryDb?.updatedAt || '';
+  const merged = await syncFromSheetsIfNeeded(true);
+  return merged.updatedAt !== before;
 }
 
 function getCurrentUser(db: LocalDb): LocalUser | null {
@@ -562,7 +674,13 @@ export async function handleLocalCompetitionsRequest(
   const [pathname, queryString = ''] = path.split('?');
   const params = new URLSearchParams(queryString);
   const body = options.body ? (JSON.parse(String(options.body)) as Record<string, unknown>) : {};
-  const db = loadDb();
+  const isGateEndpoint = pathname.startsWith('/gate/');
+  const forceCloudSync =
+    pathname === '/auth/login' ||
+    pathname === '/auth/register' ||
+    pathname === '/admin/users' ||
+    pathname === '/admin/overview';
+  const db = isGateEndpoint ? loadDb() : await syncFromSheetsIfNeeded(forceCloudSync);
 
   // ---- Gate ----
   if (pathname === '/gate/status' && method === 'GET') {
@@ -656,7 +774,7 @@ export async function handleLocalCompetitionsRequest(
       updatedAt: now,
     };
     db.users.push(user);
-    saveDb(db);
+    await saveDbAndFlush(db);
     setCurrentUserId(user.id);
     return { ok: true, token: `local_${user.id}`, user: toPublicUser(user, 0) };
   }
@@ -694,7 +812,7 @@ export async function handleLocalCompetitionsRequest(
       fail('يرجى تعبئة الاسم ورقم التليفون وتفاصيل المشكلة.', 400);
     }
     db.supportTickets.unshift(ticket);
-    saveDb(db);
+    await saveDbAndFlush(db);
     return { ok: true, ticket };
   }
 
@@ -939,7 +1057,7 @@ export async function handleLocalCompetitionsRequest(
       Math.round((new Date(now).getTime() - new Date(att.startedAt).getTime()) / 1000)
     );
     att.status = 'completed';
-    saveDb(db);
+    await saveDbAndFlush(db);
     return {
       ok: true,
       alreadySubmitted: false,
@@ -1075,6 +1193,7 @@ export async function handleLocalCompetitionsRequest(
         fail('لا يمكن حذف سلسلة تحتوي على أجزاء.', 400);
       }
       db.series = db.series.filter((s) => s.id !== id);
+      markDeleted(db, id);
       saveDb(db);
       return { ok: true };
     }
@@ -1144,7 +1263,7 @@ export async function handleLocalCompetitionsRequest(
         comp.status = 'published';
         comp.publishedAt = new Date().toISOString();
         comp.updatedAt = comp.publishedAt;
-        saveDb(db);
+        await saveDbAndFlush(db);
         return { ok: true, competition: comp };
       }
       if (action === 'unpublish' && method === 'POST') {
@@ -1245,9 +1364,12 @@ export async function handleLocalCompetitionsRequest(
     }
     if (compIdMatch && method === 'DELETE') {
       const id = decodeURIComponent(compIdMatch[1]);
+      db.questions.filter((q) => q.competitionId === id).forEach((q) => markDeleted(db, q.id));
+      db.attempts.filter((a) => a.competitionId === id).forEach((a) => markDeleted(db, a.id));
       db.competitions = db.competitions.filter((c) => c.id !== id);
       db.questions = db.questions.filter((q) => q.competitionId !== id);
       db.attempts = db.attempts.filter((a) => a.competitionId !== id);
+      markDeleted(db, id);
       saveDb(db);
       return { ok: true };
     }
@@ -1263,6 +1385,7 @@ export async function handleLocalCompetitionsRequest(
     if (qIdMatch && method === 'DELETE') {
       const id = decodeURIComponent(qIdMatch[1]);
       db.questions = db.questions.filter((x) => x.id !== id);
+      markDeleted(db, id);
       saveDb(db);
       return { ok: true, recalculatedCount: 0 };
     }
@@ -1286,6 +1409,10 @@ export async function handleLocalCompetitionsRequest(
       if (!nc.ok) fail(nc.error, 400);
       const pw = String(body.password ?? '');
       if (pw.length < 4 || pw !== String(body.confirmPassword ?? '')) fail('تحقق من كلمة المرور وتأكيدها.', 400);
+      const ncNorm = normalizeName(nc.fullName);
+      if (db.users.some((u) => !u.isImportedPlaceholder && normalizeName(u.fullName) === ncNorm)) {
+        fail('يوجد حساب مسجل بهذا الاسم بالفعل.', 409);
+      }
       const now = new Date().toISOString();
       const newUser: LocalUser = {
         id: makeId('usr'),
@@ -1299,8 +1426,101 @@ export async function handleLocalCompetitionsRequest(
         updatedAt: now,
       };
       db.users.push(newUser);
-      saveDb(db);
+      db.auditLogs.unshift({
+        id: makeId('log'),
+        action: role === 'admin' ? 'إضافة أدمن إضافي' : 'إضافة مشارك',
+        entityType: 'user',
+        entityId: newUser.id,
+        entityTitle: newUser.fullName,
+        actorId: adminUser.id,
+        actorName: adminUser.fullName,
+        actorRole: adminUser.role,
+        details: role === 'admin' ? 'تم إنشاء حساب أدمن جديد' : 'تم إنشاء حساب مشارك جديد',
+        createdAt: now,
+      });
+      await saveDbAndFlush(db);
       return { ok: true, user: toPublicUser(newUser, 0) };
+    }
+    const userRoleMatch = pathname.match(/^\/admin\/users\/([^/]+)\/role$/);
+    if (userRoleMatch && method === 'PATCH') {
+      if (!adminUser.isPrimaryAdmin) {
+        fail('تعديل صلاحية الأدمن متاح للأدمن الرئيسي (جرجس سمير) فقط.', 403);
+      }
+      const target = db.users.find((u) => u.id === decodeURIComponent(userRoleMatch[1]));
+      if (!target) fail('الحساب غير موجود.', 404);
+      if (target.isPrimaryAdmin) fail('لا يمكن تغيير صلاحية الأدمن الرئيسي.', 400);
+      const nextRole = body.role === 'admin' ? 'admin' : 'participant';
+      target.role = nextRole;
+      target.updatedAt = new Date().toISOString();
+      db.auditLogs.unshift({
+        id: makeId('log'),
+        action: nextRole === 'admin' ? 'ترقية إلى أدمن' : 'إرجاع إلى مشارك',
+        entityType: 'user',
+        entityId: target.id,
+        entityTitle: target.fullName,
+        actorId: adminUser.id,
+        actorName: adminUser.fullName,
+        actorRole: adminUser.role,
+        details: nextRole === 'admin' ? 'تمت الترقية إلى صلاحية أدمن' : 'تم الإرجاع إلى صلاحية مشارك',
+        createdAt: target.updatedAt,
+      });
+      await saveDbAndFlush(db);
+      return {
+        ok: true,
+        user: toPublicUser(target, db.attempts.filter((a) => a.userId === target.id && a.status !== 'in_progress').length),
+      };
+    }
+    const userResetPwMatch = pathname.match(/^\/admin\/users\/([^/]+)\/reset-password$/);
+    if (userResetPwMatch && method === 'POST') {
+      const target = db.users.find((u) => u.id === decodeURIComponent(userResetPwMatch[1]));
+      if (!target) fail('الحساب غير موجود.', 404);
+      if (target.role === 'admin' && target.id !== adminUser.id && !adminUser.isPrimaryAdmin) {
+        fail('إعادة تعيين كلمة مرور أدمن آخر متاحة للأدمن الرئيسي فقط.', 403);
+      }
+      const newPw = String(body.newPassword ?? '');
+      if (newPw.length < 4) fail('كلمة المرور يجب أن تكون 4 أحرف أو أرقام على الأقل.', 400);
+      target.passwordHash = await hashPassword(newPw);
+      target.updatedAt = new Date().toISOString();
+      db.auditLogs.unshift({
+        id: makeId('log'),
+        action: 'إعادة تعيين كلمة مرور',
+        entityType: 'user',
+        entityId: target.id,
+        entityTitle: target.fullName,
+        actorId: adminUser.id,
+        actorName: adminUser.fullName,
+        actorRole: adminUser.role,
+        details: 'تم تحديث كلمة مرور الحساب من لوحة المسؤول',
+        createdAt: target.updatedAt,
+      });
+      await saveDbAndFlush(db);
+      return { ok: true };
+    }
+    const userToggleMatch = pathname.match(/^\/admin\/users\/([^/]+)\/toggle-active$/);
+    if (userToggleMatch && method === 'PATCH') {
+      const target = db.users.find((u) => u.id === decodeURIComponent(userToggleMatch[1]));
+      if (!target) fail('الحساب غير موجود.', 404);
+      if (target.isPrimaryAdmin) fail('لا يمكن إيقاف حساب الأدمن الرئيسي.', 400);
+      if (target.id === adminUser.id) fail('لا يمكنك إيقاف حسابك الحالي.', 400);
+      target.isActive = !target.isActive;
+      target.updatedAt = new Date().toISOString();
+      db.auditLogs.unshift({
+        id: makeId('log'),
+        action: target.isActive ? 'تفعيل حساب' : 'إيقاف حساب',
+        entityType: 'user',
+        entityId: target.id,
+        entityTitle: target.fullName,
+        actorId: adminUser.id,
+        actorName: adminUser.fullName,
+        actorRole: adminUser.role,
+        details: target.isActive ? 'تم تفعيل الحساب' : 'تم إيقاف الحساب مؤقتاً',
+        createdAt: target.updatedAt,
+      });
+      await saveDbAndFlush(db);
+      return {
+        ok: true,
+        user: toPublicUser(target, db.attempts.filter((a) => a.userId === target.id && a.status !== 'in_progress').length),
+      };
     }
     if (pathname === '/admin/support' && method === 'GET') {
       return { ok: true, tickets: db.supportTickets };
@@ -1313,7 +1533,8 @@ export async function handleLocalCompetitionsRequest(
         supportWhatsAppNumber: String(body.supportWhatsAppNumber ?? '').trim(),
         supportWelcomeText: String(body.supportWelcomeText ?? '').trim(),
       };
-      saveDb(db);
+      db.settingsUpdatedAt = new Date().toISOString();
+      await saveDbAndFlush(db);
       return { ok: true, settings: db.settings };
     }
     if (pathname === '/admin/audit-logs' && method === 'GET') {

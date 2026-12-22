@@ -10,7 +10,7 @@ import {
   Trophy,
   User,
 } from 'lucide-react';
-import { FAMILY_BRAND_NAME } from '../../data/seedData';
+import { FAMILY_BRAND_NAME, FAMILY_LOGO_PATH } from '../../data/seedData';
 import type { CompetitionUserPublic } from '../../types/competitions';
 import {
   competitionsApi,
@@ -30,15 +30,6 @@ const CompetitionsAdminView = lazy(() =>
     default: m.CompetitionsAdminView,
   }))
 );
-
-// Resolve logo path cleanly on both GitHub Pages (/St.Augustinos/) and nested Express routes (/competitions/:slug).
-function resolveCompetitionsLogoPath(): string {
-  if (typeof window !== 'undefined' && /^\/competitions(\/|$)/.test(window.location.pathname)) {
-    return '/assets/aistudio/IMG_20261128_195447_1e944f14.png';
-  }
-  const base = (import.meta.env?.BASE_URL || './').replace(/\/?$/, '/');
-  return `${base}assets/aistudio/IMG_20261128_195447_1e944f14.png`;
-}
 
 interface CompetitionsPortalProps {
   pathname: string;
@@ -261,7 +252,7 @@ export const CompetitionsPortal: React.FC<CompetitionsPortalProps> = ({
               className="flex items-center gap-2 sm:gap-2.5 min-w-0 cursor-pointer text-start"
             >
               <img
-                src={resolveCompetitionsLogoPath()}
+                src={FAMILY_LOGO_PATH}
                 alt={FAMILY_BRAND_NAME}
                 referrerPolicy="no-referrer"
                 className="w-9 h-9 sm:w-10 sm:h-10 rounded-full object-cover border-2 border-[#C99B3B] bg-white shrink-0"

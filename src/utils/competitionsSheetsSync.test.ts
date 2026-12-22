@@ -1,0 +1,165 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {
+  extractCompetitionsSheetsPayload,
+  mergeCompetitionsDbs,
+  type SyncableCompetitionsDb,
+} from './competitionsSheetsSync.ts';
+
+function baseDb(overrides: Partial<SyncableCompetitionsDb> = {}): SyncableCompetitionsDb {
+  return {
+    version: 1,
+    updatedAt: '2026-12-22T10:00:00.000Z',
+    adminClaimed: true,
+    series: [],
+    competitions: [],
+    questions: [],
+    users: [
+      {
+        id: 'admin-primary',
+        fullName: 'جرجس سمير',
+        phone: '',
+        rawPhone: '',
+        passwordHash: 'salt:hash',
+        role: 'admin',
+        isPrimaryAdmin: true,
+        isActive: true,
+        createdAt: '2026-12-20T10:00:00.000Z',
+        updatedAt: '2026-12-20T10:00:00.000Z',
+      },
+    ],
+    attempts: [],
+    supportTickets: [],
+    auditLogs: [],
+    imports: [],
+    settings: {
+      supportWhatsAppNumber: '',
+      supportWelcomeText: 'أهلاً',
+    },
+    ...overrides,
+  };
+}
+
+test('mergeCompetitionsDbs brings newly added admin from Google Sheets onto a fresh phone', () => {
+  const phoneLocal = baseDb();
+  const sheetsRemote = baseDb({
+    version: 4,
+    updatedAt: '2026-12-22T11:00:00.000Z',
+    users: [
+      ...phoneLocal.users,
+      {
+        id: 'admin-2',
+        fullName: 'مينا عادل فوزي',
+        phone: '201012345678',
+        rawPhone: '01012345678',
+        passwordHash: 'salt2:hash2',
+        role: 'admin',
+        isPrimaryAdmin: false,
+        isActive: true,
+        createdAt: '2026-12-22T10:55:00.000Z',
+        updatedAt: '2026-12-22T10:55:00.000Z',
+      },
+    ],
+  });
+
+  const merged = mergeCompetitionsDbs(phoneLocal, sheetsRemote);
+  assert.equal(merged.users.length, 2);
+  assert.ok(merged.users.some((u) => u.fullName === 'مينا عادل فوزي' && u.role === 'admin'));
+  assert.ok(merged.users.some((u) => u.isPrimaryAdmin));
+});
+
+test('mergeCompetitionsDbs keeps newer password/role updates and honors tombstones', () => {
+  const local = baseDb({
+    updatedAt: '2026-12-22T10:00:00.000Z',
+    users: [
+      ...baseDb().users,
+      {
+        id: 'user-1',
+        fullName: 'بيتر نبيل سمير',
+        phone: '201200000000',
+        rawPhone: '01200000000',
+        passwordHash: 'old:hash',
+        role: 'participant',
+        isActive: true,
+        createdAt: '2026-12-21T10:00:00.000Z',
+        updatedAt: '2026-12-21T10:00:00.000Z',
+      },
+    ],
+    competitions: [
+      {
+        id: 'comp-del',
+        seriesId: 's1',
+        title: 'محذوفة',
+        partNumber: 1,
+        description: '',
+        slug: 'deleted-part',
+        status: 'draft',
+        maxAttempts: 1,
+        showCorrectAnswersAfterSubmit: true,
+        timerMinutes: null,
+        publishedAt: null,
+        createdAt: '2026-12-21T10:00:00.000Z',
+        updatedAt: '2026-12-21T10:00:00.000Z',
+      },
+    ],
+  });
+
+  const remote = baseDb({
+    updatedAt: '2026-12-22T12:00:00.000Z',
+    users: [
+      ...baseDb().users,
+      {
+        id: 'user-1',
+        fullName: 'بيتر نبيل سمير',
+        phone: '201200000000',
+        rawPhone: '01200000000',
+        passwordHash: 'new:hash',
+        role: 'admin',
+        isActive: true,
+        createdAt: '2026-12-21T10:00:00.000Z',
+        updatedAt: '2026-12-22T12:00:00.000Z',
+      },
+    ],
+    deletedIds: {
+      'comp-del': '2026-12-22T11:30:00.000Z',
+      'admin-primary': '2026-12-22T12:00:00.000Z', // must stay protected
+    },
+  });
+
+  const merged = mergeCompetitionsDbs(local, remote);
+  const upgraded = merged.users.find((u) => u.id === 'user-1');
+  assert.equal(upgraded?.role, 'admin');
+  assert.equal(upgraded?.passwordHash, 'new:hash');
+  assert.equal(merged.competitions.length, 0);
+  assert.ok(merged.users.some((u) => u.id === 'admin-primary'));
+});
+
+test('extractCompetitionsSheetsPayload rejects Attendance DB payload safely', () => {
+  const attendanceResponse = {
+    ok: true,
+    lastUpdated: '12345',
+    data: { members: [], attendanceRecords: [] },
+  };
+  const parsed = extractCompetitionsSheetsPayload(attendanceResponse);
+  assert.equal(parsed.supported, false);
+  assert.equal(parsed.data, null);
+
+  const compEmpty = extractCompetitionsSheetsPayload({
+    ok: true,
+    scope: 'competitions',
+    lastUpdated: '',
+    data: null,
+  });
+  assert.equal(compEmpty.supported, true);
+  assert.equal(compEmpty.data, null);
+
+  const compPopulated = extractCompetitionsSheetsPayload({
+    ok: true,
+    scope: 'competitions',
+    lastUpdated: '99999',
+    data: baseDb(),
+  });
+  assert.equal(compPopulated.supported, true);
+  assert.equal(compPopulated.lastUpdated, '99999');
+  assert.equal(compPopulated.data?.users.length, 1);
+});

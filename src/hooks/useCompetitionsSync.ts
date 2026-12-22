@@ -1,21 +1,60 @@
 import { useEffect, useRef } from 'react';
 import { competitionsApi, isUsingLocalCompetitionsFallback } from '../utils/competitionsApi';
+import { pingCompetitionsSheets } from '../utils/competitionsSheetsSync';
+import { forceRefreshCompetitionsFromSheets } from '../utils/competitionsLocalFallback';
 
 /**
  * Keeps every connected participant & admin screen synchronized in real time
- * using Server-Sent Events (`/api/competitions/events`) plus a lightweight
- * version check fallback when SSE is unavailable or after returning to the tab.
+ * using Server-Sent Events (`/api/competitions/events`) on Express, or
+ * lightweight Google Sheets `comp_ping` polling on static GitHub Pages.
  */
 export function useCompetitionsSync(
   enabled: boolean,
   onSync: (version: number) => void
 ): void {
   const lastVersionRef = useRef<number | null>(null);
+  const lastSheetsTsRef = useRef<string>('');
+  const sheetsTickRef = useRef<number>(0);
   const onSyncRef = useRef(onSync);
   onSyncRef.current = onSync;
 
   useEffect(() => {
-    if (!enabled || typeof window === 'undefined' || isUsingLocalCompetitionsFallback()) return;
+    if (!enabled || typeof window === 'undefined') return;
+
+    if (isUsingLocalCompetitionsFallback()) {
+      let closedLocal = false;
+      const pollSheets = async () => {
+        if (closedLocal || document.visibilityState !== 'visible') return;
+        const ping = await pingCompetitionsSheets();
+        if (closedLocal || !ping || !ping.supported || !ping.lastUpdated) return;
+        if (!lastSheetsTsRef.current) {
+          lastSheetsTsRef.current = ping.lastUpdated;
+          return;
+        }
+        if (ping.lastUpdated !== lastSheetsTsRef.current) {
+          lastSheetsTsRef.current = ping.lastUpdated;
+          await forceRefreshCompetitionsFromSheets();
+          sheetsTickRef.current += 1;
+          onSyncRef.current(sheetsTickRef.current);
+        }
+      };
+      void pollSheets();
+      const onVis = () => {
+        if (document.visibilityState === 'visible') void pollSheets();
+      };
+      const onFocusLocal = () => void pollSheets();
+      document.addEventListener('visibilitychange', onVis);
+      window.addEventListener('focus', onFocusLocal);
+      window.addEventListener('online', onFocusLocal);
+      const timer = window.setInterval(() => void pollSheets(), 10000);
+      return () => {
+        closedLocal = true;
+        window.clearInterval(timer);
+        document.removeEventListener('visibilitychange', onVis);
+        window.removeEventListener('focus', onFocusLocal);
+        window.removeEventListener('online', onFocusLocal);
+      };
+    }
 
     let closed = false;
     let sseConnected = false;

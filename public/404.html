@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>أسرة القديس أغسطينوس للشباب الجامعي والخريجين</title>
+    <script>
+      (function () {
+        var path = window.location.pathname || '/';
+        var search = window.location.search || '';
+        var hash = window.location.hash || '';
+        // Detect GitHub Pages project subpath (e.g. /St.Augustinos/...)
+        var match = path.match(/^(\/[^/]+)\/competitions(?:\/(.*))?$/i);
+        if (match) {
+          var base = match[1] + '/';
+          var rest = (match[2] || '').replace(/\/+$/, '');
+          var isAdminOrAccount = rest === 'admin' || rest === 'account';
+          var targetHash = !rest
+            ? '#portal/competitions'
+            : isAdminOrAccount
+            ? '#portal/competitions/' + rest
+            : '#competition/' + rest;
+          window.location.replace(base + search + targetHash);
+          return;
+        }
+        // Fallback for root /competitions/... or any unknown nested path
+        var parts = path.split('/').filter(Boolean);
+        var repoBase = parts.length > 0 && window.location.hostname.endsWith('.github.io')
+          ? '/' + parts[0] + '/'
+          : '/';
+        var fallbackTarget = repoBase + search + (hash || '');
+        window.location.replace(fallbackTarget);
+      })();
+    </script>
+  </head>
+  <body>
+    <p style="font-family: system-ui, sans-serif; text-align: center; padding: 2rem;">
+      جاري إعادة التوجيه...
+    </p>
+  </body>
+</html>

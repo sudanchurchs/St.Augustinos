@@ -845,8 +845,7 @@ export const AdminSeriesPartsTab: React.FC<AdminSeriesPartsTabProps> = ({
                         title: compModal.title,
                         partNumber: compModal.partNumber,
                       });
-                    const origin = typeof window !== 'undefined' ? window.location.origin : '';
-                    return `${origin}/competitions/${effectiveSlug}#competition/${effectiveSlug}`;
+                    return buildCompetitionShareUrl(effectiveSlug);
                   })()}
                 </span>
               </div>

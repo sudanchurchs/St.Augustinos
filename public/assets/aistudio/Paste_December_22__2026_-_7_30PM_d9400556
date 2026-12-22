@@ -1,0 +1,1545 @@
+/**
+ * قاعدة بيانات أسرة القديس أغسطينوس للشباب الجامعي والخريجين
+ * Google Sheets + Apps Script (مزامنة لحظية فائقة السرعة عبر lastUpdated Ping + CacheService + _AppStateJSON)
+ */
+var STATE_SHEET = '_AppStateJSON';
+var CHUNK_SIZE = 40000;
+var CACHE_CHUNK_SIZE = 85000;
+var CACHE_TTL_SEC = 21600; // 6 ساعات
+var CACHE_PREFIX = 'st_aug_rt_v3_';
+
+// =========================================================================
+// 1) إعدادات بوت التليجرام (@staugustinos_bot) — مجاني 100% ومباشر
+// =========================================================================
+// الصق التوكن الذي أخذته من @BotFather هنا مرة واحدة (وسيُحفظ تلقائياً في Script Properties بأمان):
+var TELEGRAM_BOT_TOKEN = '';
+// (اختياري) يمكنك وضع Chat IDs ثابتة هنا مثل ['123456789']،
+// أو اتركها فارغة وبمجرد أن تضغط /start في البوت يتم تسجيلك تلقائياً في شيت «مشتركي التليجرام»!
+var TELEGRAM_CHAT_IDS = [];
+// رابط Web App الخاص بمشروعك (محفوظ مسبقاً):
+var WEB_APP_URL = 'https://script.google.com/macros/s/AKfycbwa52cb5kJIOhtEI2Us07KZYuT7JCK00jU5xUSkBATMt6pbTUPIq3j4qN3Un0Ujtm7A/exec';
+var TELEGRAM_SUBS_SHEET = 'مشتركي التليجرام';
+var BOT_SCRIPT_VERSION = 'v10-greenapi-welcome';
+var BOT_LITE_CACHE_KEY = 'tg_bot_lite_v2';
+var BOT_SUBS_CACHE_KEY = 'tg_subs_v2';
+var BOT_TRACE_CACHE_KEY = 'tg_trace_v5';
+
+// =========================================================================
+// 2) إعدادات إشعارات واتساب التلقائية المجانية (GREEN-API بجانب التليجرام)
+// =========================================================================
+// ضع القيمتين من موقع green-api.com (خطة Developer المجانية):
+var GREEN_API_ID_INSTANCE = '';      // مثال: '7105123456'
+var GREEN_API_TOKEN_INSTANCE = '';   // مثال: 'a1b2c3d4e5f6...'
+var GREEN_API_URL = '';              // اختياري: اتركه فارغاً أو ضع apiUrl الظاهر بجانب القيمتين
+// أرقام الواتساب المستقبِلة لإشعارات المسؤولين (برمز الدولة بدون +) أو معرّف جروب ينتهي بـ @g.us:
+var AUTO_WHATSAPP_RECIPIENTS = ['249911382966'];
+
+// =========================================================================
+// 2.5) رسالة الترحيب التلقائية للمخدوم الجديد عبر GREEN-API مع رابط قروب الأسرة
+// =========================================================================
+// ملاحظة: خطة GREEN-API المجانية (Developer) تسمح بـ 3 محادثات فقط، ولإرسال الترحيب لكل مخدوم جديد بلا حدود ستحتاج الترقية أو استهلاك حصة المحادثات.
+var SEND_WELCOME_TO_NEW_MEMBER = true;
+var FAMILY_WHATSAPP_GROUP_LINK = ''; // ضع هنا رابط قروب واتساب الأسرة (مثال: 'https://chat.whatsapp.com/XXXX')
+
+// بدائل اختيارية (CallMeBot / UltraMsg):
+var CALLMEBOT_TARGETS = [
+  { phone: '249911382966', apikey: '' }
+];
+var ULTRAMSG_INSTANCE_ID = '';
+var ULTRAMSG_TOKEN = '';
+
+function getTelegramToken_() {
+  var inlineToken = String(TELEGRAM_BOT_TOKEN || '').trim();
+  if (inlineToken) return inlineToken;
+  try {
+    return String(PropertiesService.getScriptProperties().getProperty('TELEGRAM_BOT_TOKEN') || '').trim();
+  } catch (e) {
+    return '';
+  }
+}
+
+// شغّل هذه الدالة مرة واحدة من زر Run بعد وضع TELEGRAM_BOT_TOKEN ونشر New version لربط البوت ومسح أي طابور عالق
+function setupTelegramWebhook() {
+  var token = getTelegramToken_();
+  if (!token) {
+    throw new Error('يرجى وضع TELEGRAM_BOT_TOKEN من @BotFather في أعلى الكود أو في Script Properties أولاً');
+  }
+  // التحقق من صحة التوكن قبل أي خطوة
+  var meRes = UrlFetchApp.fetch('https://api.telegram.org/bot' + token + '/getMe', { muteHttpExceptions: true });
+  var meJson = null;
+  try { meJson = JSON.parse(meRes.getContentText()); } catch (eMe) {}
+  if (!meJson || !meJson.ok) {
+    throw new Error('رمز البوت TELEGRAM_BOT_TOKEN غير صحيح أو تم إلغاؤه من BotFather: ' + meRes.getContentText());
+  }
+
+  var targetUrl =
+    String(WEB_APP_URL || '').trim() ||
+    String(PropertiesService.getScriptProperties().getProperty('WEB_APP_URL') || '').trim() ||
+    ScriptApp.getService().getUrl();
+  if (!targetUrl) {
+    throw new Error('لم يتم العثور على رابط Web App — ضعه في WEB_APP_URL ثم أعد التشغيل');
+  }
+  try {
+    PropertiesService.getScriptProperties().setProperties({
+      TELEGRAM_BOT_TOKEN: token,
+      WEB_APP_URL: targetUrl
+    });
+  } catch (e) {}
+  // مسح أي Webhook قديم أو خطأ 302 عالق ثم إعادة الربط النظيف فوراً
+  try {
+    UrlFetchApp.fetch(
+      'https://api.telegram.org/bot' + token + '/deleteWebhook?drop_pending_updates=true',
+      { muteHttpExceptions: true }
+    );
+  } catch (eDel) {}
+  // drop_pending_updates=true يمسح فوراً أي رسائل متراكمة أو معلّقة في تليجرام
+  var res = UrlFetchApp.fetch(
+    'https://api.telegram.org/bot' +
+      token +
+      '/setWebhook?url=' +
+      encodeURIComponent(targetUrl) +
+      '&drop_pending_updates=true&allowed_updates=' +
+      encodeURIComponent('["message","callback_query"]'),
+    { muteHttpExceptions: true }
+  );
+  tgApi_('setMyCommands', {
+    commands: [
+      { command: 'start', description: 'القائمة الرئيسية وتفعيل الإشعارات' },
+      { command: 'list', description: 'عرض جميع أسماء قاعدة البيانات دفعة واحدة' },
+      { command: 'boys', description: 'عرض قطاع الشباب دفعة واحدة' },
+      { command: 'girls', description: 'عرض قطاع الشابات دفعة واحدة' },
+      { command: 'stats', description: 'إحصائيات قاعدة البيانات' },
+      { command: 'notify', description: 'تفعيل الإشعارات التلقائية' },
+      { command: 'stop', description: 'إيقاف الإشعارات التلقائية' }
+    ]
+  });
+  // تسخين كاش البوت فوراً ليكون الرد الأول سريعاً
+  try {
+    loadLiveMembersForBot_(true);
+  } catch (eWarm) {}
+  var infoRes = UrlFetchApp.fetch('https://api.telegram.org/bot' + token + '/getWebhookInfo', { muteHttpExceptions: true });
+  Logger.log('Bot: @' + (meJson.result && meJson.result.username));
+  Logger.log('setWebhook: ' + res.getContentText());
+  Logger.log('getWebhookInfo: ' + infoRes.getContentText());
+  return res.getContentText();
+}
+
+function tgApi_(method, payload) {
+  var token = getTelegramToken_();
+  if (!token) return null;
+  var res = UrlFetchApp.fetch(
+    'https://api.telegram.org/bot' + token + '/' + method,
+    {
+      method: 'post',
+      contentType: 'application/json',
+      payload: JSON.stringify(payload),
+      muteHttpExceptions: true
+    }
+  );
+  try {
+    return JSON.parse(res.getContentText());
+  } catch (e) {
+    return { ok: false, raw: res.getContentText() };
+  }
+}
+
+function normalizeArabicServer_(text) {
+  return String(text || '')
+    .replace(/[\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFE0F]/g, '')
+    .trim()
+    .toLowerCase()
+    .replace(/[\u064B-\u065F\u0670]/g, '')
+    .replace(/[أإآٱ]/g, 'ا')
+    .replace(/ة/g, 'ه')
+    .replace(/ى/g, 'ي')
+    .replace(/\s+/g, ' ');
+}
+
+function calcAgeServer_(birthDate) {
+  var b = String(birthDate || '').trim();
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(b)) return null;
+  var p = b.split('-');
+  var by = Number(p[0]);
+  var bm = Number(p[1]);
+  var bd = Number(p[2]);
+  var now = new Date();
+  var age = now.getUTCFullYear() - by;
+  var rm = now.getUTCMonth() + 1;
+  var rd = now.getUTCDate();
+  if (rm < bm || (rm === bm && rd < bd)) age--;
+  return age >= 0 && age <= 120 ? age : null;
+}
+
+function saveBotSubsCache_(chatIds) {
+  try {
+    CacheService.getScriptCache().put(BOT_SUBS_CACHE_KEY, JSON.stringify(chatIds || []), CACHE_TTL_SEC);
+  } catch (e) {}
+}
+
+function getAllTelegramChatIds_(forceRefresh) {
+  if (!forceRefresh) {
+    try {
+      var cached = CacheService.getScriptCache().get(BOT_SUBS_CACHE_KEY);
+      if (cached) {
+        var parsedIds = JSON.parse(cached);
+        if (Array.isArray(parsedIds) && parsedIds.length > 0) return parsedIds;
+      }
+    } catch (e0) {}
+  }
+  var idMap = {};
+  for (var i = 0; i < TELEGRAM_CHAT_IDS.length; i++) {
+    var fixed = String(TELEGRAM_CHAT_IDS[i] || '').trim();
+    if (fixed) idMap[fixed] = true;
+  }
+  try {
+    var ss = SpreadsheetApp.getActiveSpreadsheet();
+    var sheet = ss.getSheetByName(TELEGRAM_SUBS_SHEET);
+    if (sheet && sheet.getLastRow() >= 2) {
+      var rows = sheet.getRange(2, 1, sheet.getLastRow() - 1, 4).getValues();
+      for (var r = 0; r < rows.length; r++) {
+        var cid = String(rows[r][0] || '').trim();
+        var active = String(rows[r][3] || 'مفعّل').trim();
+        if (cid && active !== 'موقوف') {
+          idMap[cid] = true;
+        }
+      }
+    }
+  } catch (e) {}
+  var list = Object.keys(idMap);
+  saveBotSubsCache_(list);
+  return list;
+}
+
+function upsertTelegramSubscriber_(chatId, displayName, username, statusLabel, skipIfAlreadyActive) {
+  var cidStr = String(chatId);
+  if (skipIfAlreadyActive && statusLabel === 'مفعّل') {
+    var fastIds = getAllTelegramChatIds_(false);
+    if (fastIds.indexOf(cidStr) >= 0) {
+      return 'مفعّل';
+    }
+  }
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var sheet = getOrCreateSheet_(ss, TELEGRAM_SUBS_SHEET);
+  if (sheet.getLastRow() === 0) {
+    sheet.setRightToLeft(true);
+    sheet.getRange(1, 1, 1, 5).setValues([['Chat ID', 'الاسم', 'المعرف', 'حالة الإشعارات', 'آخر تفاعل']]);
+    sheet.getRange(1, 1, 1, 5).setFontWeight('bold').setBackground('#0E2A47').setFontColor('#FFFFFF');
+    sheet.setFrozenRows(1);
+  }
+  var nowStr = new Date().toISOString();
+  var lastRow = sheet.getLastRow();
+  var finalStatus = statusLabel || 'مفعّل';
+  var updated = false;
+  if (lastRow >= 2) {
+    var existing = sheet.getRange(2, 1, lastRow - 1, 4).getValues();
+    for (var i = 0; i < existing.length; i++) {
+      if (String(existing[i][0]) === cidStr) {
+        finalStatus = statusLabel || String(existing[i][3] || 'مفعّل');
+        sheet.getRange(i + 2, 2, 1, 4).setValues([[displayName || existing[i][1] || '', username || existing[i][2] || '', finalStatus, nowStr]]);
+        updated = true;
+        break;
+      }
+    }
+  }
+  if (!updated) {
+    sheet.appendRow([cidStr, displayName || '', username || '', finalStatus, nowStr]);
+  }
+  // تحديث كاش المشتركين فوراً بدون الحاجة لفتح الشيت مرة أخرى
+  var currentIds = getAllTelegramChatIds_(false);
+  var idx = currentIds.indexOf(cidStr);
+  if (finalStatus === 'موقوف') {
+    if (idx >= 0) currentIds.splice(idx, 1);
+  } else {
+    if (idx < 0) currentIds.push(cidStr);
+  }
+  saveBotSubsCache_(currentIds);
+  return finalStatus;
+}
+
+function saveBotLiteCache_(members, attendanceCount) {
+  try {
+    var compact = [];
+    for (var i = 0; i < members.length; i++) {
+      var m = members[i];
+      if (!m || !m.fullName) continue;
+      compact.push([
+        String(m.fullName || ''),
+        String(m.phone || ''),
+        String(m.birthDate || ''),
+        m.gender === 'female' ? 'f' : 'm',
+        String(m.stage || '')
+      ]);
+    }
+    var payload = JSON.stringify({ m: compact, ac: Number(attendanceCount) || 0 });
+    if (payload.length < 95000) {
+      CacheService.getScriptCache().put(BOT_LITE_CACHE_KEY, payload, CACHE_TTL_SEC);
+    }
+  } catch (e) {}
+}
+
+function readBotLiteCache_() {
+  try {
+    var raw = CacheService.getScriptCache().get(BOT_LITE_CACHE_KEY);
+    if (!raw) return null;
+    var parsed = JSON.parse(raw);
+    if (!parsed || !Array.isArray(parsed.m)) return null;
+    var members = [];
+    for (var i = 0; i < parsed.m.length; i++) {
+      var row = parsed.m[i];
+      members.push({
+        fullName: row[0] || '',
+        phone: row[1] || '',
+        birthDate: row[2] || '',
+        gender: row[3] === 'f' ? 'female' : 'male',
+        stage: row[4] || ''
+      });
+    }
+    return { members: members, attendanceCount: Number(parsed.ac) || 0 };
+  } catch (e) {
+    return null;
+  }
+}
+
+function loadLiveMembersForBot_(forceRefresh) {
+  // 1) قراءة فائقة السرعة (<15ms) من كاش البوت الخفيف بدون فتح الشيت أبداً
+  if (!forceRefresh) {
+    var lite = readBotLiteCache_();
+    if (lite) return lite;
+  }
+  // 2) قراءة من الكاش العام أو _AppStateJSON ثم تخزين نسخة خفيفة في كاش البوت
+  var raw = readFastCache_();
+  if (!raw) {
+    var ss = SpreadsheetApp.getActiveSpreadsheet();
+    raw = readChunkedState_(ss);
+  }
+  if (raw) {
+    try {
+      var parsed = JSON.parse(raw);
+      if (parsed && Array.isArray(parsed.members)) {
+        var attCount = Array.isArray(parsed.attendanceRecords) ? parsed.attendanceRecords.length : 0;
+        saveBotLiteCache_(parsed.members, attCount);
+        return { members: parsed.members, attendanceCount: attCount };
+      }
+    } catch (e) {}
+  }
+  // 3) قراءة احتياطية مباشرة من ورقة «قاعدة البيانات»
+  var ss2 = SpreadsheetApp.getActiveSpreadsheet();
+  var dbSheet = ss2.getSheetByName('قاعدة البيانات');
+  var fallbackMembers = [];
+  if (dbSheet && dbSheet.getLastRow() >= 2) {
+    var vals = dbSheet.getRange(2, 1, dbSheet.getLastRow() - 1, 6).getValues();
+    for (var i = 0; i < vals.length; i++) {
+      var name = String(vals[i][1] || '').trim();
+      if (!name) continue;
+      var sector = String(vals[i][4] || '').trim();
+      fallbackMembers.push({
+        id: String(vals[i][0] || ('row-' + i)),
+        fullName: name,
+        phone: String(vals[i][2] || '').trim(),
+        birthDate: String(vals[i][3] || '').trim(),
+        gender: sector.indexOf('شابات') >= 0 || sector.indexOf('أنثى') >= 0 ? 'female' : 'male',
+        stage: String(vals[i][5] || '').trim()
+      });
+    }
+  }
+  saveBotLiteCache_(fallbackMembers, 0);
+  return { members: fallbackMembers, attendanceCount: 0 };
+}
+
+function buildBotMainKeyboard_() {
+  return {
+    keyboard: [
+      [{ text: '📋 عرض كل الأسماء' }, { text: '📊 إحصائيات قاعدة البيانات' }],
+      [{ text: '👨 قطاع الشباب' }, { text: '👩 قطاع الشابات' }],
+      [{ text: '🔔 تفعيل/إيقاف الإشعارات' }]
+    ],
+    resize_keyboard: true,
+    is_persistent: true
+  };
+}
+
+// إرسال جميع الأسماء (مقسّمة تلقائياً لأجزاء <= 3700 حرف) دفعة واحدة مرتبة بدون الحاجة للضغط على «التالي» وبدون تكرار
+function sendAllMembersInOneBurst_(chatId, allMembers, filterGender) {
+  var filtered = [];
+  for (var i = 0; i < allMembers.length; i++) {
+    var m = allMembers[i];
+    if (filterGender === 'male' && m.gender !== 'male') continue;
+    if (filterGender === 'female' && m.gender !== 'female') continue;
+    filtered.push(m);
+  }
+  filtered.sort(function (a, b) {
+    return String(a.fullName || '').localeCompare(String(b.fullName || ''), 'ar');
+  });
+
+  var title =
+    filterGender === 'male'
+      ? '👨 قائمة قطاع الشباب'
+      : filterGender === 'female'
+      ? '👩 قائمة قطاع الشابات'
+      : '📋 جميع أسماء قاعدة البيانات';
+
+  if (filtered.length === 0) {
+    var emptyRes = tgApi_('sendMessage', {
+      chat_id: chatId,
+      text: title + '\n\nلا توجد أسماء مسجلة حالياً.',
+      reply_markup: buildBotMainKeyboard_()
+    });
+    return { ok: !!(emptyRes && emptyRes.ok), parts: 1, err: emptyRes && emptyRes.ok ? '' : JSON.stringify(emptyRes || 'null') };
+  }
+
+  var MAX_CHUNK_CHARS = 3650;
+  var chunks = [];
+  var currentLines = [];
+  var currentLen = 0;
+
+  for (var idx = 0; idx < filtered.length; idx++) {
+    var item = filtered[idx];
+    var phoneStr = item.phone && item.phone !== '—' ? ' · ' + item.phone : '';
+    var line = (idx + 1) + '. ' + item.fullName + phoneStr;
+    if (currentLines.length > 0 && currentLen + line.length + 1 > MAX_CHUNK_CHARS) {
+      chunks.push(currentLines);
+      currentLines = [];
+      currentLen = 0;
+    }
+    currentLines.push(line);
+    currentLen += line.length + 1;
+  }
+  if (currentLines.length > 0) chunks.push(currentLines);
+
+  var totalParts = chunks.length;
+  for (var p = 0; p < totalParts; p++) {
+    var header =
+      totalParts === 1
+        ? title + ' (' + filtered.length + ' مخدوم)'
+        : title + ' (' + filtered.length + ' مخدوم) — جزء ' + (p + 1) + ' من ' + totalParts;
+    var bodyLines = [header, '━━━━━━━━━━━━━━'].concat(chunks[p]);
+    if (p === totalParts - 1) {
+      bodyLines.push('━━━━━━━━━━━━━━');
+      bodyLines.push('🔍 للبحث عن مخدوم معين اكتب اسمه أو رقم تليفونه مباشرة.');
+    }
+    var payload = {
+      chat_id: chatId,
+      text: bodyLines.join('\n')
+    };
+    if (p === totalParts - 1) {
+      payload.reply_markup = buildBotMainKeyboard_();
+    }
+    var sendRes = tgApi_('sendMessage', payload);
+    if (!sendRes || sendRes.ok === false) {
+      return { ok: false, parts: p, err: JSON.stringify(sendRes || 'null') };
+    }
+    if (p < totalParts - 1) {
+      try { Utilities.sleep(120); } catch (eSlp) {}
+    }
+  }
+  return { ok: true, parts: totalParts, err: '' };
+}
+
+function sendStatsMessage_(chatId, live) {
+  var males = 0;
+  var females = 0;
+  for (var s = 0; s < live.members.length; s++) {
+    if (live.members[s].gender === 'female') females++;
+    else males++;
+  }
+  var res = tgApi_('sendMessage', {
+    chat_id: chatId,
+    text:
+      '📊 إحصائيات قاعدة بيانات الأسرة\n' +
+      '━━━━━━━━━━━━━━\n' +
+      '👥 إجمالي المخدومين: ' + live.members.length + '\n' +
+      '👨 قطاع الشباب: ' + males + '\n' +
+      '👩 قطاع الشابات: ' + females + '\n' +
+      '📝 إجمالي سجلات الحضور: ' + (live.attendanceCount || 0),
+    reply_markup: buildBotMainKeyboard_()
+  });
+  return { ok: !!(res && res.ok), err: res && res.ok ? '' : JSON.stringify(res || 'null') };
+}
+
+function recordBotTrace_(entry) {
+  try {
+    var cache = CacheService.getScriptCache();
+    var list = [];
+    var prev = cache.get(BOT_TRACE_CACHE_KEY);
+    if (prev) {
+      var parsed = JSON.parse(prev);
+      if (Array.isArray(parsed)) list = parsed;
+    }
+    list.push({
+      at: new Date().toISOString(),
+      kind: String(entry.kind || ''),
+      input: String(entry.input || '').slice(0, 40),
+      matched: String(entry.matched || ''),
+      ok: !!entry.ok,
+      err: String(entry.err || '').slice(0, 140)
+    });
+    if (list.length > 8) list = list.slice(list.length - 8);
+    cache.put(BOT_TRACE_CACHE_KEY, JSON.stringify(list), CACHE_TTL_SEC);
+  } catch (e) {}
+}
+
+function readBotTrace_() {
+  try {
+    var raw = CacheService.getScriptCache().get(BOT_TRACE_CACHE_KEY);
+    if (!raw) return [];
+    var parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch (e) {
+    return [];
+  }
+}
+
+// اختبار فوري للأزرار الأربعة على بياناتك الحقيقية من محرر Apps Script
+function testAllBotButtonsNow() {
+  var token = getTelegramToken_();
+  if (!token) throw new Error('لا يوجد TELEGRAM_BOT_TOKEN');
+  var live = loadLiveMembersForBot_(true);
+  var chatIds = getAllTelegramChatIds_(true);
+  Logger.log('Version: ' + BOT_SCRIPT_VERSION + ' | Members: ' + live.members.length + ' | Subscribers: ' + chatIds.length);
+  if (chatIds.length === 0) {
+    throw new Error('اضغط /start في البوت أولاً ليتم تسجيل Chat ID الخاص بك');
+  }
+  var cid = chatIds[0];
+  var r1 = sendStatsMessage_(cid, live);
+  var r2 = sendAllMembersInOneBurst_(cid, live.members, 'all');
+  var r3 = sendAllMembersInOneBurst_(cid, live.members, 'male');
+  var r4 = sendAllMembersInOneBurst_(cid, live.members, 'female');
+  var summary = { stats: r1, all: r2, boys: r3, girls: r4 };
+  Logger.log('Live button test results: ' + JSON.stringify(summary));
+  return summary;
+}
+
+// منع نهائي 100% لتكرار أي رسالة أو ضغطة زر عند إعادة إرسال Telegram لنفس الـ update_id
+function claimTelegramUpdateOnce_(update) {
+  try {
+    var cache = CacheService.getScriptCache();
+    var keys = [];
+    if (update && update.update_id !== undefined) {
+      keys.push('tg_u_' + String(update.update_id));
+    }
+    if (update && update.callback_query && update.callback_query.id) {
+      keys.push('tg_cb_' + String(update.callback_query.id));
+    }
+    if (update && update.message && update.message.chat && update.message.message_id !== undefined) {
+      keys.push('tg_m_' + String(update.message.chat.id) + '_' + String(update.message.message_id));
+    }
+    if (keys.length === 0) return true;
+    var existing = cache.getAll(keys);
+    for (var i = 0; i < keys.length; i++) {
+      if (existing[keys[i]]) return false;
+    }
+    var toStore = {};
+    for (var j = 0; j < keys.length; j++) {
+      toStore[keys[j]] = '1';
+    }
+    cache.putAll(toStore, 21600);
+    return true;
+  } catch (e) {
+    return true;
+  }
+}
+
+function handleTelegramUpdate_(update) {
+  if (!getTelegramToken_()) {
+    recordBotTrace_({ kind: 'error', input: '', matched: 'no_token', ok: false, err: 'TELEGRAM_BOT_TOKEN missing' });
+    return { ok: true, skipped: 'no_token' };
+  }
+
+  // 0) منع التكرار القاطع قبل أي معالجة (يمنع إعادة إرسال Telegram فقط ولا يمنع ضغطات المستخدم الحقيقية أبداً)
+  if (!claimTelegramUpdateOnce_(update)) {
+    return { ok: true, deduped: true };
+  }
+
+  // 1) الأزرار المدمجة (Inline Callback — تدعم كل الأزرار الحالية والقديمة cmd:* و page:*)
+  if (update.callback_query) {
+    var cb = update.callback_query;
+    try {
+      tgApi_('answerCallbackQuery', { callback_query_id: cb.id });
+    } catch (eCb) {}
+
+    var cbChatId = cb.message && cb.message.chat ? cb.message.chat.id : null;
+    var cbData = String(cb.data || '');
+    if (!cbChatId || cbData === 'noop') return { ok: true };
+
+    var cbFromName = ((cb.from && cb.from.first_name) || '') + ' ' + ((cb.from && cb.from.last_name) || '');
+    cbFromName = cbFromName.trim();
+    var cbUsername = (cb.from && cb.from.username) ? '@' + cb.from.username : '';
+
+    var liveCb = loadLiveMembersForBot_(false);
+    if (cbData === 'cmd:stats') {
+      var cbSt = sendStatsMessage_(cbChatId, liveCb);
+      recordBotTrace_({ kind: 'cb', input: cbData, matched: 'stats', ok: cbSt.ok, err: cbSt.err });
+    } else if (cbData === 'cmd:toggle_notify') {
+      var idsCb = getAllTelegramChatIds_(false);
+      var isOnCb = idsCb.indexOf(String(cbChatId)) >= 0;
+      var nextCbStatus = isOnCb ? 'موقوف' : 'مفعّل';
+      upsertTelegramSubscriber_(cbChatId, cbFromName, cbUsername, nextCbStatus, false);
+      var cbNotRes = tgApi_('sendMessage', {
+        chat_id: cbChatId,
+        text:
+          nextCbStatus === 'مفعّل'
+            ? '🔔 تم تفعيل إشعارات المخدومين الجدد لهذا الحساب بنجاح.'
+            : '🔕 تم إيقاف إشعارات المخدومين الجدد لهذا الحساب (يمكنك إعادة تفعيلها في أي وقت).',
+        reply_markup: buildBotMainKeyboard_()
+      });
+      recordBotTrace_({ kind: 'cb', input: cbData, matched: 'notify', ok: !!(cbNotRes && cbNotRes.ok), err: cbNotRes && cbNotRes.ok ? '' : JSON.stringify(cbNotRes || '') });
+    } else if (cbData.indexOf('cmd:') === 0) {
+      var gCmd = cbData === 'cmd:male' ? 'male' : cbData === 'cmd:female' ? 'female' : 'all';
+      var cbListRes = sendAllMembersInOneBurst_(cbChatId, liveCb.members, gCmd);
+      recordBotTrace_({ kind: 'cb', input: cbData, matched: 'list_' + gCmd, ok: cbListRes.ok, err: cbListRes.err });
+    } else if (cbData.indexOf('page:') === 0) {
+      var pParts = cbData.split(':');
+      var gLegacy = pParts[1] === 'male' ? 'male' : pParts[1] === 'female' ? 'female' : 'all';
+      var cbPageRes = sendAllMembersInOneBurst_(cbChatId, liveCb.members, gLegacy);
+      recordBotTrace_({ kind: 'cb', input: cbData, matched: 'page_' + gLegacy, ok: cbPageRes.ok, err: cbPageRes.err });
+    }
+    return { ok: true };
+  }
+
+  // 2) الرسائل النصية والأوامر وأزرار لوحة المفاتيح
+  var msg = update.message;
+  if (!msg || !msg.chat) return { ok: true };
+
+  var chatId = msg.chat.id;
+  var text = String(msg.text || '').trim();
+  var fromName = ((msg.from && msg.from.first_name) || '') + ' ' + ((msg.from && msg.from.last_name) || '');
+  fromName = fromName.trim();
+  var username = (msg.from && msg.from.username) ? '@' + msg.from.username : '';
+
+  var lowerText = text.toLowerCase();
+  var firstToken = lowerText.split(/\s+/)[0] || '';
+  var cleanCmd = firstToken.split('@')[0];
+  var normBtn = normalizeArabicServer_(text);
+
+  var isStartOrMenu =
+    !text ||
+    cleanCmd === '/start' ||
+    cleanCmd === 'start' ||
+    cleanCmd === '/menu' ||
+    cleanCmd === 'menu' ||
+    cleanCmd === '/help' ||
+    normBtn === 'ابدا' ||
+    normBtn === 'بدء' ||
+    normBtn === 'البدايه' ||
+    normBtn === 'القائمه' ||
+    normBtn === 'القائمه الرئيسيه' ||
+    normBtn === 'الرئيسيه';
+
+  if (isStartOrMenu) {
+    upsertTelegramSubscriber_(chatId, fromName, username, 'مفعّل', true);
+    var loadedStart = loadLiveMembersForBot_(false);
+    var stRes = tgApi_('sendMessage', {
+      chat_id: chatId,
+      text:
+        'أهلاً بك في بوت أسرة القديس أغسطينوس للشباب الجامعي والخريجين ✝️\n' +
+        '━━━━━━━━━━━━━━\n' +
+        '✅ تم تفعيل الإشعارات التلقائية لحسابك بنجاح.\n' +
+        'سيصلك إشعار فوري ببيانات أي مخدوم جديد يُضاف من الموقع.\n\n' +
+        '📋 إجمالي المخدومين حالياً: ' + loadedStart.members.length + '\n' +
+        'اضغط على أي زر بالأسفل (سيتم عرض كل الأسماء دفعة واحدة بدون تكرار) أو اكتب أي اسم أو رقم تليفون للبحث:',
+      reply_markup: buildBotMainKeyboard_()
+    });
+    recordBotTrace_({ kind: 'msg', input: text, matched: 'start', ok: !!(stRes && stRes.ok), err: stRes && stRes.ok ? '' : JSON.stringify(stRes || '') });
+    return { ok: true };
+  }
+
+  var isNotifyCmd =
+    cleanCmd === '/stop' ||
+    cleanCmd === '/notify' ||
+    normBtn.indexOf('تفعيل/ايقاف الاشعارات') >= 0 ||
+    normBtn.indexOf('تفعيل / ايقاف الاشعارات') >= 0 ||
+    normBtn.indexOf('الاشعارات') >= 0;
+
+  if (isNotifyCmd) {
+    var idsNow = getAllTelegramChatIds_(false);
+    var currentlyOn = idsNow.indexOf(String(chatId)) >= 0;
+    var targetStatus =
+      cleanCmd === '/stop' || normBtn.indexOf('ايقاف') >= 0 && normBtn.indexOf('تفعيل') < 0
+        ? 'موقوف'
+        : cleanCmd === '/notify' || normBtn.indexOf('تفعيل') >= 0 && normBtn.indexOf('ايقاف') < 0
+        ? 'مفعّل'
+        : currentlyOn
+        ? 'موقوف'
+        : 'مفعّل';
+    upsertTelegramSubscriber_(chatId, fromName, username, targetStatus, false);
+    var notRes = tgApi_('sendMessage', {
+      chat_id: chatId,
+      text:
+        targetStatus === 'مفعّل'
+          ? '🔔 تم تفعيل إشعارات المخدومين الجدد لهذا الحساب بنجاح.'
+          : '🔕 تم إيقاف إشعارات المخدومين الجدد لهذا الحساب (يمكنك إعادة تفعيلها في أي وقت).',
+      reply_markup: buildBotMainKeyboard_()
+    });
+    recordBotTrace_({ kind: 'msg', input: text, matched: 'notify', ok: !!(notRes && notRes.ok), err: notRes && notRes.ok ? '' : JSON.stringify(notRes || '') });
+    return { ok: true };
+  }
+
+  var live = loadLiveMembersForBot_(false);
+
+  if (
+    cleanCmd === '/stats' ||
+    normBtn.indexOf('احصائيات') >= 0 ||
+    normBtn.indexOf('الاحصائيات') >= 0
+  ) {
+    var rStats = sendStatsMessage_(chatId, live);
+    recordBotTrace_({ kind: 'msg', input: text, matched: 'stats', ok: rStats.ok, err: rStats.err });
+    return { ok: true };
+  }
+
+  if (
+    cleanCmd === '/list' ||
+    cleanCmd === '/all' ||
+    normBtn.indexOf('عرض كل الاسماء') >= 0 ||
+    normBtn.indexOf('عرض الاسماء') >= 0 ||
+    normBtn.indexOf('كل الاسماء') >= 0 ||
+    normBtn === 'الاسماء'
+  ) {
+    var rAll = sendAllMembersInOneBurst_(chatId, live.members, 'all');
+    recordBotTrace_({ kind: 'msg', input: text, matched: 'list_all', ok: rAll.ok, err: rAll.err });
+    return { ok: true };
+  }
+
+  if (
+    cleanCmd === '/boys' ||
+    cleanCmd === '/male' ||
+    normBtn.indexOf('قطاع الشباب') >= 0 ||
+    normBtn === 'الشباب' ||
+    normBtn === 'شباب'
+  ) {
+    var rMale = sendAllMembersInOneBurst_(chatId, live.members, 'male');
+    recordBotTrace_({ kind: 'msg', input: text, matched: 'list_male', ok: rMale.ok, err: rMale.err });
+    return { ok: true };
+  }
+
+  if (
+    cleanCmd === '/girls' ||
+    cleanCmd === '/female' ||
+    normBtn.indexOf('قطاع الشابات') >= 0 ||
+    normBtn === 'الشابات' ||
+    normBtn === 'شابات'
+  ) {
+    var rFem = sendAllMembersInOneBurst_(chatId, live.members, 'female');
+    recordBotTrace_({ kind: 'msg', input: text, matched: 'list_female', ok: rFem.ok, err: rFem.err });
+    return { ok: true };
+  }
+
+  // بحث فوري بالاسم أو رقم التليفون
+  var qNorm = normalizeArabicServer_(text);
+  var qDigits = text.replace(/\D/g, '');
+  var matches = [];
+  for (var k = 0; k < live.members.length; k++) {
+    var mem = live.members[k];
+    var nameHit = qNorm && normalizeArabicServer_(mem.fullName).indexOf(qNorm) >= 0;
+    var phoneDigits = String(mem.phone || '').replace(/\D/g, '');
+    var phoneHit = qDigits.length >= 4 && phoneDigits.indexOf(qDigits) >= 0;
+    if (nameHit || phoneHit) {
+      matches.push(mem);
+    }
+  }
+
+  if (matches.length === 0) {
+    tgApi_('sendMessage', {
+      chat_id: chatId,
+      text: 'لم يتم العثور على مخدوم مطابق لـ «' + text + '».\nجرب كتابة جزء من الاسم أو رقم التليفون، أو اضغط على أحد الأزرار بالأسفل:',
+      reply_markup: buildBotMainKeyboard_()
+    });
+    return { ok: true };
+  }
+
+  var maxShow = Math.min(matches.length, 12);
+  var out = ['🔍 نتائج البحث (' + matches.length + ' نتيجة):', '━━━━━━━━━━━━━━'];
+  for (var mIdx = 0; mIdx < maxShow; mIdx++) {
+    var it = matches[mIdx];
+    var ageVal = calcAgeServer_(it.birthDate);
+    var ageLine = ageVal !== null ? ageVal + ' سنة (' + it.birthDate + ')' : (it.birthDate || 'غير مسجل');
+    out.push(
+      '👤 ' + it.fullName + '\n' +
+      '📞 التليفون: ' + (it.phone || 'غير مسجل') + '\n' +
+      '🎂 العمر: ' + ageLine + '\n' +
+      '⚧ الجنس: ' + (it.gender === 'female' ? 'أنثى (شابات)' : 'ذكر (شباب)') +
+      (it.stage ? '\n🎓 المرحلة: ' + it.stage : '')
+    );
+    if (mIdx < maxShow - 1) out.push('──────────');
+  }
+  if (matches.length > maxShow) {
+    out.push('━━━━━━━━━━━━━━\nيوجد ' + (matches.length - maxShow) + ' نتائج إضافية — اكتب اسماً أكثر تحديداً.');
+  }
+  tgApi_('sendMessage', {
+    chat_id: chatId,
+    text: out.join('\n'),
+    reply_markup: buildBotMainKeyboard_()
+  });
+  return { ok: true };
+}
+
+function sendAutoTelegram_(message) {
+  if (!getTelegramToken_()) return { sent: 0, errors: ['missing_token'] };
+  var chatIds = getAllTelegramChatIds_(false);
+  if (chatIds.length === 0) {
+    chatIds = getAllTelegramChatIds_(true);
+  }
+  if (chatIds.length === 0) return { sent: 0, errors: ['no_subscribers'] };
+  var sent = 0;
+  var errors = [];
+  for (var i = 0; i < chatIds.length; i++) {
+    try {
+      var res = tgApi_('sendMessage', {
+        chat_id: chatIds[i],
+        text: message
+      });
+      if (res && res.ok) {
+        sent++;
+      } else {
+        errors.push('tg:' + chatIds[i] + ':' + JSON.stringify(res));
+      }
+    } catch (e) {
+      errors.push('tg:' + chatIds[i] + ':' + String(e));
+    }
+  }
+  return { sent: sent, errors: errors };
+}
+
+function resolveGreenApiBaseUrls_(idInstance) {
+  var custom = String(GREEN_API_URL || '').trim().replace(/\/+$/, '');
+  if (custom) return [custom];
+  var cleanId = String(idInstance || '').replace(/\D/g, '');
+  var urls = [];
+  if (cleanId.length >= 4) {
+    urls.push('https://' + cleanId.slice(0, 4) + '.api.greenapi.com');
+  }
+  urls.push('https://api.green-api.com');
+  return urls;
+}
+
+function formatGreenApiChatId_(recipient) {
+  var raw = String(recipient || '').trim();
+  if (!raw) return '';
+  if (raw.indexOf('@') !== -1) return raw;
+  // تحويل الأرقام العربية إلى إنجليزية إن وُجدت
+  raw = raw
+    .replace(/[\u0660-\u0669]/g, function (d) { return String(d.charCodeAt(0) - 0x0660); })
+    .replace(/[\u06F0-\u06F9]/g, function (d) { return String(d.charCodeAt(0) - 0x06F0); });
+  var digits = raw.replace(/\D/g, '');
+  if (!digits) return '';
+  if (digits.indexOf('00') === 0) digits = digits.slice(2);
+  // رقم مصري محلي يبدأ بـ 01 (11 رقم) -> 201...
+  if (digits.length === 11 && digits.indexOf('01') === 0) {
+    digits = '2' + digits;
+  } else if (digits.length === 10 && digits.indexOf('1') === 0) {
+    digits = '20' + digits;
+  } else if (digits.length === 10 && (digits.indexOf('09') === 0 || digits.indexOf('01') === 0)) {
+    // رقم سوداني محلي يبدأ بـ 09 أو 01 (10 أرقام) -> 249...
+    digits = '249' + digits.slice(1);
+  }
+  return digits.length >= 8 ? digits + '@c.us' : '';
+}
+
+function sendSingleGreenApiMessage_(chatId, message) {
+  var idInst = String(GREEN_API_ID_INSTANCE || '').trim();
+  var tokenInst = String(GREEN_API_TOKEN_INSTANCE || '').trim();
+  if (!idInst || !tokenInst || !chatId || !message) {
+    return { ok: false, error: 'missing_config_or_chatId' };
+  }
+  var baseUrls = resolveGreenApiBaseUrls_(idInst);
+  var lastErr = '';
+  for (var u = 0; u < baseUrls.length; u++) {
+    try {
+      var endpoint =
+        baseUrls[u] +
+        '/waInstance' +
+        encodeURIComponent(idInst) +
+        '/sendMessage/' +
+        encodeURIComponent(tokenInst);
+      var res = UrlFetchApp.fetch(endpoint, {
+        method: 'post',
+        contentType: 'application/json',
+        muteHttpExceptions: true,
+        payload: JSON.stringify({
+          chatId: chatId,
+          message: message
+        })
+      });
+      var code = res.getResponseCode();
+      if (code >= 200 && code < 300) {
+        return { ok: true, error: '' };
+      }
+      lastErr = 'HTTP ' + code + ' ' + String(res.getContentText() || '').slice(0, 120);
+    } catch (errG) {
+      lastErr = String(errG);
+    }
+  }
+  return { ok: false, error: lastErr };
+}
+
+function sendViaGreenApi_(message) {
+  var idInst = String(GREEN_API_ID_INSTANCE || '').trim();
+  var tokenInst = String(GREEN_API_TOKEN_INSTANCE || '').trim();
+  if (!idInst || !tokenInst) return { sent: 0, errors: [] };
+
+  var sentCount = 0;
+  var errors = [];
+
+  for (var i = 0; i < AUTO_WHATSAPP_RECIPIENTS.length; i++) {
+    var chatId = formatGreenApiChatId_(AUTO_WHATSAPP_RECIPIENTS[i]);
+    if (!chatId) continue;
+    var r = sendSingleGreenApiMessage_(chatId, message);
+    if (r.ok) sentCount++;
+    else errors.push('greenapi:' + chatId + ':' + r.error);
+  }
+  return { sent: sentCount, errors: errors };
+}
+
+function buildNewMemberWelcomeMessage_(memberName) {
+  var cleanName = String(memberName || '').trim() || 'صديقنا';
+  var groupLink = String(FAMILY_WHATSAPP_GROUP_LINK || '').trim();
+  var baseMsg =
+    'أهلاً بيك يا ' +
+    cleanName +
+    ' معانا في أسرة القديس أغسطينوس، لو حابب تدخل القروب وتكون معانا ادخل من اللينك ده';
+  return groupLink ? baseMsg + ':\n' + groupLink : baseMsg;
+}
+
+function sendWelcomeToNewMemberViaGreenApi_(memberName, memberPhone) {
+  if (!SEND_WELCOME_TO_NEW_MEMBER) return { sent: false, skipped: 'disabled' };
+  var idInst = String(GREEN_API_ID_INSTANCE || '').trim();
+  var tokenInst = String(GREEN_API_TOKEN_INSTANCE || '').trim();
+  if (!idInst || !tokenInst) return { sent: false, skipped: 'missing_greenapi_config' };
+
+  var chatId = formatGreenApiChatId_(memberPhone);
+  if (!chatId) return { sent: false, skipped: 'invalid_member_phone' };
+
+  var welcomeText = buildNewMemberWelcomeMessage_(memberName);
+  var res = sendSingleGreenApiMessage_(chatId, welcomeText);
+  return {
+    sent: res.ok,
+    chatId: chatId,
+    error: res.error || ''
+  };
+}
+
+// شغّل هذه الدالة من زر Run لتجربة إرسال رسالة واتساب فورية عبر GREEN-API والتأكد من نجاح الربط
+function testWhatsAppGreenApi() {
+  var res = sendViaGreenApi_('✅ تجربة ناجحة: تم ربط إشعارات أسرة القديس أغسطينوس مع واتساب عبر GREEN-API بنجاح!');
+  Logger.log(JSON.stringify(res));
+  if (res.sent === 0) {
+    throw new Error('لم يتم الإرسال — تحقق من idInstance و apiTokenInstance: ' + res.errors.join(' | '));
+  }
+  return res;
+}
+
+function sendAutoWhatsApp_(message) {
+  var sentCount = 0;
+  var errors = [];
+
+  if (String(GREEN_API_ID_INSTANCE || '').trim() && String(GREEN_API_TOKEN_INSTANCE || '').trim()) {
+    return sendViaGreenApi_(message);
+  }
+
+  if (ULTRAMSG_INSTANCE_ID && ULTRAMSG_TOKEN) {
+    for (var i = 0; i < AUTO_WHATSAPP_RECIPIENTS.length; i++) {
+      try {
+        var url = 'https://api.ultramsg.com/' + encodeURIComponent(ULTRAMSG_INSTANCE_ID) + '/messages/chat';
+        var res = UrlFetchApp.fetch(url, {
+          method: 'post',
+          muteHttpExceptions: true,
+          payload: {
+            token: ULTRAMSG_TOKEN,
+            to: '+' + AUTO_WHATSAPP_RECIPIENTS[i],
+            body: message
+          }
+        });
+        if (res.getResponseCode() >= 200 && res.getResponseCode() < 300) sentCount++;
+        else errors.push('wa:' + AUTO_WHATSAPP_RECIPIENTS[i] + ':HTTP ' + res.getResponseCode());
+      } catch (err1) {
+        errors.push('wa:' + AUTO_WHATSAPP_RECIPIENTS[i] + ':' + String(err1));
+      }
+    }
+    return { sent: sentCount, errors: errors };
+  }
+
+  for (var j = 0; j < CALLMEBOT_TARGETS.length; j++) {
+    var target = CALLMEBOT_TARGETS[j];
+    if (!target.apikey) continue;
+    try {
+      var cbUrl =
+        'https://api.callmebot.com/whatsapp.php?phone=' +
+        encodeURIComponent(target.phone) +
+        '&text=' +
+        encodeURIComponent(message) +
+        '&apikey=' +
+        encodeURIComponent(target.apikey);
+      var cbRes = UrlFetchApp.fetch(cbUrl, { muteHttpExceptions: true });
+      if (cbRes.getResponseCode() >= 200 && cbRes.getResponseCode() < 300) sentCount++;
+      else errors.push('wa:' + target.phone + ':HTTP ' + cbRes.getResponseCode());
+    } catch (err2) {
+      errors.push('wa:' + target.phone + ':' + String(err2));
+    }
+  }
+  return { sent: sentCount, errors: errors };
+}
+
+function sendAutoNotifications_(message) {
+  var text = String(message || '').trim();
+  if (!text) {
+    return { ok: false, autoSent: false, sentCount: 0, telegramSent: 0, whatsappSent: 0 };
+  }
+  var tg = sendAutoTelegram_(text);
+  var wa = sendAutoWhatsApp_(text);
+  var provider =
+    tg.sent > 0 && wa.sent > 0
+      ? 'telegram+whatsapp'
+      : tg.sent > 0
+      ? 'telegram'
+      : wa.sent > 0
+      ? 'whatsapp'
+      : 'none';
+  return {
+    ok: true,
+    provider: provider,
+    autoSent: tg.sent > 0 || wa.sent > 0,
+    telegramSent: tg.sent,
+    whatsappSent: wa.sent,
+    sentCount: tg.sent + wa.sent,
+    errors: tg.errors.concat(wa.errors)
+  };
+}
+
+function getOrCreateSheet_(ss, name) {
+  return ss.getSheetByName(name) || ss.insertSheet(name);
+}
+
+function saveFastCache_(rawJson, lastUpdated) {
+  try {
+    var cache = CacheService.getScriptCache();
+    var count = Math.ceil(rawJson.length / CACHE_CHUNK_SIZE);
+    var map = {};
+    map[CACHE_PREFIX + 'lastUpdated'] = String(lastUpdated || Date.now());
+    map[CACHE_PREFIX + 'count'] = String(count);
+    for (var i = 0; i < count; i++) {
+      map[CACHE_PREFIX + 'c_' + i] = rawJson.substring(
+        i * CACHE_CHUNK_SIZE,
+        (i + 1) * CACHE_CHUNK_SIZE
+      );
+    }
+    cache.putAll(map, CACHE_TTL_SEC);
+  } catch (e) {
+    // في حال تجاوز حجم الكاش نحفظ lastUpdated على الأقل ونستمر بالحفظ المباشر في الشيت
+    try {
+      CacheService.getScriptCache().put(
+        CACHE_PREFIX + 'lastUpdated',
+        String(lastUpdated || Date.now()),
+        CACHE_TTL_SEC
+      );
+    } catch (e2) {}
+  }
+}
+
+function readFastLastUpdated_() {
+  try {
+    var ts = CacheService.getScriptCache().get(CACHE_PREFIX + 'lastUpdated');
+    return ts ? String(ts) : null;
+  } catch (e) {
+    return null;
+  }
+}
+
+function readFastCache_() {
+  try {
+    var cache = CacheService.getScriptCache();
+    var countStr = cache.get(CACHE_PREFIX + 'count');
+    if (!countStr) return null;
+    var count = Number(countStr);
+    if (!count || count < 1) return null;
+    var keys = [];
+    for (var i = 0; i < count; i++) {
+      keys.push(CACHE_PREFIX + 'c_' + i);
+    }
+    var map = cache.getAll(keys);
+    var out = '';
+    for (var j = 0; j < count; j++) {
+      var part = map[CACHE_PREFIX + 'c_' + j];
+      if (part === undefined || part === null) return null;
+      out += part;
+    }
+    return out || null;
+  } catch (e) {
+    return null;
+  }
+}
+
+function writeTable_(ss, sheetName, headers, rows) {
+  var sheet = getOrCreateSheet_(ss, sheetName);
+  sheet.clearContents();
+  sheet.setRightToLeft(true);
+  var allRows = [headers].concat(rows);
+  sheet.getRange(1, 1, allRows.length, headers.length).setValues(allRows);
+  sheet.getRange(1, 1, 1, headers.length).setFontWeight('bold').setBackground('#0E2A47').setFontColor('#FFFFFF');
+  sheet.setFrozenRows(1);
+}
+
+function saveChunkedState_(ss, data, rawJson, lastUpdated) {
+  var sheet = getOrCreateSheet_(ss, STATE_SHEET);
+  sheet.clearContents();
+  var raw = rawJson || JSON.stringify(data);
+  var ts = String(lastUpdated || data.lastUpdated || Date.now());
+  var rows = [['ChunkIndex', 'LastUpdated', 'SyncedAtEgypt', 'PayloadChunk']];
+  for (var i = 0; i < raw.length; i += CHUNK_SIZE) {
+    rows.push([
+      Math.floor(i / CHUNK_SIZE),
+      ts,
+      data.syncedAtEgypt || data.syncedAtUTC || '',
+      raw.substring(i, i + CHUNK_SIZE)
+    ]);
+  }
+  sheet.getRange(1, 1, rows.length, 4).setValues(rows);
+}
+
+function readSheetLastUpdated_(ss) {
+  var sheet = ss.getSheetByName(STATE_SHEET);
+  if (!sheet || sheet.getLastRow() < 2) return null;
+  var val = sheet.getRange(2, 2).getValue();
+  return val ? String(val).trim() : null;
+}
+
+function readChunkedState_(ss) {
+  var sheet = ss.getSheetByName(STATE_SHEET);
+  if (!sheet || sheet.getLastRow() < 2) return null;
+  var lastCol = sheet.getLastColumn();
+  var payloadCol = lastCol >= 4 ? 4 : 3;
+  var values = sheet.getRange(2, payloadCol, sheet.getLastRow() - 1, 1).getValues();
+  var raw = values.map(function (r) { return r[0] || ''; }).join('');
+  return raw ? raw : null;
+}
+
+function doPost(e) {
+  var rawBody = e && e.postData && e.postData.contents ? e.postData.contents : '';
+  if (!rawBody) {
+    return ContentService.createTextOutput(
+      JSON.stringify({ ok: false, error: 'Empty payload' })
+    ).setMimeType(ContentService.MimeType.JSON);
+  }
+
+  var serverLastUpdated = String(Date.now());
+  var quickParse = null;
+  try {
+    quickParse = JSON.parse(rawBody);
+  } catch (eParse) {
+    return ContentService.createTextOutput(
+      JSON.stringify({ ok: true, ignored: 'invalid_json' })
+    ).setMimeType(ContentService.MimeType.JSON);
+  }
+
+  // 0) إرسال إشعار تلقائي إجباري عند إضافة مخدوم جديد (تليجرام + واتساب) + رسالة ترحيب تلقائية للمخدوم الجديد
+  if (quickParse && quickParse.action === 'notify_new_member') {
+    try {
+      var notifyRes = sendAutoNotifications_(quickParse.message || '');
+      var welcomeRes = { sent: false, skipped: 'not_attempted' };
+      try {
+        welcomeRes = sendWelcomeToNewMemberViaGreenApi_(
+          quickParse.memberName || '',
+          quickParse.phone || ''
+        );
+      } catch (wErr) {
+        welcomeRes = { sent: false, error: String(wErr) };
+      }
+      notifyRes.welcomeSent = Boolean(welcomeRes && welcomeRes.sent);
+      notifyRes.welcomeResult = welcomeRes;
+      recordBotTrace_({
+        kind: 'notify',
+        input: String(quickParse.memberName || 'new_member'),
+        matched: 'notify_new_member',
+        ok: !!(notifyRes && (notifyRes.telegramSent > 0 || notifyRes.whatsappSent > 0)),
+        err: [
+          notifyRes && notifyRes.errors && notifyRes.errors.length ? notifyRes.errors.join('; ') : '',
+          welcomeRes && welcomeRes.error ? 'welcome:' + welcomeRes.error : ''
+        ].filter(Boolean).join(' | ')
+      });
+      return ContentService.createTextOutput(
+        JSON.stringify(notifyRes)
+      ).setMimeType(ContentService.MimeType.JSON);
+    } catch (nErr) {
+      recordBotTrace_({
+        kind: 'notify',
+        input: String(quickParse.memberName || 'new_member'),
+        matched: 'notify_error',
+        ok: false,
+        err: String(nErr)
+      });
+      return ContentService.createTextOutput(
+        JSON.stringify({ ok: false, autoSent: false, error: String(nErr) })
+      ).setMimeType(ContentService.MimeType.JSON);
+    }
+  }
+
+  // 0.5) رسائل وأزرار بوت التليجرام (@staugustinos_bot)
+  // الحل الجذري النهائي: HtmlService.createHtmlOutput('OK') يعيد HTTP 200 OK مباشرة بدون 302 Found الذي كان يجمّد طابور أزرار تليجرام!
+  var isTelegramUpdate =
+    quickParse &&
+    (quickParse.update_id !== undefined ||
+      (quickParse.message && typeof quickParse.message === 'object') ||
+      (quickParse.callback_query && typeof quickParse.callback_query === 'object'));
+  if (isTelegramUpdate) {
+    if (!quickParse.health_probe) {
+      try {
+        handleTelegramUpdate_(quickParse);
+      } catch (tgErr) {
+        Logger.log('Telegram handler error: ' + String(tgErr));
+        recordBotTrace_({ kind: 'crash', input: '', matched: 'exception', ok: false, err: String(tgErr) });
+      }
+    }
+    return HtmlService.createHtmlOutput('OK');
+  }
+
+  if (quickParse && quickParse.lastUpdated) {
+    serverLastUpdated = String(quickParse.lastUpdated);
+  }
+
+  // 1. تحديث الكاش اللحظي + كاش البوت الخفيف (<20ms) قبل انتظار قفل الشيت
+  saveFastCache_(rawBody, serverLastUpdated);
+  if (quickParse && Array.isArray(quickParse.members)) {
+    saveBotLiteCache_(
+      quickParse.members,
+      Array.isArray(quickParse.attendanceRecords) ? quickParse.attendanceRecords.length : 0
+    );
+  }
+
+  var lock = LockService.getScriptLock();
+  lock.waitLock(20000);
+  try {
+    var data = JSON.parse(rawBody);
+    var ss = SpreadsheetApp.getActiveSpreadsheet();
+
+    // 2. حفظ النسخة الكاملة المقسّمة + lastUpdated في _AppStateJSON أولاً
+    saveChunkedState_(ss, data, rawBody, serverLastUpdated);
+
+    var members = data.members || [];
+    var attendance = data.attendanceRecords || [];
+    var users = data.users || [];
+    var notes = data.confidentialNotes || [];
+    var visitHistory = data.visitHistory || [];
+    var specialAssignments = data.specialAssignments || [];
+    var holidayDates = data.holidayDates || [];
+
+    var memberNameById = {};
+    members.forEach(function (m) { memberNameById[m.id] = m.fullName; });
+
+    var pinnedServantByMemberId = {};
+    specialAssignments.forEach(function (a) {
+      if (!a || !a.isPinned) return;
+      (a.members || []).forEach(function (item) {
+        if (item && item.memberId && !pinnedServantByMemberId[item.memberId]) {
+          pinnedServantByMemberId[item.memberId] = a.servantName || '';
+        }
+      });
+    });
+
+    function formatSpecialDurationServer_(a) {
+      var days = Number(a && a.durationDays);
+      if ((a && a.isOpenEnded) || !days || days <= 0) {
+        return 'مدة مفتوحة (لا نهائية)';
+      }
+      var amt = Number(a && a.durationAmount);
+      var unit = a && a.durationUnit;
+      if (amt > 0 && unit === 'week') {
+        return amt + ' أسبوع (' + days + ' يوم)';
+      }
+      if (amt > 0 && unit === 'month') {
+        return amt + ' شهر (' + days + ' يوم)';
+      }
+      return days + ' يوم';
+    }
+
+    // 3. جدول قاعدة البيانات (المخدومين)
+    writeTable_(
+      ss,
+      'قاعدة البيانات',
+      ['المعرف', 'الاسم الكامل', 'رقم التليفون', 'تاريخ الميلاد', 'القطاع', 'المرحلة', 'تم الافتقاد', 'تاريخ الافتقاد', 'بواسطة', 'الخادم المثبت'],
+      members.map(function (m) {
+        return [
+          m.id || '',
+          m.fullName || '',
+          m.phone || '',
+          m.birthDate || '',
+          m.gender === 'female' ? 'شابات' : 'شباب',
+          m.stage || '',
+          m.isVisited ? 'نعم' : 'لا',
+          m.visitedAtUTC || '',
+          m.visitedByServantName || '',
+          pinnedServantByMemberId[m.id] || ''
+        ];
+      })
+    );
+
+    // 4. جدول سجل الحضور (مرتب زمنياً بالثانية حسب أسبقية الحضور مع رقم الترتيب اليومي)
+    var sortedAttendance = attendance.slice().sort(function (a, b) {
+      var dCmp = String(a.dateUTC || '').localeCompare(String(b.dateUTC || ''));
+      if (dCmp !== 0) return dCmp;
+      var tA = Date.parse(a.timestampUTC || '');
+      var tB = Date.parse(b.timestampUTC || '');
+      if (!isNaN(tA) && !isNaN(tB) && tA !== tB) return tA - tB;
+      return String(a.timestampUTC || '').localeCompare(String(b.timestampUTC || ''));
+    });
+    var dailyRankCounter = {};
+    writeTable_(
+      ss,
+      'سجل الحضور',
+      ['الترتيب اليومي', 'المعرف', 'التاريخ', 'الوقت', 'اسم المخدوم', 'مسجل الحضور'],
+      sortedAttendance.map(function (r) {
+        var dKey = r.dateUTC || '';
+        dailyRankCounter[dKey] = (dailyRankCounter[dKey] || 0) + 1;
+        return [
+          dailyRankCounter[dKey],
+          r.id || '',
+          dKey,
+          r.timestampUTC || '',
+          memberNameById[r.memberId] || r.memberId || '',
+          r.recordedByName || ''
+        ];
+      })
+    );
+
+    // 5. جدول الخدام والصلاحيات
+    writeTable_(
+      ss,
+      'الخدام والصلاحيات',
+      [
+        'المعرف',
+        'الاسم',
+        'رقم التليفون',
+        'الدور',
+        'القطاع',
+        'تسجيل الحضور',
+        'تسجيل الحضور للجنسين',
+        'سجل حضور اليوم',
+        'الافتقاد والمتابعة',
+        'متابعة الغياب',
+        'أعياد الميلاد',
+        'سجل الحضور بالتاريخ',
+        'بيانات سجل الحضور',
+        'قاعدة البيانات',
+        'إضافة مخدوم جديد',
+        'تعديل وحذف المخدومين (تسجيل الحضور)',
+        'تعديل وحذف المخدومين (قاعدة البيانات)',
+        'مراجعة الأخطاء (تسجيل الحضور)',
+        'مراجعة الأخطاء (قاعدة البيانات)',
+        'حالة الموافقة'
+      ],
+      users.map(function (u) {
+        var isAdm = u.role === 'admin';
+        return [
+          u.id || '',
+          u.fullName || '',
+          u.phone || '',
+          isAdm ? 'مسؤول' : 'خادم',
+          u.gender === 'female' ? 'شابات' : 'شباب',
+          isAdm || u.canTakeAttendance ? 'مفعّلة' : 'ملغاة',
+          isAdm || u.canTakeAttendanceAllGenders ? 'مفعّلة' : 'ملغاة',
+          isAdm || u.canViewTodayAttendance ? 'مفعّلة' : 'ملغاة',
+          isAdm || u.canDoVisitation ? 'مفعّلة' : 'ملغاة',
+          isAdm || u.canViewAbsenceTracking ? 'مفعّلة' : 'ملغاة',
+          isAdm || u.canViewBirthdays ? 'مفعّلة' : 'ملغاة',
+          isAdm || u.canViewAttendanceByDate ? 'مفعّلة' : 'ملغاة',
+          isAdm || u.canViewAttendanceArchive ? 'مفعّلة' : 'ملغاة',
+          isAdm || u.canViewMasterDatabase ? 'مفعّلة' : 'ملغاة',
+          isAdm || u.canAddMembers ? 'مفعّلة' : 'ملغاة',
+          isAdm || u.canEditMembers ? 'مفعّلة' : 'ملغاة',
+          isAdm || u.canEditMembersInDatabase ? 'مفعّلة' : 'ملغاة',
+          isAdm || u.canReviewIssuesInAttendance ? 'مفعّلة' : 'ملغاة',
+          isAdm || u.canReviewIssuesInDatabase ? 'مفعّلة' : 'ملغاة',
+          u.approvalStatus === 'pending' ? 'بانتظار الموافقة' : 'معتمد'
+        ];
+      })
+    );
+
+    // 6. جدول التكليفات الخاصة (مع دعم التثبيت والمدة المفتوحة والمدد باليوم والأسبوع والشهر)
+    var specialRows = [];
+    specialAssignments.forEach(function (a) {
+      var durText = formatSpecialDurationServer_(a);
+      (a.members || []).forEach(function (item) {
+        var itemPinned = item.isPinned !== undefined ? Boolean(item.isPinned) : Boolean(a.isPinned);
+        var pinText = itemPinned ? 'نعم (مثبت)' : 'لا';
+        specialRows.push([
+          a.servantName || '',
+          a.gender === 'all' ? 'الكل (شباب وشابات)' : a.gender === 'female' ? 'شابات' : 'شباب',
+          pinText,
+          a.startDate || '',
+          durText,
+          item.memberName || '',
+          item.phone || '',
+          item.isVisited ? 'تم الافتقاد' : 'لم يتم بعد',
+          item.visitTimestampUTC || ''
+        ]);
+      });
+    });
+    writeTable_(
+      ss,
+      'التكليفات الخاصة',
+      ['الخادم المكلف', 'القطاع', 'مثبت مع الخادم', 'تاريخ البدء', 'مدة التكليف', 'المخدوم', 'التليفون', 'الحالة', 'وقت التنفيذ'],
+      specialRows
+    );
+
+    // 7. جدول سجل حركة الافتقاد
+    writeTable_(
+      ss,
+      'سجل حركة الافتقاد',
+      ['التاريخ', 'النظام', 'الخادم', 'المخدوم', 'الوقت'],
+      visitHistory.map(function (v) {
+        return [
+          v.visitDate || '',
+          v.mode === 'special' ? 'خاص' : 'عام',
+          v.servantName || '',
+          v.memberName || '',
+          v.timestampUTC || ''
+        ];
+      })
+    );
+
+    // 8. جدول الملاحظات
+    writeTable_(
+      ss,
+      'الملاحظات',
+      ['المخدوم', 'الخادم', 'القسم', 'نص الملاحظة', 'التاريخ والوقت', 'تمت المراجعة'],
+      notes.map(function (n) {
+        return [
+          memberNameById[n.memberId] || n.memberId || '',
+          n.servantName || '',
+          n.category === 'visitation' ? 'افتقاد' : 'حضور',
+          n.text || '',
+          n.timestampUTC || '',
+          n.reviewedByAdmin ? 'نعم' : 'لا'
+        ];
+      })
+    );
+
+    // 9. جدول أيام الإجازات (المستثناة تلقائياً من حسابات الغياب)
+    writeTable_(
+      ss,
+      'أيام الإجازات',
+      ['تاريخ الإجازة', 'سبب الإجازة', 'تم التحديد بواسطة', 'وقت التسجيل'],
+      holidayDates.map(function (h) {
+        if (typeof h === 'string') return [h, '', '', ''];
+        return [
+          (h && h.dateUTC) || '',
+          (h && h.reason) || '',
+          (h && h.markedByName) || '',
+          (h && h.createdAtUTC) || ''
+        ];
+      })
+    );
+
+    return ContentService.createTextOutput(
+      JSON.stringify({
+        ok: true,
+        lastUpdated: serverLastUpdated,
+        syncedAt: data.syncedAtEgypt || data.syncedAtUTC || ''
+      })
+    ).setMimeType(ContentService.MimeType.JSON);
+  } catch (err) {
+    return ContentService.createTextOutput(
+      JSON.stringify({ ok: false, error: String(err) })
+    ).setMimeType(ContentService.MimeType.JSON);
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function doGet(e) {
+  try {
+    var action = e && e.parameter && e.parameter.action ? String(e.parameter.action) : '';
+
+    if (action === 'bot_health') {
+      var tok = getTelegramToken_();
+      var tokenValid = false;
+      var botUsername = '';
+      var webhookUrl = '';
+      var pendingCount = -1;
+      var lastWebhookErr = '';
+      if (tok) {
+        try {
+          var meR = JSON.parse(UrlFetchApp.fetch('https://api.telegram.org/bot' + tok + '/getMe', { muteHttpExceptions: true }).getContentText());
+          tokenValid = !!(meR && meR.ok);
+          botUsername = meR && meR.result && meR.result.username ? meR.result.username : '';
+        } catch (e1) {}
+        try {
+          var whR = JSON.parse(UrlFetchApp.fetch('https://api.telegram.org/bot' + tok + '/getWebhookInfo', { muteHttpExceptions: true }).getContentText());
+          if (whR && whR.ok && whR.result) {
+            webhookUrl = whR.result.url || '';
+            pendingCount = Number(whR.result.pending_update_count || 0);
+            lastWebhookErr = whR.result.last_error_message || '';
+          }
+        } catch (e2) {}
+      }
+      var liveH = loadLiveMembersForBot_(false);
+      var mCnt = 0;
+      var fCnt = 0;
+      for (var hi = 0; hi < liveH.members.length; hi++) {
+        if (liveH.members[hi].gender === 'female') fCnt++;
+        else mCnt++;
+      }
+      return ContentService.createTextOutput(
+        JSON.stringify({
+          ok: true,
+          scriptVersion: BOT_SCRIPT_VERSION,
+          hasToken: !!tok,
+          tokenValid: tokenValid,
+          botUsername: botUsername,
+          webhookUrl: webhookUrl,
+          pendingUpdateCount: pendingCount,
+          lastWebhookError: lastWebhookErr,
+          membersCount: liveH.members.length,
+          maleCount: mCnt,
+          femaleCount: fCnt,
+          subscribersCount: getAllTelegramChatIds_(false).length,
+          lastTrace: readBotTrace_()
+        })
+      ).setMimeType(ContentService.MimeType.JSON);
+    }
+
+    // فحص فائق السرعة لآخر توقيت تحديث lastUpdated (~40 بايت فقط) لمتابعة التغييرات كل 500ms-1s
+    if (action === 'ping') {
+      var cachedTs = readFastLastUpdated_();
+      if (cachedTs) {
+        return ContentService.createTextOutput(
+          JSON.stringify({ ok: true, lastUpdated: cachedTs })
+        ).setMimeType(ContentService.MimeType.JSON);
+      }
+      var ssPing = SpreadsheetApp.getActiveSpreadsheet();
+      var sheetTs = readSheetLastUpdated_(ssPing) || '';
+      if (sheetTs) {
+        try {
+          CacheService.getScriptCache().put(CACHE_PREFIX + 'lastUpdated', sheetTs, CACHE_TTL_SEC);
+        } catch (e3) {}
+      }
+      return ContentService.createTextOutput(
+        JSON.stringify({ ok: true, lastUpdated: sheetTs })
+      ).setMimeType(ContentService.MimeType.JSON);
+    }
+
+    // قراءة فورية للبيانات الكاملة من الكاش السريع (أقل من 300ms بدون فتح الشيت)
+    var cachedRaw = readFastCache_();
+    var fastTs = readFastLastUpdated_() || '';
+    if (cachedRaw) {
+      return ContentService.createTextOutput(
+        '{"ok":true,"lastUpdated":' + JSON.stringify(fastTs) + ',"data":' + cachedRaw + '}'
+      ).setMimeType(ContentService.MimeType.JSON);
+    }
+
+    var ss = SpreadsheetApp.getActiveSpreadsheet();
+    var sheetRaw = readChunkedState_(ss);
+    var resolvedSheetTs = readSheetLastUpdated_(ss) || String(Date.now());
+    if (sheetRaw) {
+      saveFastCache_(sheetRaw, resolvedSheetTs);
+      return ContentService.createTextOutput(
+        '{"ok":true,"lastUpdated":' + JSON.stringify(resolvedSheetTs) + ',"data":' + sheetRaw + '}'
+      ).setMimeType(ContentService.MimeType.JSON);
+    }
+
+    return ContentService.createTextOutput(
+      JSON.stringify({ ok: true, lastUpdated: '', data: null })
+    ).setMimeType(ContentService.MimeType.JSON);
+  } catch (err) {
+    return ContentService.createTextOutput(
+      JSON.stringify({ ok: false, error: String(err) })
+    ).setMimeType(ContentService.MimeType.JSON);
+  }
+}

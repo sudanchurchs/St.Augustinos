@@ -47,7 +47,7 @@ var TELEGRAM_CHAT_IDS = [];
 // رابط Web App الخاص بمشروعك (محفوظ مسبقاً):
 var WEB_APP_URL = 'https://script.google.com/macros/s/AKfycbwa52cb5kJIOhtEI2Us07KZYuT7JCK00jU5xUSkBATMt6pbTUPIq3j4qN3Un0Ujtm7A/exec';
 var TELEGRAM_SUBS_SHEET = 'مشتركي التليجرام';
-var BOT_SCRIPT_VERSION = 'v10-greenapi-welcome';
+var BOT_SCRIPT_VERSION = 'v11-competitions-sync';
 var BOT_LITE_CACHE_KEY = 'tg_bot_lite_v2';
 var BOT_SUBS_CACHE_KEY = 'tg_subs_v2';
 var BOT_TRACE_CACHE_KEY = 'tg_trace_v5';
@@ -1139,6 +1139,624 @@ function readChunkedState_(ss) {
   return raw ? raw : null;
 }
 
+
+// =========================================================================
+// 3) قاعدة بيانات نظام المسابقات (مزامنة كاملة لحظية عبر كل الهواتف والأجهزة)
+// =========================================================================
+var COMP_STATE_SHEET = '_CompetitionsStateJSON';
+var COMP_CACHE_PREFIX = 'st_aug_comp_v1_';
+
+function safeCellText_(val, maxLen) {
+  var limit = maxLen || 45000;
+  var s = val === null || val === undefined ? '' : String(val);
+  if (s.indexOf('data:image/') === 0 && s.length > 250) {
+    return '[صورة غلاف مضمّنة]';
+  }
+  return s.length > limit ? s.slice(0, limit) + '…' : s;
+}
+
+function saveCompFastCache_(rawJson, lastUpdated) {
+  try {
+    var cache = CacheService.getScriptCache();
+    var ts = String(lastUpdated || Date.now());
+    var count = Math.ceil(rawJson.length / CACHE_CHUNK_SIZE);
+    var map = {};
+    map[COMP_CACHE_PREFIX + 'lastUpdated'] = ts;
+    map[COMP_CACHE_PREFIX + 'count'] = String(count);
+    for (var i = 0; i < count; i++) {
+      map[COMP_CACHE_PREFIX + 'c_' + i] = rawJson.substring(
+        i * CACHE_CHUNK_SIZE,
+        (i + 1) * CACHE_CHUNK_SIZE
+      );
+    }
+    cache.putAll(map, CACHE_TTL_SEC);
+  } catch (e) {
+    try {
+      CacheService.getScriptCache().put(
+        COMP_CACHE_PREFIX + 'lastUpdated',
+        String(lastUpdated || Date.now()),
+        CACHE_TTL_SEC
+      );
+    } catch (e2) {}
+  }
+}
+
+function readCompFastLastUpdated_() {
+  try {
+    var ts = CacheService.getScriptCache().get(COMP_CACHE_PREFIX + 'lastUpdated');
+    return ts ? String(ts) : null;
+  } catch (e) {
+    return null;
+  }
+}
+
+function readCompFastCache_() {
+  try {
+    var cache = CacheService.getScriptCache();
+    var countStr = cache.get(COMP_CACHE_PREFIX + 'count');
+    if (!countStr) return null;
+    var count = Number(countStr);
+    if (!count || count < 1) return null;
+    var keys = [];
+    for (var i = 0; i < count; i++) {
+      keys.push(COMP_CACHE_PREFIX + 'c_' + i);
+    }
+    var map = cache.getAll(keys);
+    var out = '';
+    for (var j = 0; j < count; j++) {
+      var part = map[COMP_CACHE_PREFIX + 'c_' + j];
+      if (part === undefined || part === null) return null;
+      out += part;
+    }
+    return out || null;
+  } catch (e) {
+    return null;
+  }
+}
+
+function saveCompChunkedState_(ss, rawJson, lastUpdated) {
+  var sheet = getOrCreateSheet_(ss, COMP_STATE_SHEET);
+  sheet.clearContents();
+  var ts = String(lastUpdated || Date.now());
+  var rows = [['ChunkIndex', 'LastUpdated', 'SavedAt', 'PayloadChunk']];
+  var savedAt = new Date().toISOString();
+  for (var i = 0; i < rawJson.length; i += CHUNK_SIZE) {
+    rows.push([
+      Math.floor(i / CHUNK_SIZE),
+      ts,
+      savedAt,
+      rawJson.substring(i, i + CHUNK_SIZE)
+    ]);
+  }
+  sheet.getRange(1, 1, rows.length, 4).setValues(rows);
+}
+
+function readCompSheetLastUpdated_(ss) {
+  var sheet = ss.getSheetByName(COMP_STATE_SHEET);
+  if (!sheet || sheet.getLastRow() < 2) return null;
+  var val = sheet.getRange(2, 2).getValue();
+  return val ? String(val).trim() : null;
+}
+
+function readCompChunkedState_(ss) {
+  var sheet = ss.getSheetByName(COMP_STATE_SHEET);
+  if (!sheet || sheet.getLastRow() < 2) return null;
+  var values = sheet.getRange(2, 4, sheet.getLastRow() - 1, 1).getValues();
+  var raw = values.map(function (r) { return r[0] || ''; }).join('');
+  return raw ? raw : null;
+}
+
+function emptyCompetitionsDb_() {
+  var now = new Date().toISOString();
+  return {
+    version: 1,
+    updatedAt: now,
+    adminClaimed: true,
+    series: [],
+    competitions: [],
+    questions: [],
+    users: [],
+    attempts: [],
+    supportTickets: [],
+    auditLogs: [],
+    imports: [],
+    settings: {
+      supportWhatsAppNumber: '',
+      supportWelcomeText: 'هل تواجه مشكلة في تسجيل الدخول أو المسابقات؟ أرسل رسالتك وسيتواصل معك مسؤول المسابقات قريباً.'
+    },
+    deletedIds: {}
+  };
+}
+
+function loadCompetitionsDb_(ss) {
+  var raw = readCompFastCache_() || readCompChunkedState_(ss);
+  if (!raw) return emptyCompetitionsDb_();
+  try {
+    var parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object') return emptyCompetitionsDb_();
+    parsed.series = Array.isArray(parsed.series) ? parsed.series : [];
+    parsed.competitions = Array.isArray(parsed.competitions) ? parsed.competitions : [];
+    parsed.questions = Array.isArray(parsed.questions) ? parsed.questions : [];
+    parsed.users = Array.isArray(parsed.users) ? parsed.users : [];
+    parsed.attempts = Array.isArray(parsed.attempts) ? parsed.attempts : [];
+    parsed.supportTickets = Array.isArray(parsed.supportTickets) ? parsed.supportTickets : [];
+    parsed.auditLogs = Array.isArray(parsed.auditLogs) ? parsed.auditLogs : [];
+    parsed.imports = Array.isArray(parsed.imports) ? parsed.imports : [];
+    parsed.settings = parsed.settings && typeof parsed.settings === 'object' ? parsed.settings : { supportWhatsAppNumber: '', supportWelcomeText: '' };
+    parsed.deletedIds = parsed.deletedIds && typeof parsed.deletedIds === 'object' ? parsed.deletedIds : {};
+    return parsed;
+  } catch (e) {
+    return emptyCompetitionsDb_();
+  }
+}
+
+function writeCompetitionsReadableSheets_(ss, data) {
+  var series = Array.isArray(data.series) ? data.series : [];
+  var comps = Array.isArray(data.competitions) ? data.competitions : [];
+  var questions = Array.isArray(data.questions) ? data.questions : [];
+  var users = Array.isArray(data.users) ? data.users : [];
+  var attempts = Array.isArray(data.attempts) ? data.attempts : [];
+  var tickets = Array.isArray(data.supportTickets) ? data.supportTickets : [];
+  var imports = Array.isArray(data.imports) ? data.imports : [];
+  var logs = Array.isArray(data.auditLogs) ? data.auditLogs : [];
+
+  var seriesTitleById = {};
+  series.forEach(function (s) { if (s && s.id) seriesTitleById[s.id] = s.title || ''; });
+  var compTitleById = {};
+  var qCountByComp = {};
+  questions.forEach(function (q) {
+    if (q && q.competitionId) qCountByComp[q.competitionId] = (qCountByComp[q.competitionId] || 0) + 1;
+  });
+  comps.forEach(function (c) { if (c && c.id) compTitleById[c.id] = c.title || ''; });
+  var attCountByUser = {};
+  attempts.forEach(function (a) {
+    if (a && a.userId && a.status !== 'in_progress') {
+      attCountByUser[a.userId] = (attCountByUser[a.userId] || 0) + 1;
+    }
+  });
+
+  // 1) السلاسل
+  writeTable_(
+    ss,
+    'المسابقات - السلاسل',
+    ['المعرف', 'اسم السلسلة', 'الوصف', 'الترتيب', 'الحالة', 'آخر تحديث'],
+    series.map(function (s) {
+      return [
+        safeCellText_(s.id),
+        safeCellText_(s.title),
+        safeCellText_(s.description),
+        Number(s.sortOrder) || 0,
+        s.status === 'archived' ? 'مؤرشفة' : 'نشطة',
+        safeCellText_(s.updatedAt || s.createdAt)
+      ];
+    })
+  );
+
+  // 2) الأجزاء والمسابقات
+  var statusLabel = { draft: 'مسودة', published: 'منشورة', unpublished: 'موقوفة', archived: 'مؤرشفة' };
+  writeTable_(
+    ss,
+    'المسابقات - الأجزاء',
+    ['المعرف', 'السلسلة', 'عنوان المسابقة', 'رقم الجزء', 'الرابط', 'الحالة', 'عدد الأسئلة', 'المحاولات المسموحة', 'المدة (دقيقة)', 'عرض الإجابات', 'تاريخ النشر', 'صورة الغلاف'],
+    comps.map(function (c) {
+      return [
+        safeCellText_(c.id),
+        safeCellText_(seriesTitleById[c.seriesId] || ''),
+        safeCellText_(c.title),
+        Number(c.partNumber) || 1,
+        safeCellText_(c.slug),
+        statusLabel[c.status] || safeCellText_(c.status),
+        qCountByComp[c.id] || 0,
+        Number(c.maxAttempts) || 1,
+        c.timerMinutes ? Number(c.timerMinutes) : 'مفتوح',
+        c.showCorrectAnswersAfterSubmit === false ? 'لا' : 'نعم',
+        safeCellText_(c.publishedAt || ''),
+        safeCellText_(c.coverImageUrl || '')
+      ];
+    })
+  );
+
+  // 3) الأسئلة
+  var qTypeLabel = { mcq: 'اختيار من متعدد', true_false: 'صح / خطأ', table_matching: 'مطابقة / توصيل' };
+  writeTable_(
+    ss,
+    'المسابقات - الأسئلة',
+    ['المعرف', 'المسابقة', 'الترتيب', 'النوع', 'نص السؤال', 'الدرجة', 'الخيارات / الصفوف', 'الإجابة الصحيحة', 'الشرح'],
+    questions.map(function (q) {
+      var optsText = '';
+      var ansText = '';
+      if (q.type === 'true_false') {
+        optsText = 'صح | خطأ';
+        ansText = q.correctBoolean === true ? 'صح' : q.correctBoolean === false ? 'خطأ' : '';
+      } else if (q.type === 'mcq') {
+        var opts = Array.isArray(q.options) ? q.options : [];
+        var cids = Array.isArray(q.correctOptionIds) ? q.correctOptionIds : [];
+        optsText = opts.map(function (o) { return o.text || ''; }).join(' | ');
+        ansText = opts.filter(function (o) { return cids.indexOf(o.id) >= 0; }).map(function (o) { return o.text || ''; }).join(' | ');
+      } else if (q.type === 'table_matching') {
+        var choices = Array.isArray(q.choices) ? q.choices : [];
+        var rowsQ = Array.isArray(q.rows) ? q.rows : [];
+        var chById = {};
+        choices.forEach(function (ch) { chById[ch.id] = ch.text || ''; });
+        optsText = rowsQ.map(function (r) { return r.prompt || ''; }).join(' | ');
+        ansText = rowsQ.map(function (r) { return (r.prompt || '') + ' => ' + (chById[r.correctChoiceId] || ''); }).join(' | ');
+      }
+      return [
+        safeCellText_(q.id),
+        safeCellText_(compTitleById[q.competitionId] || q.competitionId),
+        Number(q.sortOrder) || 0,
+        qTypeLabel[q.type] || safeCellText_(q.type),
+        safeCellText_(q.text),
+        Number(q.points) || 0,
+        safeCellText_(optsText),
+        safeCellText_(ansText),
+        safeCellText_(q.explanation || '')
+      ];
+    })
+  );
+
+  // 4) الحسابات والأدمن (بدون إظهار أي كلمات مرور أو hashes في الورقة المرئية)
+  writeTable_(
+    ss,
+    'المسابقات - الحسابات والأدمن',
+    ['المعرف', 'الاسم الثلاثي', 'رقم التليفون', 'الصلاحية', 'أدمن رئيسي', 'الحالة', 'حساب مستورد', 'عدد المحاولات', 'تاريخ الإنشاء'],
+    users.map(function (u) {
+      return [
+        safeCellText_(u.id),
+        safeCellText_(u.fullName),
+        safeCellText_(u.rawPhone || u.phone || ''),
+        u.role === 'admin' ? 'أدمن' : 'مشارك',
+        u.isPrimaryAdmin ? 'نعم' : 'لا',
+        u.isActive === false ? 'موقوف' : 'نشط',
+        u.isImportedPlaceholder ? 'نعم' : 'لا',
+        attCountByUser[u.id] || 0,
+        safeCellText_(u.createdAt || '')
+      ];
+    })
+  );
+
+  // 5) النتائج والمحاولات
+  writeTable_(
+    ss,
+    'المسابقات - النتائج والمحاولات',
+    ['المعرف', 'المسابقة', 'اسم المشارك', 'التليفون', 'المصدر', 'الحالة', 'الدرجة', 'من أصل', 'النسبة %', 'النجوم', 'تاريخ البدء', 'تاريخ التسليم'],
+    attempts.map(function (a) {
+      return [
+        safeCellText_(a.id),
+        safeCellText_(a.competitionTitle || compTitleById[a.competitionId] || ''),
+        safeCellText_(a.userFullName),
+        safeCellText_(a.userPhone || ''),
+        a.source === 'google_forms' ? 'Google Forms' : a.source === 'excel_import' ? 'Excel' : 'الموقع',
+        a.status === 'completed' ? 'مكتمل' : a.status === 'in_progress' ? 'قيد الحل' : safeCellText_(a.status),
+        Number(a.score) || 0,
+        Number(a.totalPoints) || 0,
+        a.exactPercentage !== undefined ? Number(a.exactPercentage) : Number(a.percentage) || 0,
+        Number(a.stars) || 0,
+        safeCellText_(a.startedAt || ''),
+        safeCellText_(a.submittedAt || '')
+      ];
+    })
+  );
+
+  // 6) الدعم الفني
+  writeTable_(
+    ss,
+    'المسابقات - الدعم الفني',
+    ['المعرف', 'الاسم', 'التليفون', 'النوع', 'الرسالة', 'الحالة', 'ملاحظة الأدمن', 'التاريخ'],
+    tickets.map(function (t) {
+      return [
+        safeCellText_(t.id),
+        safeCellText_(t.fullName),
+        safeCellText_(t.phone),
+        safeCellText_(t.type),
+        safeCellText_(t.message),
+        safeCellText_(t.status),
+        safeCellText_(t.adminNote || ''),
+        safeCellText_(t.createdAt || '')
+      ];
+    })
+  );
+
+  // 7) سجل الاستيراد
+  writeTable_(
+    ss,
+    'المسابقات - الاستيراد',
+    ['المعرف', 'المصدر', 'الملف', 'المسابقة', 'نجح', 'تخطي', 'فشل', 'بواسطة', 'ملاحظات', 'التاريخ'],
+    imports.map(function (im) {
+      return [
+        safeCellText_(im.id),
+        safeCellText_(im.source),
+        safeCellText_(im.fileName),
+        safeCellText_(im.competitionTitle || compTitleById[im.competitionId] || ''),
+        Number(im.successCount) || 0,
+        Number(im.skippedCount) || 0,
+        Number(im.failedCount) || 0,
+        safeCellText_(im.importedByName || ''),
+        safeCellText_(im.notes || ''),
+        safeCellText_(im.createdAt || '')
+      ];
+    })
+  );
+
+  // 8) سجل الإدارة
+  writeTable_(
+    ss,
+    'المسابقات - سجل الإدارة',
+    ['المعرف', 'الإجراء', 'العنصر', 'التفاصيل', 'بواسطة', 'التاريخ'],
+    logs.slice(0, 300).map(function (l) {
+      return [
+        safeCellText_(l.id),
+        safeCellText_(l.action),
+        safeCellText_(l.entityTitle),
+        safeCellText_(l.details || ''),
+        safeCellText_(l.actorName || ''),
+        safeCellText_(l.createdAt || '')
+      ];
+    })
+  );
+}
+
+function persistCompetitionsDb_(ss, data, lastUpdated) {
+  var ts = String(lastUpdated || Date.now());
+  var raw = JSON.stringify(data);
+  saveCompFastCache_(raw, ts);
+  saveCompChunkedState_(ss, raw, ts);
+  writeCompetitionsReadableSheets_(ss, data);
+  return ts;
+}
+
+function compUpsertById_(list, item) {
+  var found = false;
+  for (var i = 0; i < list.length; i++) {
+    if (list[i] && list[i].id === item.id) {
+      list[i] = Object.assign({}, list[i], item);
+      found = true;
+      break;
+    }
+  }
+  if (!found) list.push(item);
+}
+
+function compMarkDeleted_(db, id) {
+  if (!db.deletedIds) db.deletedIds = {};
+  db.deletedIds[id] = new Date().toISOString();
+}
+
+function handleCompetitionsPostAction_(action, payload) {
+  // Fast cache update before lock when full snapshot is supplied
+  var reqTs = String(payload && payload.lastUpdated ? payload.lastUpdated : Date.now());
+  if (action === 'comp_save' && payload && payload.data && typeof payload.data === 'object') {
+    try {
+      saveCompFastCache_(JSON.stringify(payload.data), reqTs);
+    } catch (ePre) {}
+  }
+
+  var lock = LockService.getScriptLock();
+  lock.waitLock(20000);
+  try {
+    var ss = SpreadsheetApp.getActiveSpreadsheet();
+    var now = new Date().toISOString();
+    var db;
+
+    if (action === 'comp_save') {
+      db = payload && payload.data && typeof payload.data === 'object' ? payload.data : emptyCompetitionsDb_();
+      db.updatedAt = db.updatedAt || now;
+      var savedTs = persistCompetitionsDb_(ss, db, reqTs);
+      return { ok: true, scope: 'competitions', lastUpdated: savedTs };
+    }
+
+    db = loadCompetitionsDb_(ss);
+    db.version = (Number(db.version) || 0) + 1;
+    db.updatedAt = now;
+
+    if (action === 'comp_upsert_user' && payload.user && payload.user.id) {
+      payload.user.updatedAt = now;
+      compUpsertById_(db.users, payload.user);
+    } else if (action === 'comp_delete_user' && payload.id) {
+      db.users = db.users.filter(function (u) { return u.id !== payload.id || u.isPrimaryAdmin; });
+      compMarkDeleted_(db, String(payload.id));
+    } else if (action === 'comp_update_user_role' && payload.id) {
+      for (var ur = 0; ur < db.users.length; ur++) {
+        if (db.users[ur].id === payload.id && !db.users[ur].isPrimaryAdmin) {
+          db.users[ur].role = payload.role === 'admin' ? 'admin' : 'participant';
+          db.users[ur].updatedAt = now;
+          break;
+        }
+      }
+    } else if (action === 'comp_reset_user_password' && payload.id && payload.passwordHash) {
+      for (var up = 0; up < db.users.length; up++) {
+        if (db.users[up].id === payload.id) {
+          db.users[up].passwordHash = String(payload.passwordHash);
+          db.users[up].updatedAt = now;
+          break;
+        }
+      }
+    } else if (action === 'comp_toggle_user_active' && payload.id) {
+      for (var ut = 0; ut < db.users.length; ut++) {
+        if (db.users[ut].id === payload.id && !db.users[ut].isPrimaryAdmin) {
+          db.users[ut].isActive = payload.isActive !== undefined ? Boolean(payload.isActive) : !db.users[ut].isActive;
+          db.users[ut].updatedAt = now;
+          break;
+        }
+      }
+    } else if (action === 'comp_upsert_series' && payload.series && payload.series.id) {
+      payload.series.updatedAt = now;
+      compUpsertById_(db.series, payload.series);
+    } else if (action === 'comp_delete_series' && payload.id) {
+      db.series = db.series.filter(function (s) { return s.id !== payload.id; });
+      compMarkDeleted_(db, String(payload.id));
+    } else if (action === 'comp_upsert_competition' && payload.competition && payload.competition.id) {
+      payload.competition.updatedAt = now;
+      compUpsertById_(db.competitions, payload.competition);
+    } else if (action === 'comp_publish_competition' && payload.id) {
+      for (var cp = 0; cp < db.competitions.length; cp++) {
+        if (db.competitions[cp].id === payload.id) {
+          db.competitions[cp].status = 'published';
+          db.competitions[cp].publishedAt = now;
+          db.competitions[cp].updatedAt = now;
+          break;
+        }
+      }
+    } else if (action === 'comp_unpublish_competition' && payload.id) {
+      for (var cu = 0; cu < db.competitions.length; cu++) {
+        if (db.competitions[cu].id === payload.id) {
+          db.competitions[cu].status = 'unpublished';
+          db.competitions[cu].updatedAt = now;
+          break;
+        }
+      }
+    } else if (action === 'comp_archive_competition' && payload.id) {
+      for (var ca = 0; ca < db.competitions.length; ca++) {
+        if (db.competitions[ca].id === payload.id) {
+          db.competitions[ca].status = 'archived';
+          db.competitions[ca].updatedAt = now;
+          break;
+        }
+      }
+    } else if (action === 'comp_delete_competition' && payload.id) {
+      var delId = String(payload.id);
+      db.questions.forEach(function (q) { if (q.competitionId === delId) compMarkDeleted_(db, q.id); });
+      db.attempts.forEach(function (a) { if (a.competitionId === delId) compMarkDeleted_(db, a.id); });
+      db.competitions = db.competitions.filter(function (c) { return c.id !== delId; });
+      db.questions = db.questions.filter(function (q) { return q.competitionId !== delId; });
+      db.attempts = db.attempts.filter(function (a) { return a.competitionId !== delId; });
+      compMarkDeleted_(db, delId);
+    } else if (action === 'comp_save_questions' && payload.competitionId && Array.isArray(payload.questions)) {
+      var targetCompId = String(payload.competitionId);
+      var keptIds = {};
+      payload.questions.forEach(function (q) { if (q && q.id) keptIds[q.id] = true; });
+      db.questions.forEach(function (oldQ) {
+        if (oldQ.competitionId === targetCompId && !keptIds[oldQ.id]) compMarkDeleted_(db, oldQ.id);
+      });
+      db.questions = db.questions.filter(function (q) { return q.competitionId !== targetCompId; }).concat(payload.questions);
+    } else if (action === 'comp_upsert_question' && payload.question && payload.question.id) {
+      payload.question.updatedAt = now;
+      compUpsertById_(db.questions, payload.question);
+    } else if (action === 'comp_delete_question' && payload.id) {
+      db.questions = db.questions.filter(function (q) { return q.id !== payload.id; });
+      compMarkDeleted_(db, String(payload.id));
+    } else if (action === 'comp_save_attempt' && payload.attempt && payload.attempt.id) {
+      payload.attempt.lastSavedAt = now;
+      compUpsertById_(db.attempts, payload.attempt);
+    } else if (action === 'comp_delete_attempt' && payload.id) {
+      db.attempts = db.attempts.filter(function (a) { return a.id !== payload.id; });
+      compMarkDeleted_(db, String(payload.id));
+    } else if (action === 'comp_upsert_support' && payload.ticket && payload.ticket.id) {
+      payload.ticket.updatedAt = now;
+      compUpsertById_(db.supportTickets, payload.ticket);
+    } else if (action === 'comp_update_support_status' && payload.id) {
+      for (var st = 0; st < db.supportTickets.length; st++) {
+        if (db.supportTickets[st].id === payload.id) {
+          if (payload.status) db.supportTickets[st].status = payload.status;
+          if (payload.adminNote !== undefined) db.supportTickets[st].adminNote = String(payload.adminNote);
+          db.supportTickets[st].updatedAt = now;
+          break;
+        }
+      }
+    } else if (action === 'comp_record_import' && payload.batch && payload.batch.id) {
+      db.imports.unshift(payload.batch);
+    } else if (action === 'comp_update_settings' && payload.settings) {
+      db.settings = Object.assign({}, db.settings, payload.settings);
+      db.settingsUpdatedAt = now;
+    } else if (action === 'comp_append_audit' && payload.log && payload.log.id) {
+      db.auditLogs.unshift(payload.log);
+      if (db.auditLogs.length > 300) db.auditLogs = db.auditLogs.slice(0, 300);
+    } else if (action === 'comp_notify_telegram' && payload.message) {
+      var tgRes = sendAutoTelegram_(String(payload.message));
+      return { ok: true, scope: 'competitions', telegramSent: tgRes.sent, errors: tgRes.errors };
+    } else {
+      return { ok: false, scope: 'competitions', error: 'Unknown competition action: ' + action };
+    }
+
+    var finalTs = persistCompetitionsDb_(ss, db, reqTs);
+    return { ok: true, scope: 'competitions', lastUpdated: finalTs, version: db.version };
+  } catch (err) {
+    return { ok: false, scope: 'competitions', error: String(err) };
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function handleCompetitionsGetAction_(action) {
+  if (action === 'comp_ping') {
+    var cachedTs = readCompFastLastUpdated_();
+    if (cachedTs) {
+      return { ok: true, scope: 'competitions', lastUpdated: cachedTs };
+    }
+    var ssPing = SpreadsheetApp.getActiveSpreadsheet();
+    var sheetTs = readCompSheetLastUpdated_(ssPing) || '';
+    if (sheetTs) {
+      try { CacheService.getScriptCache().put(COMP_CACHE_PREFIX + 'lastUpdated', sheetTs, CACHE_TTL_SEC); } catch (e0) {}
+    }
+    return { ok: true, scope: 'competitions', lastUpdated: sheetTs };
+  }
+
+  if (action === 'comp_get') {
+    var cachedRaw = readCompFastCache_();
+    var fastTs = readCompFastLastUpdated_() || '';
+    if (cachedRaw) {
+      try {
+        return { ok: true, scope: 'competitions', lastUpdated: fastTs, data: JSON.parse(cachedRaw) };
+      } catch (e1) {}
+    }
+    var ss = SpreadsheetApp.getActiveSpreadsheet();
+    var sheetRaw = readCompChunkedState_(ss);
+    var resolvedTs = readCompSheetLastUpdated_(ss) || '';
+    if (sheetRaw) {
+      saveCompFastCache_(sheetRaw, resolvedTs || String(Date.now()));
+      try {
+        return { ok: true, scope: 'competitions', lastUpdated: resolvedTs, data: JSON.parse(sheetRaw) };
+      } catch (e2) {}
+    }
+    return { ok: true, scope: 'competitions', lastUpdated: '', data: null };
+  }
+
+  if (action === 'comp_export') {
+    var ssExp = SpreadsheetApp.getActiveSpreadsheet();
+    var dbExp = loadCompetitionsDb_(ssExp);
+    dbExp.users = (dbExp.users || []).map(function (u) {
+      var copy = Object.assign({}, u);
+      delete copy.passwordHash;
+      return copy;
+    });
+    return { ok: true, scope: 'competitions', exportedAt: new Date().toISOString(), data: dbExp };
+  }
+
+  if (action === 'comp_health') {
+    var ssH = SpreadsheetApp.getActiveSpreadsheet();
+    var dbH = loadCompetitionsDb_(ssH);
+    var adminsCnt = 0;
+    for (var i = 0; i < dbH.users.length; i++) {
+      if (dbH.users[i] && dbH.users[i].role === 'admin') adminsCnt++;
+    }
+    return {
+      ok: true,
+      scope: 'competitions',
+      scriptVersion: BOT_SCRIPT_VERSION,
+          competitionsSupported: true,
+      lastUpdated: readCompFastLastUpdated_() || readCompSheetLastUpdated_(ssH) || '',
+      seriesCount: dbH.series.length,
+      competitionsCount: dbH.competitions.length,
+      questionsCount: dbH.questions.length,
+      usersCount: dbH.users.length,
+      adminsCount: adminsCnt,
+      attemptsCount: dbH.attempts.length,
+      supportCount: dbH.supportTickets.length
+    };
+  }
+  return null;
+}
+
+// شغّل هذه الدالة مرة واحدة من زر Run للتأكد من جاهزية شيت المسابقات وصلاحيات الكتابة
+function setupCompetitionsSheets() {
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var db = loadCompetitionsDb_(ss);
+  writeCompetitionsReadableSheets_(ss, db);
+  var info = handleCompetitionsGetAction_('comp_health');
+  Logger.log('Competitions Sheets Ready: ' + JSON.stringify(info));
+  return info;
+}
+
 function doPost(e) {
   var rawBody = e && e.postData && e.postData.contents ? e.postData.contents : '';
   if (!rawBody) {
@@ -1154,6 +1772,14 @@ function doPost(e) {
   } catch (eParse) {
     return ContentService.createTextOutput(
       JSON.stringify({ ok: true, ignored: 'invalid_json' })
+    ).setMimeType(ContentService.MimeType.JSON);
+  }
+
+  // 0.25) إجراءات نظام المسابقات (المزامنة الكاملة مع جميع الهواتف والأجهزة)
+  if (quickParse && typeof quickParse.action === 'string' && quickParse.action.indexOf('comp_') === 0) {
+    var compPostRes = handleCompetitionsPostAction_(quickParse.action, quickParse);
+    return ContentService.createTextOutput(
+      JSON.stringify(compPostRes)
     ).setMimeType(ContentService.MimeType.JSON);
   }
 
@@ -1474,6 +2100,15 @@ function doPost(e) {
 function doGet(e) {
   try {
     var action = e && e.parameter && e.parameter.action ? String(e.parameter.action) : '';
+
+    if (action.indexOf('comp_') === 0) {
+      var compGetRes = handleCompetitionsGetAction_(action);
+      if (compGetRes) {
+        return ContentService.createTextOutput(
+          JSON.stringify(compGetRes)
+        ).setMimeType(ContentService.MimeType.JSON);
+      }
+    }
 
     if (action === 'bot_health') {
       var tok = getTelegramToken_();

@@ -407,26 +407,47 @@ export function getCompetitionSlugAliases(slug: string): string[] {
   return Array.from(aliases);
 }
 
+function getAppBaseUrlForLinks(): { origin: string; basePath: string; isStaticSubpath: boolean } {
+  if (typeof window === 'undefined' || !window.location?.origin) {
+    return { origin: '', basePath: '/', isStaticSubpath: false };
+  }
+  const origin = window.location.origin;
+  const pathname = window.location.pathname || '/';
+  const isGithubPages = window.location.hostname.toLowerCase().endsWith('.github.io');
+  if (pathname === '/competitions' || pathname.startsWith('/competitions/')) {
+    return { origin, basePath: '/', isStaticSubpath: isGithubPages };
+  }
+  if (pathname.endsWith('/')) {
+    return { origin, basePath: pathname, isStaticSubpath: isGithubPages || pathname !== '/' };
+  }
+  if (/\.html?$/i.test(pathname)) {
+    const dir = pathname.replace(/\/[^/]*$/, '/');
+    return { origin, basePath: dir, isStaticSubpath: isGithubPages || dir !== '/' };
+  }
+  if (isGithubPages) {
+    return { origin, basePath: `${pathname}/`, isStaticSubpath: true };
+  }
+  const dir = pathname.replace(/\/[^/]*$/, '/');
+  return { origin, basePath: dir, isStaticSubpath: dir !== '/' };
+}
+
 /**
- * Formats the isolated standalone URL for the Competitions section (`/#competition`).
+ * Formats the isolated standalone URL for the Competitions section (`/#competition` or `/St.Augustinos/#competition`).
  */
 export function buildIsolatedPortalUrl(): string {
-  const origin =
-    typeof window !== 'undefined' && window.location?.origin
-      ? window.location.origin
-      : '';
-  return `${origin}/#competition`;
+  const { origin, basePath } = getAppBaseUrlForLinks();
+  return `${origin}${basePath}#competition`;
 }
 
 /**
  * Formats the full isolated shareable competition URL for display and copying.
  */
 export function buildCompetitionShareUrl(slug: string): string {
-  const origin =
-    typeof window !== 'undefined' && window.location?.origin
-      ? window.location.origin
-      : '';
+  const { origin, basePath, isStaticSubpath } = getAppBaseUrlForLinks();
   const encoded = encodeURIComponent(slug);
+  if (isStaticSubpath) {
+    return `${origin}${basePath}#competition/${encoded}`;
+  }
   return `${origin}/competitions/${encoded}#competition/${encoded}`;
 }
 

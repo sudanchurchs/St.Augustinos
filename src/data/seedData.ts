@@ -7,12 +7,32 @@ import type {
 } from '../types/app';
 import { REAL_MEMBERS_DATABASE } from './realMembersData';
 
-const BASE_URL =
-  typeof import.meta !== 'undefined' && import.meta.env?.BASE_URL
-    ? import.meta.env.BASE_URL
-    : './';
+const INITIAL_APP_BASE_URL = (() => {
+  if (typeof window === 'undefined') {
+    return typeof import.meta !== 'undefined' && import.meta.env?.BASE_URL
+      ? import.meta.env.BASE_URL
+      : './';
+  }
+  const pathname = window.location.pathname || '/';
+  // Express server nested routes (/competitions or /competitions/*) always serve assets from origin root.
+  if (pathname === '/competitions' || pathname.startsWith('/competitions/')) {
+    return `${window.location.origin}/`;
+  }
+  // Static subpath hosts (e.g. GitHub Pages /St.Augustinos/ or /St.Augustinos/index.html)
+  if (pathname.endsWith('/')) {
+    return `${window.location.origin}${pathname}`;
+  }
+  if (/\.html?$/i.test(pathname)) {
+    return `${window.location.origin}${pathname.replace(/\/[^/]*$/, '/')}`;
+  }
+  // Handle /St.Augustinos without trailing slash cleanly on GitHub Pages
+  if (window.location.hostname.toLowerCase().endsWith('.github.io')) {
+    return `${window.location.origin}${pathname}/`;
+  }
+  return `${window.location.origin}${pathname.replace(/\/[^/]*$/, '/')}`;
+})();
 
-export const FAMILY_LOGO_PATH = `${BASE_URL}assets/aistudio/IMG_20261128_195447_1e944f14.png`;
+export const FAMILY_LOGO_PATH = `${INITIAL_APP_BASE_URL}assets/aistudio/IMG_20261128_195447_1e944f14.png`;
 export const FAMILY_BRAND_NAME = 'أسرة القديس أغسطينوس للشباب الجامعي والخريجين';
 export const FAMILY_SHORT_NAME = 'أسرة القديس أغسطينوس';
 
