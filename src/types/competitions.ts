@@ -5,11 +5,10 @@ export type CompetitionStatus = 'draft' | 'published' | 'unpublished' | 'archive
 export type CompetitionSeriesStatus = 'active' | 'archived';
 
 /**
- * Active question types supported in this phase.
- * 'essay' is reserved in the schema for future extensibility without rebuilding the database,
- * but is intentionally disabled in validation and UI creation right now.
+ * Active question types supported across the competitions system.
+ * 'essay' is reserved in the schema for future manually-graded long essays.
  */
-export type CompetitionQuestionType = 'mcq' | 'true_false' | 'table_matching';
+export type CompetitionQuestionType = 'mcq' | 'true_false' | 'table_matching' | 'text';
 
 export type FutureQuestionType = CompetitionQuestionType | 'essay';
 
@@ -81,6 +80,10 @@ export interface CompetitionPart {
   updatedAt: string;
   isImportedArchive?: boolean;
   coverImageUrl?: string;
+  // Anti-cheating controls (configurable per competition)
+  antiCheatEnabled?: boolean;
+  aiAntiCheatEnabled?: boolean;
+  antiCheatMaxViolations?: number; // default 1 (immediate lock on violation)
 }
 
 export interface McqOption {
@@ -107,7 +110,10 @@ export interface CompetitionQuestion {
   points: number;
   sortOrder: number;
   explanation?: string;
-  imageUrl?: string; // future-ready optional field
+  imageUrl?: string;
+  imageWidthPercent?: number; // 20..100, default 70
+  imageMaxHeightPx?: number; // 120..900, default 360
+  imageFit?: 'contain' | 'cover'; // default 'contain'
   // For MCQ:
   allowMultiple?: boolean;
   options?: McqOption[];
@@ -118,6 +124,10 @@ export interface CompetitionQuestion {
   choices?: TableMatchingChoice[];
   rows?: TableMatchingRow[];
   partialCredit?: boolean; // true = points split evenly per row; false = all-or-nothing
+  // For Written / Text Answer:
+  correctText?: string;
+  acceptedAnswers?: string[];
+  textPlaceholder?: string;
   createdAt: string;
   updatedAt: string;
 }
@@ -133,17 +143,22 @@ export interface PublicCompetitionQuestion {
   points: number;
   sortOrder: number;
   imageUrl?: string;
+  imageWidthPercent?: number;
+  imageMaxHeightPx?: number;
+  imageFit?: 'contain' | 'cover';
   allowMultiple?: boolean;
   options?: McqOption[];
   choices?: TableMatchingChoice[];
   rows?: Array<{ id: string; prompt: string }>;
   partialCredit?: boolean;
+  textPlaceholder?: string;
 }
 
 export type SubmittedAnswerValue =
   | { type: 'mcq'; selectedOptionIds: string[] }
   | { type: 'true_false'; selectedBoolean: boolean | null }
-  | { type: 'table_matching'; rowSelections: Record<string, string> };
+  | { type: 'table_matching'; rowSelections: Record<string, string> }
+  | { type: 'text'; textAnswer: string };
 
 export interface QuestionSnapshot {
   questionId: string;
@@ -152,6 +167,10 @@ export interface QuestionSnapshot {
   points: number;
   sortOrder: number;
   explanation?: string;
+  imageUrl?: string;
+  imageWidthPercent?: number;
+  imageMaxHeightPx?: number;
+  imageFit?: 'contain' | 'cover';
   allowMultiple?: boolean;
   options?: McqOption[];
   correctOptionIds?: string[];
@@ -159,6 +178,9 @@ export interface QuestionSnapshot {
   choices?: TableMatchingChoice[];
   rows?: TableMatchingRow[];
   partialCredit?: boolean;
+  correctText?: string;
+  acceptedAnswers?: string[];
+  textPlaceholder?: string;
 }
 
 export interface AttemptAnswerRecord {
@@ -202,6 +224,43 @@ export interface CompetitionAttempt {
   recalculatedAt?: string;
   importBatchId?: string;
   submissionToken?: string;
+  // Anti-cheating & AI anomaly tracking
+  antiCheatLocked?: boolean;
+  antiCheatLockedAt?: string | null;
+  antiCheatLockReason?: string;
+  antiCheatViolations?: AntiCheatViolation[];
+  aiCheatRiskScore?: number; // 0..100
+  aiCheatRiskLevel?: AntiCheatRiskLevel;
+  aiCheatFlags?: string[];
+}
+
+export type AntiCheatViolationType =
+  | 'tab_hidden'
+  | 'window_blur'
+  | 'page_leave'
+  | 'copy_attempt'
+  | 'paste_attempt'
+  | 'cut_attempt'
+  | 'context_menu'
+  | 'shortcut_blocked'
+  | 'split_screen_resize'
+  | 'ai_extension_detected'
+  | 'rapid_paste_burst'
+  | 'synthetic_input'
+  | 'suspicious_speed'
+  | 'fullscreen_exit';
+
+export type AntiCheatRiskLevel = 'low' | 'medium' | 'high' | 'critical';
+
+export interface AntiCheatViolation {
+  id: string;
+  type: AntiCheatViolationType;
+  label: string;
+  detail?: string;
+  timestamp: string;
+  questionIndex?: number;
+  severity: AntiCheatRiskLevel;
+  source: 'general' | 'ai';
 }
 
 export interface SupportTicket {
@@ -273,6 +332,9 @@ export interface ExtractedQuestionDraft {
   choices?: TableMatchingChoice[];
   rows?: TableMatchingRow[];
   partialCredit?: boolean;
+  correctText?: string;
+  acceptedAnswers?: string[];
+  textPlaceholder?: string;
   needsAnswerReview?: boolean;
   warning?: string;
 }

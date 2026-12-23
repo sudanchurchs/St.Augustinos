@@ -97,6 +97,7 @@ export const SmartImportReviewPanel: React.FC<SmartImportReviewPanelProps> = ({
     () =>
       questions.filter((q) => {
         if (q.type === 'true_false') return typeof q.correctBoolean !== 'boolean';
+        if (q.type === 'text') return !String(q.correctText ?? '').trim();
         if (q.type === 'mcq') {
           return (q.options || []).length < 2 || (q.correctOptionIds || []).length === 0;
         }
@@ -121,6 +122,18 @@ export const SmartImportReviewPanel: React.FC<SmartImportReviewPanelProps> = ({
           explanation: q.explanation,
           correctBoolean: true,
           needsAnswerReview: false,
+        };
+      }
+      if (nextType === 'text') {
+        return {
+          tempId: q.tempId,
+          type: 'text',
+          text: q.text,
+          points: q.points || 1,
+          explanation: q.explanation,
+          correctText: '',
+          acceptedAnswers: [],
+          needsAnswerReview: true,
         };
       }
       if (nextType === 'table_matching') {
@@ -168,6 +181,21 @@ export const SmartImportReviewPanel: React.FC<SmartImportReviewPanelProps> = ({
           points: 1,
           correctBoolean: true,
           needsAnswerReview: false,
+        },
+      ]);
+      return;
+    }
+    if (type === 'text') {
+      setQuestions((prev) => [
+        ...prev,
+        {
+          tempId,
+          type: 'text',
+          text: '',
+          points: 1,
+          correctText: '',
+          acceptedAnswers: [],
+          needsAnswerReview: true,
         },
       ]);
       return;
@@ -517,6 +545,7 @@ export const SmartImportReviewPanel: React.FC<SmartImportReviewPanelProps> = ({
         {questions.map((q, idx) => {
           const missingKey =
             (q.type === 'true_false' && typeof q.correctBoolean !== 'boolean') ||
+            (q.type === 'text' && !String(q.correctText ?? '').trim()) ||
             (q.type === 'mcq' && ((q.options || []).length < 2 || (q.correctOptionIds || []).length === 0)) ||
             (q.type === 'table_matching' && ((q.choices || []).length < 2 || (q.rows || []).length === 0));
 
@@ -588,6 +617,48 @@ export const SmartImportReviewPanel: React.FC<SmartImportReviewPanelProps> = ({
               />
 
               {/* Type-specific controls */}
+              {q.type === 'text' && (
+                <div className="space-y-2">
+                  <div>
+                    <label className="block text-[11px] font-bold mb-1">الإجابة الصحيحة النموذجية</label>
+                    <input
+                      type="text"
+                      value={q.correctText || ''}
+                      onChange={(e) =>
+                        updateQuestion(q.tempId, (curr) => ({
+                          ...curr,
+                          correctText: e.target.value,
+                          needsAnswerReview: !e.target.value.trim(),
+                          warning: undefined,
+                        }))
+                      }
+                      placeholder="اكتب الإجابة الصحيحة..."
+                      className="w-full px-3 py-2 text-xs bg-white dark:bg-slate-900 border border-emerald-300 dark:border-emerald-800 rounded-xl"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-bold mb-1">
+                      إجابات بديلة مقبولة (اختياري — افصل بفاصلة ، أو |)
+                    </label>
+                    <input
+                      type="text"
+                      value={(q.acceptedAnswers || []).join(' | ')}
+                      onChange={(e) =>
+                        updateQuestion(q.tempId, (curr) => ({
+                          ...curr,
+                          acceptedAnswers: e.target.value
+                            .split(/[|،,]/)
+                            .map((s) => s.trim())
+                            .filter(Boolean),
+                        }))
+                      }
+                      placeholder="مثال: بيت لحم اليهودية | مدينة داود"
+                      className="w-full px-3 py-1.5 text-xs bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-lg"
+                    />
+                  </div>
+                </div>
+              )}
+
               {q.type === 'true_false' && (
                 <div className="flex flex-wrap items-center gap-2">
                   <button
@@ -900,6 +971,13 @@ export const SmartImportReviewPanel: React.FC<SmartImportReviewPanelProps> = ({
           className="px-3 py-1.5 rounded-lg border border-amber-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs font-bold cursor-pointer"
         >
           + توصيل / جدول
+        </button>
+        <button
+          type="button"
+          onClick={() => handleAddManualQuestion('text')}
+          className="px-3 py-1.5 rounded-lg border border-amber-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs font-bold cursor-pointer"
+        >
+          + إجابة كتابية
         </button>
       </div>
 

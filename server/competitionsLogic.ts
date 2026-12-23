@@ -15,6 +15,7 @@ import {
   computeStarRating,
   getCompetitionSlugAliases,
   getEncouragingMessageByStars,
+  isWrittenAnswerCorrect,
 } from '../src/utils/competitionsShared.ts';
 
 export {
@@ -299,6 +300,10 @@ export function validateCompetitionForPublish(
           issues.push({ questionId: q.id, questionIndex: index + 1, message: `${qLabel} (الصف ${rIdx + 1}): لم يتم تحديد الإجابة الصحيحة.` });
         }
       });
+    } else if (q.type === 'text') {
+      if (!q.correctText || !q.correctText.trim()) {
+        issues.push({ questionId: q.id, questionIndex: index + 1, message: `${qLabel}: يجب كتابة الإجابة الصحيحة النموذجية للسؤال الكتابي.` });
+      }
     }
   });
 
@@ -317,6 +322,9 @@ export function sanitizeQuestionForParticipant(q: CompetitionQuestion): PublicCo
     points: q.points,
     sortOrder: q.sortOrder,
     imageUrl: q.imageUrl,
+    imageWidthPercent: q.imageUrl ? q.imageWidthPercent : undefined,
+    imageMaxHeightPx: q.imageUrl ? q.imageMaxHeightPx : undefined,
+    imageFit: q.imageUrl ? q.imageFit : undefined,
   };
   if (q.type === 'mcq') {
     base.allowMultiple = Boolean(q.allowMultiple);
@@ -325,6 +333,8 @@ export function sanitizeQuestionForParticipant(q: CompetitionQuestion): PublicCo
     base.partialCredit = q.partialCredit !== false;
     base.choices = (q.choices ?? []).map((c) => ({ id: c.id, text: c.text }));
     base.rows = (q.rows ?? []).map((r) => ({ id: r.id, prompt: r.prompt }));
+  } else if (q.type === 'text') {
+    if (q.textPlaceholder) base.textPlaceholder = q.textPlaceholder;
   }
   return base;
 }
@@ -340,6 +350,10 @@ export function buildQuestionSnapshot(q: CompetitionQuestion): QuestionSnapshot 
     points: q.points,
     sortOrder: q.sortOrder,
     explanation: q.explanation,
+    imageUrl: q.imageUrl,
+    imageWidthPercent: q.imageUrl ? q.imageWidthPercent : undefined,
+    imageMaxHeightPx: q.imageUrl ? q.imageMaxHeightPx : undefined,
+    imageFit: q.imageUrl ? q.imageFit : undefined,
     allowMultiple: q.allowMultiple,
     options: q.options ? q.options.map((o) => ({ ...o })) : undefined,
     correctOptionIds: q.correctOptionIds ? [...q.correctOptionIds] : undefined,
@@ -347,6 +361,9 @@ export function buildQuestionSnapshot(q: CompetitionQuestion): QuestionSnapshot 
     choices: q.choices ? q.choices.map((c) => ({ ...c })) : undefined,
     rows: q.rows ? q.rows.map((r) => ({ ...r })) : undefined,
     partialCredit: q.partialCredit,
+    correctText: q.correctText,
+    acceptedAnswers: q.acceptedAnswers ? [...q.acceptedAnswers] : undefined,
+    textPlaceholder: q.textPlaceholder,
   };
 }
 
@@ -365,6 +382,9 @@ export function isAnswerProvided(answer: SubmittedAnswerValue | null | undefined
   if (answer.type === 'table_matching') {
     if (!answer.rowSelections || typeof answer.rowSelections !== 'object') return false;
     return Object.values(answer.rowSelections).some((v) => Boolean(v));
+  }
+  if (answer.type === 'text') {
+    return String(answer.textAnswer ?? '').trim().length > 0;
   }
   return false;
 }
@@ -437,6 +457,21 @@ export function gradeSingleQuestion(
       maxPoints,
       isCorrect: allCorrect,
       isPartiallyCorrect: partialCredit && correctRows > 0 && !allCorrect,
+      answered: true,
+    };
+  }
+
+  if (question.type === 'text' && rawAnswer.type === 'text') {
+    const isCorrect = isWrittenAnswerCorrect(
+      rawAnswer.textAnswer,
+      question.correctText,
+      question.acceptedAnswers
+    );
+    return {
+      earnedPoints: isCorrect ? maxPoints : 0,
+      maxPoints,
+      isCorrect,
+      isPartiallyCorrect: false,
       answered: true,
     };
   }
@@ -577,6 +612,15 @@ export function hasCorrectAnswerChanged(
       const b = (next.rows ?? []).map((r) => `${r.id}:${r.correctChoiceId}`).sort().join('|');
       if (a !== b) return true;
     }
+  } else if (prev.type === 'text') {
+    if (next.correctText !== undefined && String(next.correctText).trim() !== String(prev.correctText ?? '').trim()) {
+      return true;
+    }
+    if (next.acceptedAnswers !== undefined) {
+      const a = (prev.acceptedAnswers ?? []).map((x) => x.trim()).sort().join('|');
+      const b = (next.acceptedAnswers ?? []).map((x) => x.trim()).sort().join('|');
+      if (a !== b) return true;
+    }
   }
   return false;
 }
@@ -713,6 +757,35 @@ export function parseQuestionsTemplateRows(
           text,
           points,
           correctBoolean: isTrue,
+          explanation,
+        },
+      });
+      return;
+    }
+
+    if (
+      rawType.includes('كتاب') ||
+      rawType.includes('مقالي') ||
+      rawType.includes('نص') ||
+      rawType === 'text' ||
+      rawType === 'short_text'
+    ) {
+      const parts = rawCorrect
+        .split(/[|؛]/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      if (parts.length === 0) {
+        errors.push({ ok: false, rowNumber, error: 'السؤال الكتابي يحتاج إجابة صحيحة نموذجية واحدة على الأقل' });
+        return;
+      }
+      parsed.push({
+        ok: true,
+        question: {
+          type: 'text',
+          text,
+          points,
+          correctText: parts[0],
+          acceptedAnswers: parts.slice(1).length > 0 ? parts.slice(1) : undefined,
           explanation,
         },
       });

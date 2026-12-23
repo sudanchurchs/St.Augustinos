@@ -342,7 +342,7 @@ export function normalizeExtractedQuestions(rawList: unknown[]): ExtractedQuesti
 
     const rawType = String(obj.type ?? 'mcq').trim();
     const type: CompetitionQuestionType =
-      rawType === 'true_false' || rawType === 'table_matching' ? rawType : 'mcq';
+      rawType === 'true_false' || rawType === 'table_matching' || rawType === 'text' ? rawType : 'mcq';
 
     const pointsRaw = Number(obj.points);
     const points =
@@ -351,6 +351,32 @@ export function normalizeExtractedQuestions(rawList: unknown[]): ExtractedQuesti
         : 1;
     const explanation = String(obj.explanation ?? '').trim() || undefined;
     const warning = String(obj.warning ?? '').trim() || undefined;
+
+    if (type === 'text') {
+      const correctText = String(obj.correctText ?? '').trim() || undefined;
+      const acceptedAnswers = Array.isArray(obj.acceptedAnswers)
+        ? obj.acceptedAnswers.map((a) => String(a ?? '').trim()).filter(Boolean)
+        : undefined;
+      const textPlaceholder = String(obj.textPlaceholder ?? '').trim() || undefined;
+      const needsAnswerReview =
+        typeof obj.needsAnswerReview === 'boolean'
+          ? obj.needsAnswerReview || !correctText
+          : !correctText;
+      out.push({
+        tempId: String(obj.tempId || makeImportTempId()),
+        type: 'text',
+        text,
+        points,
+        explanation,
+        correctText,
+        acceptedAnswers: acceptedAnswers && acceptedAnswers.length > 0 ? acceptedAnswers : undefined,
+        textPlaceholder,
+        needsAnswerReview,
+        warning:
+          warning || (!correctText ? 'اكتب الإجابة الصحيحة النموذجية لهذا السؤال الكتابي.' : undefined),
+      });
+      continue;
+    }
 
     if (type === 'true_false') {
       let correctBoolean: boolean | undefined;

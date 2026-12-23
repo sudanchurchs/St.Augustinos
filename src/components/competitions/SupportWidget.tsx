@@ -49,7 +49,7 @@ export const SupportWidget: React.FC<SupportWidgetProps> = ({
     }
   };
 
-  const cleanWa = whatsAppNumber.replace(/\D/g, '');
+  const cleanWa = String(whatsAppNumber ?? '').replace(/\D/g, '');
 
   return (
     <>

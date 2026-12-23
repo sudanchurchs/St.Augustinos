@@ -421,3 +421,105 @@ describe('Tripartite name normalization & login validation', () => {
     assert.equal(threeWord.ok, true);
   });
 });
+
+describe('Written answer (text) question support', () => {
+  it('validates, sanitizes without leaking answer, grades Arabic variants, and parses templates', () => {
+    const qText: CompetitionQuestion = {
+      id: 'q-txt',
+      competitionId: 'c-1',
+      type: 'text',
+      text: 'في أي مدينة وُلد الرب يسوع؟',
+      points: 2,
+      sortOrder: 1,
+      correctText: 'بيت لحم',
+      acceptedAnswers: ['بيت لحم اليهودية', 'مدينة داود'],
+      textPlaceholder: 'اكتب اسم المدينة',
+      createdAt: '2026-12-01T00:00:00.000Z',
+      updatedAt: '2026-12-01T00:00:00.000Z',
+    };
+
+    assert.equal(
+      validateCompetitionForPublish({ title: 'مسابقة', slug: 'matthew-1' }, [qText]).length,
+      0
+    );
+    const badText = { ...qText, correctText: '   ' };
+    assert.equal(
+      validateCompetitionForPublish({ title: 'مسابقة', slug: 'matthew-1' }, [badText]).length > 0,
+      true
+    );
+
+    const sanitized = sanitizeQuestionForParticipant(qText);
+    assert.equal('correctText' in sanitized, false);
+    assert.equal('acceptedAnswers' in sanitized, false);
+    assert.equal(sanitized.textPlaceholder, 'اكتب اسم المدينة');
+
+    const rightPrimary = gradeAttempt([qText], { 'q-txt': { type: 'text', textAnswer: 'بَيتُ لَحمٍ!' } });
+    assert.equal(rightPrimary.score, 2);
+    assert.equal(rightPrimary.correctCount, 1);
+    assert.equal(rightPrimary.wrongCount, 0);
+
+    const rightAlt = gradeAttempt([qText], { 'q-txt': { type: 'text', textAnswer: 'بيت لحم اليهوديه' } });
+    assert.equal(rightAlt.score, 2);
+    assert.equal(rightAlt.correctCount, 1);
+
+    const wrong = gradeAttempt([qText], { 'q-txt': { type: 'text', textAnswer: 'الناصرة' } });
+    assert.equal(wrong.score, 0);
+    assert.equal(wrong.correctCount, 0);
+    assert.equal(wrong.wrongCount, 1);
+    assert.equal(wrong.unansweredCount, 0);
+
+    const blank = gradeAttempt([qText], { 'q-txt': { type: 'text', textAnswer: '   ' } });
+    assert.equal(blank.score, 0);
+    assert.equal(blank.wrongCount, 1);
+    assert.equal(blank.unansweredCount, 1);
+
+    const tpl = parseQuestionsTemplateRows([
+      {
+        'نوع السؤال': 'إجابة كتابية',
+        'نص السؤال': 'ما اسم التلميذ المحبوب؟',
+        'الإجابة الصحيحة': 'يوحنا | يوحنا الحبيب',
+        'الدرجة': '1',
+      },
+    ]);
+    assert.equal(tpl.errors.length, 0);
+    assert.equal(tpl.parsed.length, 1);
+    assert.equal(tpl.parsed[0].question.type, 'text');
+    assert.equal(tpl.parsed[0].question.correctText, 'يوحنا');
+    assert.deepEqual(tpl.parsed[0].question.acceptedAnswers, ['يوحنا الحبيب']);
+  });
+});
+
+describe('Question image sizing propagation', () => {
+  it('preserves imageUrl, width, height, and fit in participant view and graded snapshots', () => {
+    const qImg: CompetitionQuestion = {
+      id: 'q-img',
+      competitionId: 'c-1',
+      type: 'true_false',
+      text: 'هل تعبر هذه الصورة عن مثل الابن الضال؟',
+      points: 2,
+      sortOrder: 1,
+      correctBoolean: true,
+      imageUrl: 'https://example.com/prodigal.jpg',
+      imageWidthPercent: 55,
+      imageMaxHeightPx: 260,
+      imageFit: 'cover',
+      createdAt: '2026-12-01T00:00:00.000Z',
+      updatedAt: '2026-12-01T00:00:00.000Z',
+    };
+
+    const sanitized = sanitizeQuestionForParticipant(qImg);
+    assert.equal(sanitized.imageUrl, 'https://example.com/prodigal.jpg');
+    assert.equal(sanitized.imageWidthPercent, 55);
+    assert.equal(sanitized.imageMaxHeightPx, 260);
+    assert.equal(sanitized.imageFit, 'cover');
+    assert.equal('correctBoolean' in sanitized, false);
+
+    const graded = gradeAttempt([qImg], { 'q-img': { type: 'true_false', selectedBoolean: true } });
+    assert.equal(graded.answers[0].snapshot.imageUrl, 'https://example.com/prodigal.jpg');
+    assert.equal(graded.answers[0].snapshot.imageWidthPercent, 55);
+    assert.equal(graded.answers[0].snapshot.imageMaxHeightPx, 260);
+    assert.equal(graded.answers[0].snapshot.imageFit, 'cover');
+  });
+});
+
+

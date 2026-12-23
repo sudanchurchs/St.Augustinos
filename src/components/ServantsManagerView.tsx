@@ -47,7 +47,7 @@ var TELEGRAM_CHAT_IDS = [];
 // رابط Web App الخاص بمشروعك (محفوظ مسبقاً):
 var WEB_APP_URL = 'https://script.google.com/macros/s/AKfycbwa52cb5kJIOhtEI2Us07KZYuT7JCK00jU5xUSkBATMt6pbTUPIq3j4qN3Un0Ujtm7A/exec';
 var TELEGRAM_SUBS_SHEET = 'مشتركي التليجرام';
-var BOT_SCRIPT_VERSION = 'v13-competitions-word-text';
+var BOT_SCRIPT_VERSION = 'v15-competitions-images-anticheat';
 var BOT_LITE_CACHE_KEY = 'tg_bot_lite_v2';
 var BOT_SUBS_CACHE_KEY = 'tg_subs_v2';
 var BOT_TRACE_CACHE_KEY = 'tg_trace_v5';
@@ -1348,7 +1348,7 @@ function writeCompetitionsReadableSheets_(ss, data) {
   writeTable_(
     ss,
     'المسابقات - الأجزاء',
-    ['المعرف', 'السلسلة', 'عنوان المسابقة', 'رقم الجزء', 'الرابط', 'الحالة', 'عدد الأسئلة', 'المحاولات المسموحة', 'المدة (دقيقة)', 'عرض الإجابات', 'تاريخ النشر', 'صورة الغلاف'],
+    ['المعرف', 'السلسلة', 'عنوان المسابقة', 'رقم الجزء', 'الرابط', 'الحالة', 'عدد الأسئلة', 'المحاولات المسموحة', 'المدة (دقيقة)', 'عرض الإجابات', 'تاريخ النشر', 'صورة الغلاف', 'منع الغش العام', 'منع الغش الذكي', 'الحد الأقصى للمخالفات'],
     comps.map(function (c) {
       return [
         safeCellText_(c.id),
@@ -1362,17 +1362,20 @@ function writeCompetitionsReadableSheets_(ss, data) {
         c.timerMinutes ? Number(c.timerMinutes) : 'مفتوح',
         c.showCorrectAnswersAfterSubmit === false ? 'لا' : 'نعم',
         safeCellText_(c.publishedAt || ''),
-        safeCellText_(c.coverImageUrl || '')
+        safeCellText_(c.coverImageUrl || ''),
+        c.antiCheatEnabled ? 'مفعّل' : 'متوقف',
+        c.aiAntiCheatEnabled ? 'مفعّل' : 'متوقف',
+        c.antiCheatMaxViolations ? Number(c.antiCheatMaxViolations) : 1
       ];
     })
   );
 
   // 3) الأسئلة
-  var qTypeLabel = { mcq: 'اختيار من متعدد', true_false: 'صح / خطأ', table_matching: 'مطابقة / توصيل' };
+  var qTypeLabel = { mcq: 'اختيار من متعدد', true_false: 'صح / خطأ', table_matching: 'مطابقة / توصيل', text: 'إجابة كتابية' };
   writeTable_(
     ss,
     'المسابقات - الأسئلة',
-    ['المعرف', 'المسابقة', 'الترتيب', 'النوع', 'نص السؤال', 'الدرجة', 'الخيارات / الصفوف', 'الإجابة الصحيحة', 'الشرح'],
+    ['المعرف', 'المسابقة', 'الترتيب', 'النوع', 'نص السؤال', 'الدرجة', 'الخيارات / الصفوف', 'الإجابة الصحيحة', 'الشرح', 'صورة السؤال', 'عرض الصورة %', 'أقصى ارتفاع (px)'],
     questions.map(function (q) {
       var optsText = '';
       var ansText = '';
@@ -1391,7 +1394,21 @@ function writeCompetitionsReadableSheets_(ss, data) {
         choices.forEach(function (ch) { chById[ch.id] = ch.text || ''; });
         optsText = rowsQ.map(function (r) { return r.prompt || ''; }).join(' | ');
         ansText = rowsQ.map(function (r) { return (r.prompt || '') + ' => ' + (chById[r.correctChoiceId] || ''); }).join(' | ');
+      } else if (q.type === 'text') {
+        optsText = 'إجابة كتابية';
+        var textParts = [];
+        if (q.correctText) textParts.push(String(q.correctText));
+        if (Array.isArray(q.acceptedAnswers)) {
+          q.acceptedAnswers.forEach(function (alt) {
+            if (alt && String(alt).trim()) textParts.push(String(alt).trim());
+          });
+        }
+        ansText = textParts.join(' | ');
       }
+      var rawImg = q.imageUrl ? String(q.imageUrl).trim() : '';
+      var imgLabel = !rawImg ? '' : rawImg.indexOf('data:') === 0 ? 'صورة مرفقة (محفوظة في القاعدة)' : safeCellText_(rawImg);
+      var imgWidth = rawImg ? (Number(q.imageWidthPercent) || 70) : '';
+      var imgHeight = rawImg ? (Number(q.imageMaxHeightPx) || 360) : '';
       return [
         safeCellText_(q.id),
         safeCellText_(compTitleById[q.competitionId] || q.competitionId),
@@ -1401,7 +1418,10 @@ function writeCompetitionsReadableSheets_(ss, data) {
         Number(q.points) || 0,
         safeCellText_(optsText),
         safeCellText_(ansText),
-        safeCellText_(q.explanation || '')
+        safeCellText_(q.explanation || ''),
+        imgLabel,
+        imgWidth,
+        imgHeight
       ];
     })
   );
@@ -1430,8 +1450,43 @@ function writeCompetitionsReadableSheets_(ss, data) {
   writeTable_(
     ss,
     'المسابقات - النتائج والمحاولات',
-    ['المعرف', 'المسابقة', 'اسم المشارك', 'التليفون', 'المصدر', 'الحالة', 'الدرجة', 'من أصل', 'النسبة %', 'النجوم', 'تاريخ البدء', 'تاريخ التسليم'],
+    ['المعرف', 'المسابقة', 'اسم المشارك', 'التليفون', 'المصدر', 'الحالة', 'إجمالي الأسئلة', 'عدد الصح', 'عدد الغلط', 'الدرجة', 'من أصل', 'النسبة %', 'النجوم', 'تاريخ البدء', 'تاريخ التسليم', 'حالة منع الغش', 'عدد المخالفات', 'اشتباه AI %', 'تفاصيل المخالفات'],
     attempts.map(function (a) {
+      var ansList = Array.isArray(a.answers) ? a.answers.filter(function (item) { return item && !item.importedLabel; }) : [];
+      var totalQ = 0;
+      var correctQ = 0;
+      var wrongQ = 0;
+      if (ansList.length > 0) {
+        totalQ = ansList.length;
+        ansList.forEach(function (item) {
+          if (item.isCorrect) correctQ += 1;
+        });
+        wrongQ = Math.max(0, totalQ - correctQ);
+      } else {
+        var cRaw = Math.max(0, Math.round(Number(a.correctCount) || 0));
+        var wRaw = Math.max(0, Math.round(Number(a.wrongCount) || 0));
+        var uRaw = Math.max(0, Math.round(Number(a.unansweredCount) || 0));
+        var totalFromArr = Array.isArray(a.answers) ? a.answers.length : 0;
+        if (totalFromArr > 0 && cRaw + wRaw === totalFromArr) {
+          totalQ = totalFromArr;
+          correctQ = cRaw;
+          wrongQ = wRaw;
+        } else {
+          totalQ = cRaw + wRaw + uRaw;
+          correctQ = cRaw;
+          wrongQ = Math.max(0, totalQ - correctQ);
+        }
+      }
+      var acViolations = Array.isArray(a.antiCheatViolations) ? a.antiCheatViolations : [];
+      var acStatus = a.antiCheatLocked
+        ? 'مغلقة: ' + (a.antiCheatLockReason || 'مخالفة منع الغش')
+        : acViolations.length > 0
+        ? 'تحذيرات (' + acViolations.length + ')'
+        : 'سليمة';
+      var acDetails = acViolations.map(function (v) { return (v && (v.label || v.type)) || ''; }).filter(Boolean).join(' | ');
+      if (Array.isArray(a.aiCheatFlags) && a.aiCheatFlags.length > 0) {
+        acDetails = (acDetails ? acDetails + ' || ' : '') + 'إشارات AI: ' + a.aiCheatFlags.join(' | ');
+      }
       return [
         safeCellText_(a.id),
         safeCellText_(a.competitionTitle || compTitleById[a.competitionId] || ''),
@@ -1439,12 +1494,19 @@ function writeCompetitionsReadableSheets_(ss, data) {
         safeCellText_(a.userPhone || ''),
         a.source === 'google_forms' ? 'Google Forms' : a.source === 'excel_import' ? 'Excel' : 'الموقع',
         a.status === 'completed' ? 'مكتمل' : a.status === 'in_progress' ? 'قيد الحل' : safeCellText_(a.status),
+        totalQ,
+        correctQ,
+        wrongQ,
         Number(a.score) || 0,
         Number(a.totalPoints) || 0,
         a.exactPercentage !== undefined ? Number(a.exactPercentage) : Number(a.percentage) || 0,
         Number(a.stars) || 0,
         safeCellText_(a.startedAt || ''),
-        safeCellText_(a.submittedAt || '')
+        safeCellText_(a.submittedAt || ''),
+        safeCellText_(acStatus),
+        acViolations.length,
+        Number(a.aiCheatRiskScore) || 0,
+        safeCellText_(acDetails)
       ];
     })
   );

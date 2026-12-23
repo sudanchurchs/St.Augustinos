@@ -3,8 +3,11 @@ import {
   Download,
   Eye,
   FileSpreadsheet,
+  Lock,
   Search,
+  ShieldAlert,
   Trash2,
+  Unlock,
   X,
 } from 'lucide-react';
 import type { CompetitionAttempt } from '../../../types/competitions';
@@ -15,11 +18,12 @@ import {
 } from '../../../utils/competitionsApi';
 import {
   ATTEMPT_STATUS_LABELS,
+  computeAttemptSummaryStats,
   formatArabicDateTime,
-  formatCompetitionDuration,
   formatPercentDisplay,
 } from '../../../utils/competitionsShared';
 import { StarRating } from '../StarRating';
+import { AttemptPreviewModal } from './AttemptPreviewModal';
 
 interface AdminArchiveExportTabProps {
   seriesList: AdminSeriesItem[];
@@ -291,107 +295,168 @@ export const AdminArchiveExportTab: React.FC<AdminArchiveExportTabProps> = ({
                   <th className="p-3 text-start font-bold whitespace-nowrap">المشارك</th>
                   <th className="p-3 text-start font-bold whitespace-nowrap">التليفون</th>
                   <th className="p-3 text-start font-bold whitespace-nowrap">المسابقة</th>
-                  <th className="p-3 text-start font-bold whitespace-nowrap">الدرجة</th>
+                  <th className="p-3 text-start font-bold whitespace-nowrap">النتيجة (صح / إجمالي)</th>
+                  <th className="p-3 text-start font-bold whitespace-nowrap">الأخطاء</th>
                   <th className="p-3 text-start font-bold whitespace-nowrap">النسبة</th>
                   <th className="p-3 text-start font-bold whitespace-nowrap">النجوم</th>
                   <th className="p-3 text-start font-bold whitespace-nowrap">الحالة / المصدر</th>
                   <th className="p-3 text-start font-bold whitespace-nowrap">التاريخ</th>
-                  <th className="p-3 text-center font-bold whitespace-nowrap">إجراءات</th>
+                  <th className="p-3 text-center font-bold whitespace-nowrap">معاينة / إجراءات</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
-                {attempts.map((a) => (
-                  <tr key={a.id} className="hover:bg-amber-50/40 dark:hover:bg-slate-800/40">
-                    <td className="p-3 font-bold whitespace-nowrap">{a.userFullName}</td>
-                    <td className="p-3 font-mono whitespace-nowrap" dir="ltr">
-                      {a.userPhone}
-                    </td>
-                    <td className="p-3 whitespace-nowrap">
-                      <div className="font-semibold">{a.competitionTitle}</div>
-                      <div className="text-[10px] text-slate-500">{a.seriesTitle}</div>
-                    </td>
-                    <td className="p-3 font-mono font-bold whitespace-nowrap">
-                      {a.score} / {a.totalPoints}
-                    </td>
-                    <td className="p-3 font-mono font-bold whitespace-nowrap">
-                      {formatPercentDisplay(a.exactPercentage, a.percentage)}
-                    </td>
-                    <td className="p-3 whitespace-nowrap">
-                      <StarRating stars={a.stars ?? 1} size="xs" />
-                    </td>
-                    <td className="p-3 whitespace-nowrap">
-                      <span className="px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-[10px] font-bold">
-                        {ATTEMPT_STATUS_LABELS[a.status]}
-                      </span>
-                    </td>
-                    <td className="p-3 whitespace-nowrap text-slate-500">
-                      {formatArabicDateTime(a.submittedAt || a.startedAt)}
-                    </td>
-                    <td className="p-3 whitespace-nowrap">
-                      <div className="flex items-center justify-center gap-1">
-                        <button
-                          type="button"
-                          onClick={() => setDetailAttempt(a)}
-                          aria-label="عرض تفاصيل المحاولة"
-                          className="p-1.5 rounded-lg text-[#0E2A47] dark:text-amber-200 hover:bg-amber-100 dark:hover:bg-slate-800 cursor-pointer"
-                        >
-                          <Eye className="w-4 h-4" />
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setDeleteTarget(a);
-                            setDeleteReason('');
-                          }}
-                          aria-label="حذف وإتاحة إعادة المحاولة"
-                          className="p-1.5 rounded-lg text-red-600 hover:bg-red-50 dark:hover:bg-red-950/40 cursor-pointer"
-                        >
-                          <Trash2 className="w-4 h-4" />
-                        </button>
-                      </div>
-                    </td>
-                  </tr>
-                ))}
+                {attempts.map((a) => {
+                  const stats = computeAttemptSummaryStats(a);
+                  return (
+                    <tr
+                      key={a.id}
+                      data-testid={`archive-attempt-row-${a.id}`}
+                      className="hover:bg-amber-50/40 dark:hover:bg-slate-800/40"
+                    >
+                      <td className="p-3 font-bold whitespace-nowrap">{a.userFullName}</td>
+                      <td className="p-3 font-mono whitespace-nowrap" dir="ltr">
+                        {a.userPhone}
+                      </td>
+                      <td className="p-3 whitespace-nowrap">
+                        <div className="font-semibold">{a.competitionTitle}</div>
+                        <div className="text-[10px] text-slate-500">{a.seriesTitle}</div>
+                      </td>
+                      <td className="p-3 whitespace-nowrap">
+                        {stats.totalQuestions > 0 ? (
+                          <div className="space-y-0.5">
+                            <span className="inline-flex items-center px-2 py-0.5 rounded-md bg-emerald-50 dark:bg-emerald-950/50 border border-emerald-200 dark:border-emerald-800 font-mono font-bold text-emerald-800 dark:text-emerald-200">
+                              {stats.correctCount} / {stats.totalQuestions} صح
+                            </span>
+                            {stats.totalQuestions !== a.totalPoints && a.totalPoints > 0 && (
+                              <div className="text-[10px] font-mono text-slate-500">
+                                الدرجة: {a.score} / {a.totalPoints}
+                              </div>
+                            )}
+                          </div>
+                        ) : (
+                          <span className="font-mono font-bold">
+                            {a.score} / {a.totalPoints}
+                          </span>
+                        )}
+                      </td>
+                      <td className="p-3 whitespace-nowrap">
+                        {stats.totalQuestions > 0 ? (
+                          <div className="space-y-0.5">
+                            <span
+                              className={`inline-flex items-center px-2 py-0.5 rounded-md font-mono font-bold border ${
+                                stats.wrongCount > 0
+                                  ? 'bg-rose-50 dark:bg-rose-950/50 border-rose-200 dark:border-rose-800 text-rose-700 dark:text-rose-200'
+                                  : 'bg-emerald-50 dark:bg-emerald-950/50 border-emerald-200 dark:border-emerald-800 text-emerald-700 dark:text-emerald-200'
+                              }`}
+                            >
+                              {stats.wrongCount} غلط
+                            </span>
+                            {stats.unansweredCount > 0 && (
+                              <div className="text-[10px] text-slate-500">
+                                (منها {stats.unansweredCount} لم يجب)
+                              </div>
+                            )}
+                          </div>
+                        ) : (
+                          <span className="text-slate-400">—</span>
+                        )}
+                      </td>
+                      <td className="p-3 font-mono font-bold whitespace-nowrap text-[#0E2A47] dark:text-amber-100">
+                        {formatPercentDisplay(stats.exactPercentage, a.percentage)}
+                      </td>
+                      <td className="p-3 whitespace-nowrap">
+                        <StarRating stars={stats.stars} size="xs" />
+                      </td>
+                      <td className="p-3 whitespace-nowrap">
+                        <div className="space-y-1">
+                          <span className="px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-[10px] font-bold inline-block">
+                            {ATTEMPT_STATUS_LABELS[a.status]}
+                          </span>
+                          {a.antiCheatLocked && (
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-rose-100 dark:bg-rose-950/60 text-rose-800 dark:text-rose-200 text-[10px] font-bold">
+                              <Lock className="w-3 h-3" aria-hidden="true" />
+                              مغلقة: منع الغش
+                            </span>
+                          )}
+                          {!a.antiCheatLocked && (a.aiCheatRiskScore || 0) >= 25 && (
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-purple-100 dark:bg-purple-950/60 text-purple-800 dark:text-purple-200 text-[10px] font-bold font-mono">
+                              <ShieldAlert className="w-3 h-3" aria-hidden="true" />
+                              اشتباه {a.aiCheatRiskScore}%
+                            </span>
+                          )}
+                        </div>
+                      </td>
+                      <td className="p-3 whitespace-nowrap text-slate-500">
+                        {formatArabicDateTime(a.submittedAt || a.startedAt)}
+                      </td>
+                      <td className="p-3 whitespace-nowrap">
+                        <div className="flex items-center justify-center gap-1.5">
+                          <button
+                            type="button"
+                            data-testid={`attempt-preview-btn-${a.id}`}
+                            onClick={() => setDetailAttempt(a)}
+                            aria-label={`معاينة إجابات ${a.userFullName}`}
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#0E2A47] hover:bg-[#1E3A8A] text-white text-[11px] font-bold cursor-pointer transition-colors"
+                          >
+                            <Eye className="w-3.5 h-3.5" aria-hidden="true" />
+                            <span>معاينة</span>
+                          </button>
+                          {a.antiCheatLocked && (
+                            <button
+                              type="button"
+                              data-testid={`archive-unlock-btn-${a.id}`}
+                              onClick={async () => {
+                                try {
+                                  await competitionsApi.adminUnlockAttempt(a.id, 'فك قفل من الأرشيف');
+                                  setFeedback({ tone: 'ok', text: `تم فك القفل عن محاولة ${a.userFullName} وإعادة فتح المسابقة له.` });
+                                  loadAttempts();
+                                } catch (err) {
+                                  setFeedback({
+                                    tone: 'err',
+                                    text: err instanceof Error ? err.message : 'تعذر فك القفل.',
+                                  });
+                                }
+                              }}
+                              title="فك قفل منع الغش وإعادة فتح المسابقة"
+                              aria-label={`فك القفل عن محاولة ${a.userFullName}`}
+                              className="p-1.5 rounded-lg text-emerald-700 hover:bg-emerald-50 dark:hover:bg-emerald-950/40 cursor-pointer"
+                            >
+                              <Unlock className="w-4 h-4" aria-hidden="true" />
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setDeleteTarget(a);
+                              setDeleteReason('');
+                            }}
+                            aria-label={`حذف محاولة ${a.userFullName} وإتاحة إعادة الحل`}
+                            className="p-1.5 rounded-lg text-red-600 hover:bg-red-50 dark:hover:bg-red-950/40 cursor-pointer"
+                          >
+                            <Trash2 className="w-4 h-4" aria-hidden="true" />
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>
         )}
       </section>
 
-      {/* Attempt Detail Modal */}
+      {/* Attempt Detail Preview Modal */}
       {detailAttempt && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/65" role="dialog" aria-modal="true">
-          <div className="w-full max-w-2xl bg-white dark:bg-slate-900 border border-amber-200 dark:border-slate-700 rounded-2xl max-h-[88dvh] flex flex-col overflow-hidden shadow-2xl">
-            <div className="bg-[#0E2A47] text-white px-5 py-4 flex items-center justify-between">
-              <div>
-                <h3 className="text-sm font-bold">{detailAttempt.userFullName} — {detailAttempt.competitionTitle}</h3>
-                <p className="text-[11px] text-blue-200">
-                  {detailAttempt.userPhone} · المدة: {formatCompetitionDuration(detailAttempt.durationSeconds)}
-                </p>
-              </div>
-              <button type="button" onClick={() => setDetailAttempt(null)} className="p-1 cursor-pointer">
-                <X className="w-5 h-5" />
-              </button>
-            </div>
-            <div className="p-5 overflow-y-auto space-y-4">
-              <div className="flex flex-wrap items-center justify-between gap-3 p-4 rounded-xl bg-amber-50/70 dark:bg-slate-950 border border-amber-200/70">
-                <div className="font-mono font-bold text-base">
-                  {detailAttempt.score} / {detailAttempt.totalPoints} ({formatPercentDisplay(detailAttempt.exactPercentage, detailAttempt.percentage)})
-                </div>
-                <StarRating stars={detailAttempt.stars ?? 1} size="md" showLabel />
-              </div>
-              {detailAttempt.answers.map((ans, idx) => (
-                <div key={ans.questionId + idx} className="p-3 rounded-xl border border-slate-200 dark:border-slate-800 text-xs space-y-1">
-                  <div className="flex items-start justify-between gap-2 font-bold">
-                    <span>{idx + 1}. {ans.importedLabel || ans.snapshot.text}</span>
-                    {!ans.importedLabel && <span className="font-mono">{ans.earnedPoints}/{ans.maxPoints}</span>}
-                  </div>
-                  {ans.importedLabel && <div className="text-slate-600 dark:text-slate-400">الرد: {ans.importedResponse || '—'}</div>}
-                </div>
-              ))}
-            </div>
-          </div>
-        </div>
+        <AttemptPreviewModal
+          attempt={detailAttempt}
+          onClose={() => setDetailAttempt(null)}
+          onUnlockAttempt={async (id) => {
+            await competitionsApi.adminUnlockAttempt(id, 'فك قفل من معاينة المحاولة');
+            setFeedback({ tone: 'ok', text: 'تم فك القفل وإعادة فتح المسابقة للمشارك.' });
+            loadAttempts();
+          }}
+        />
       )}
 
       {/* Delete / Allow Retake Modal */}

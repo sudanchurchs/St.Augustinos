@@ -13,6 +13,8 @@ import {
   Plus,
   RefreshCw,
   Rocket,
+  ShieldAlert,
+  ShieldCheck,
   Trash2,
   X,
 } from 'lucide-react';
@@ -33,6 +35,7 @@ import {
   copyTextToClipboard,
   QUESTION_TYPE_LABELS,
 } from '../../../utils/competitionsShared';
+import { QuestionImageBlock } from '../QuestionImageBlock';
 import { CompetitionCoverPicker } from './CompetitionCoverPicker';
 
 interface AdminSeriesPartsTabProps {
@@ -85,6 +88,9 @@ export const AdminSeriesPartsTab: React.FC<AdminSeriesPartsTabProps> = ({
     maxAttempts: number;
     showCorrectAnswersAfterSubmit: boolean;
     timerMinutes: string;
+    antiCheatEnabled: boolean;
+    aiAntiCheatEnabled: boolean;
+    antiCheatMaxViolations: number;
   } | null>(null);
 
   const [copiedCompId, setCopiedCompId] = useState<string | null>(null);
@@ -179,6 +185,9 @@ export const AdminSeriesPartsTab: React.FC<AdminSeriesPartsTabProps> = ({
           maxAttempts: Number(compModal.maxAttempts) || 1,
           showCorrectAnswersAfterSubmit: compModal.showCorrectAnswersAfterSubmit,
           timerMinutes: timerVal && timerVal > 0 ? timerVal : null,
+          antiCheatEnabled: compModal.antiCheatEnabled,
+          aiAntiCheatEnabled: compModal.aiAntiCheatEnabled,
+          antiCheatMaxViolations: Math.max(1, Math.min(5, Number(compModal.antiCheatMaxViolations) || 1)),
         });
         setFeedback({ tone: 'ok', text: 'تم تحديث بيانات المسابقة.' });
       } else {
@@ -199,6 +208,9 @@ export const AdminSeriesPartsTab: React.FC<AdminSeriesPartsTabProps> = ({
           maxAttempts: Number(compModal.maxAttempts) || 1,
           showCorrectAnswersAfterSubmit: compModal.showCorrectAnswersAfterSubmit,
           timerMinutes: timerVal && timerVal > 0 ? timerVal : null,
+          antiCheatEnabled: compModal.antiCheatEnabled,
+          aiAntiCheatEnabled: compModal.aiAntiCheatEnabled,
+          antiCheatMaxViolations: Math.max(1, Math.min(5, Number(compModal.antiCheatMaxViolations) || 1)),
         });
         setFeedback({ tone: 'ok', text: 'تم إنشاء المسابقة كمسودة بنجاح.' });
       }
@@ -431,6 +443,9 @@ export const AdminSeriesPartsTab: React.FC<AdminSeriesPartsTabProps> = ({
                 maxAttempts: 1,
                 showCorrectAnswersAfterSubmit: true,
                 timerMinutes: '',
+                antiCheatEnabled: false,
+                aiAntiCheatEnabled: false,
+                antiCheatMaxViolations: 1,
               });
             }}
             className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-gradient-to-l from-[#C99B3B] to-[#D9AE4E] text-[#0E2A47] text-xs font-bold cursor-pointer disabled:opacity-50"
@@ -466,6 +481,18 @@ export const AdminSeriesPartsTab: React.FC<AdminSeriesPartsTabProps> = ({
                       <span className="text-xs font-semibold text-slate-500">
                         {comp.seriesTitle} · الجزء {comp.partNumber}
                       </span>
+                      {comp.antiCheatEnabled && (
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-bold bg-rose-100 text-rose-800 dark:bg-rose-950/60 dark:text-rose-200">
+                          <ShieldCheck className="w-3 h-3" aria-hidden="true" />
+                          منع الغش
+                        </span>
+                      )}
+                      {comp.aiAntiCheatEnabled && (
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-bold bg-purple-100 text-purple-800 dark:bg-purple-950/60 dark:text-purple-200">
+                          <ShieldAlert className="w-3 h-3" aria-hidden="true" />
+                          منع الغش الذكي AI
+                        </span>
+                      )}
                     </div>
                     <h3 className="text-base font-bold text-[#0E2A47] dark:text-slate-100">
                       {comp.title}
@@ -535,6 +562,9 @@ export const AdminSeriesPartsTab: React.FC<AdminSeriesPartsTabProps> = ({
                       maxAttempts: comp.maxAttempts,
                       showCorrectAnswersAfterSubmit: comp.showCorrectAnswersAfterSubmit,
                       timerMinutes: comp.timerMinutes ? String(comp.timerMinutes) : '',
+                      antiCheatEnabled: Boolean(comp.antiCheatEnabled),
+                      aiAntiCheatEnabled: Boolean(comp.aiAntiCheatEnabled),
+                      antiCheatMaxViolations: comp.antiCheatMaxViolations || 1,
                     })
                   }
                   className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 text-[11px] font-bold cursor-pointer"
@@ -907,6 +937,78 @@ export const AdminSeriesPartsTab: React.FC<AdminSeriesPartsTabProps> = ({
                 />
                 <span>إظهار الإجابات الصحيحة والشرح للمشارك بعد التسليم</span>
               </label>
+
+              {/* Anti-Cheating Controls Per Competition */}
+              <div className="sm:col-span-2 p-4 rounded-xl bg-rose-50/70 dark:bg-rose-950/25 border border-rose-200 dark:border-rose-900 space-y-3">
+                <div className="flex items-center gap-1.5 text-xs font-bold text-rose-800 dark:text-rose-200">
+                  <ShieldCheck className="w-4 h-4 shrink-0" aria-hidden="true" />
+                  <span>إعدادات الحماية ومنع الغش لهذه المسابقة</span>
+                </div>
+
+                <label className="flex items-start gap-2 text-xs font-bold cursor-pointer">
+                  <input
+                    type="checkbox"
+                    data-testid="toggle-anticheat-general"
+                    checked={compModal.antiCheatEnabled}
+                    onChange={(e) =>
+                      setCompModal({ ...compModal, antiCheatEnabled: e.target.checked })
+                    }
+                    className="w-4 h-4 mt-0.5 accent-rose-700 shrink-0"
+                  />
+                  <div>
+                    <div>تفعيل وضع منع الغش العام (Anti-Cheating Mode)</div>
+                    <p className="text-[11px] font-normal text-slate-600 dark:text-slate-400">
+                      يغلق المسابقة تلقائياً إذا غادر المتسابق الصفحة أو بدّل التبويب أو حاول إغلاق المتصفح، ويعطّل النسخ واللصق والقائمة اليمنى ووضع ملء الشاشة.
+                    </p>
+                  </div>
+                </label>
+
+                <label className="flex items-start gap-2 text-xs font-bold cursor-pointer">
+                  <input
+                    type="checkbox"
+                    data-testid="toggle-anticheat-ai"
+                    checked={compModal.aiAntiCheatEnabled}
+                    onChange={(e) =>
+                      setCompModal({ ...compModal, aiAntiCheatEnabled: e.target.checked })
+                    }
+                    className="w-4 h-4 mt-0.5 accent-purple-700 shrink-0"
+                  />
+                  <div>
+                    <div>تفعيل وضع منع الغش الذكي (AI / البحث)</div>
+                    <p className="text-[11px] font-normal text-slate-600 dark:text-slate-400">
+                      يحظر اختصارات البحث وفتح التبويبات الجديدة، ويكتشف تقسيم الشاشة وإضافات الذكاء الاصطناعي داخل المتصفح واللصق السريع مع حساب درجة اشتباه (0–100%).
+                    </p>
+                  </div>
+                </label>
+
+                {(compModal.antiCheatEnabled || compModal.aiAntiCheatEnabled) && (
+                  <div className="pt-2 border-t border-rose-200/80 dark:border-rose-900/70 space-y-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <label className="text-[11px] font-bold text-rose-900 dark:text-rose-200">
+                        الحد الأقصى للمخالفات قبل إغلاق المسابقة:
+                      </label>
+                      <select
+                        data-testid="anticheat-max-violations-select"
+                        value={compModal.antiCheatMaxViolations}
+                        onChange={(e) =>
+                          setCompModal({
+                            ...compModal,
+                            antiCheatMaxViolations: Number(e.target.value) || 1,
+                          })
+                        }
+                        className="px-2.5 py-1 text-xs font-bold bg-white dark:bg-slate-900 border border-rose-300 dark:border-rose-800 rounded-lg"
+                      >
+                        <option value={1}>مخالفة واحدة (إغلاق فوري عند المغادرة)</option>
+                        <option value={2}>تحذير واحد ثم إغلاق في المخالفة 2</option>
+                        <option value={3}>تحذيران ثم إغلاق في المخالفة 3</option>
+                      </select>
+                    </div>
+                    <p className="text-[10px] text-slate-500 dark:text-slate-400 leading-relaxed">
+                      ملاحظة تقنية: يمنع المتصفح أي موقع من التحكم في التطبيقات الخارجية خارج نافذة المتصفح، لذلك يتم حظر ورصد كل سلوك قابل للاكتشاف داخل المتصفح وإغلاق المسابقة فوراً مع تقرير كامل للمسؤول.
+                    </p>
+                  </div>
+                )}
+              </div>
             </div>
             <div className="flex justify-end gap-2">
               <button type="button" onClick={() => setCompModal(null)} className="px-4 py-2 text-xs font-bold rounded-xl border border-slate-300 cursor-pointer">
@@ -949,6 +1051,14 @@ export const AdminSeriesPartsTab: React.FC<AdminSeriesPartsTabProps> = ({
                       <span>{q.points} درجة</span>
                     </div>
                     <p className="text-sm font-bold">{q.text}</p>
+                    {q.imageUrl && (
+                      <QuestionImageBlock
+                        imageUrl={q.imageUrl}
+                        imageWidthPercent={q.imageWidthPercent}
+                        imageMaxHeightPx={q.imageMaxHeightPx}
+                        imageFit={q.imageFit}
+                      />
+                    )}
                     {q.type === 'mcq' && (
                       <ul className="list-disc list-inside text-xs text-slate-600 dark:text-slate-400 space-y-0.5">
                         {q.options?.map((o) => <li key={o.id}>{o.text}</li>)}

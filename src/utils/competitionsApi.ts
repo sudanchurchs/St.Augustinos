@@ -1,4 +1,5 @@
 import type {
+  AntiCheatViolation,
   AuditLogEntry,
   CompetitionAttempt,
   CompetitionPart,
@@ -226,6 +227,8 @@ export interface MyAttemptSummary {
   source: 'website' | 'google_forms';
   status: 'in_progress' | 'completed' | 'imported' | 'recalculated';
   showCorrectAnswersAfterSubmit: boolean;
+  antiCheatLocked?: boolean;
+  antiCheatLockReason?: string;
 }
 
 export const competitionsApi = {
@@ -336,6 +339,8 @@ export const competitionsApi = {
         stars: number;
         submittedAt: string | null;
         startedAt: string;
+        antiCheatLocked?: boolean;
+        antiCheatLockReason?: string;
       }>;
       requiresAuth: boolean;
     }>(`/by-slug/${encodeURIComponent(slug)}`),
@@ -359,6 +364,9 @@ export const competitionsApi = {
         description: string;
         timerMinutes: number | null;
         showCorrectAnswersAfterSubmit: boolean;
+        antiCheatEnabled?: boolean;
+        aiAntiCheatEnabled?: boolean;
+        antiCheatMaxViolations?: number;
       };
       questions: PublicCompetitionQuestion[];
     }>(`/${encodeURIComponent(competitionId)}/attempts/start`, { method: 'POST' }),
@@ -369,10 +377,36 @@ export const competitionsApi = {
       { method: 'PUT', body: JSON.stringify({ draftAnswers }) }
     ),
 
+  reportAntiCheatViolation: (
+    attemptId: string,
+    payload: {
+      violation: AntiCheatViolation;
+      draftAnswers?: Record<string, SubmittedAnswerValue>;
+      lockAttempt?: boolean;
+      lockReason?: string;
+    }
+  ) =>
+    apiRequest<{
+      ok: true;
+      locked: boolean;
+      attempt?: CompetitionAttempt;
+      showCorrectAnswersAfterSubmit?: boolean;
+      violationsCount: number;
+      aiCheatRiskScore: number;
+    }>(`/attempts/${encodeURIComponent(attemptId)}/anticheat-violation`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
   submitAttempt: (
     attemptId: string,
     answers: Record<string, SubmittedAnswerValue>,
-    submissionToken: string
+    submissionToken: string,
+    antiCheatMeta?: {
+      violations?: AntiCheatViolation[];
+      locked?: boolean;
+      lockReason?: string;
+    }
   ) =>
     apiRequest<{
       ok: true;
@@ -381,7 +415,11 @@ export const competitionsApi = {
       showCorrectAnswersAfterSubmit: boolean;
     }>(`/attempts/${encodeURIComponent(attemptId)}/submit`, {
       method: 'POST',
-      body: JSON.stringify({ answers, submissionToken }),
+      body: JSON.stringify({
+        answers,
+        submissionToken,
+        ...(antiCheatMeta ? { antiCheatMeta } : {}),
+      }),
     }),
 
   getMyAttempts: () => apiRequest<{ ok: true; attempts: MyAttemptSummary[] }>('/my-attempts'),
@@ -446,6 +484,9 @@ export const competitionsApi = {
     maxAttempts: number;
     showCorrectAnswersAfterSubmit: boolean;
     timerMinutes: number | null;
+    antiCheatEnabled?: boolean;
+    aiAntiCheatEnabled?: boolean;
+    antiCheatMaxViolations?: number;
   }) =>
     apiRequest<{ ok: true; competition: CompetitionPart }>('/admin/competitions', {
       method: 'POST',
@@ -463,6 +504,9 @@ export const competitionsApi = {
       maxAttempts: number;
       showCorrectAnswersAfterSubmit: boolean;
       timerMinutes: number | null;
+      antiCheatEnabled: boolean;
+      aiAntiCheatEnabled: boolean;
+      antiCheatMaxViolations: number;
     }>
   ) =>
     apiRequest<{ ok: true; competition: CompetitionPart }>(
@@ -549,6 +593,14 @@ export const competitionsApi = {
       method: 'DELETE',
       body: JSON.stringify({ reason }),
     }),
+  adminUnlockAttempt: (id: string, reason = '') =>
+    apiRequest<{ ok: true; attempt: CompetitionAttempt }>(
+      `/admin/attempts/${encodeURIComponent(id)}/unlock`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ reason }),
+      }
+    ),
 
   adminListUsers: (search = '') =>
     apiRequest<{ ok: true; users: CompetitionUserPublic[] }>(

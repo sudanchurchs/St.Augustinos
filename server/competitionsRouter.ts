@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import * as XLSX from 'xlsx';
 import type {
+  AntiCheatViolation,
   AttemptAnswerRecord,
   CompetitionAttempt,
   CompetitionPart,
@@ -14,6 +15,16 @@ import type {
   SupportTicketStatus,
   SupportTicketType,
 } from '../src/types/competitions.ts';
+import {
+  clampMaxViolations,
+  computeAiCheatRiskAssessment,
+  formatAntiCheatStatusArabic,
+} from '../src/utils/antiCheat.ts';
+import {
+  clampQuestionImageMaxHeight,
+  clampQuestionImageWidth,
+  normalizeQuestionImageFit,
+} from '../src/utils/competitionsShared.ts';
 import {
   appendAuditLog,
   claimFirstAdmin,
@@ -962,6 +973,8 @@ export function createCompetitionsRouter(): express.Router {
         stars: a.stars ?? computeStarRating(a.exactPercentage ?? computeExactPercentage(a.score, a.totalPoints)),
         submittedAt: a.submittedAt,
         startedAt: a.startedAt,
+        antiCheatLocked: Boolean(a.antiCheatLocked),
+        antiCheatLockReason: a.antiCheatLockReason,
       }));
 
     res.json({
@@ -996,6 +1009,19 @@ export function createCompetitionsRouter(): express.Router {
       return;
     }
 
+    const lockedAttempt = db.attempts.find(
+      (a) => a.userId === user.id && a.competitionId === comp.id && a.antiCheatLocked
+    );
+    if (lockedAttempt) {
+      res.status(403).json({
+        ok: false,
+        error:
+          lockedAttempt.antiCheatLockReason ||
+          'تم إغلاق هذه المسابقة لحسابك بسبب مخالفة نظام منع الغش. تواصل مع مسؤول المسابقات لإعادة فتحها.',
+      });
+      return;
+    }
+
     const existingInProgress = db.attempts.find(
       (a) => a.userId === user.id && a.competitionId === comp.id && a.status === 'in_progress'
     );
@@ -1018,6 +1044,9 @@ export function createCompetitionsRouter(): express.Router {
           description: comp.description,
           timerMinutes: comp.timerMinutes,
           showCorrectAnswersAfterSubmit: comp.showCorrectAnswersAfterSubmit,
+          antiCheatEnabled: Boolean(comp.antiCheatEnabled),
+          aiAntiCheatEnabled: Boolean(comp.aiAntiCheatEnabled),
+          antiCheatMaxViolations: clampMaxViolations(comp.antiCheatMaxViolations),
         },
         questions: questions.map(sanitizeQuestionForParticipant),
       });
@@ -1088,6 +1117,9 @@ export function createCompetitionsRouter(): express.Router {
         description: comp.description,
         timerMinutes: comp.timerMinutes,
         showCorrectAnswersAfterSubmit: comp.showCorrectAnswersAfterSubmit,
+        antiCheatEnabled: Boolean(comp.antiCheatEnabled),
+        aiAntiCheatEnabled: Boolean(comp.aiAntiCheatEnabled),
+        antiCheatMaxViolations: clampMaxViolations(comp.antiCheatMaxViolations),
       },
       questions: questions.map(sanitizeQuestionForParticipant),
     });
@@ -1122,11 +1154,93 @@ export function createCompetitionsRouter(): express.Router {
     res.json({ ok: true, lastSavedAt: now });
   });
 
+  router.post('/attempts/:attemptId/anticheat-violation', requireAuth, (req: AuthedRequest, res) => {
+    const user = req.compUser!;
+    const attemptId = String(req.params.attemptId || '');
+    const db = loadCompetitionsDb();
+    const attempt = db.attempts.find((a) => a.id === attemptId && a.userId === user.id);
+    if (!attempt) {
+      res.status(404).json({ ok: false, error: 'المحاولة غير موجودة.' });
+      return;
+    }
+    const comp = db.competitions.find((c) => c.id === attempt.competitionId);
+    const questions = db.questions
+      .filter((q) => q.competitionId === attempt.competitionId)
+      .sort((a, b) => a.sortOrder - b.sortOrder);
+
+    const now = new Date();
+    const nowIso = now.toISOString();
+    const incomingViolation = req.body?.violation as AntiCheatViolation | undefined;
+    if (incomingViolation && incomingViolation.type) {
+      if (!Array.isArray(attempt.antiCheatViolations)) attempt.antiCheatViolations = [];
+      attempt.antiCheatViolations.push({
+        ...incomingViolation,
+        timestamp: incomingViolation.timestamp || nowIso,
+      });
+    }
+    if (req.body?.draftAnswers && typeof req.body.draftAnswers === 'object' && !Array.isArray(req.body.draftAnswers)) {
+      attempt.draftAnswers = req.body.draftAnswers as Record<string, SubmittedAnswerValue>;
+    }
+
+    const lockNow = Boolean(req.body?.lockAttempt);
+    if (lockNow && !attempt.antiCheatLocked) {
+      attempt.antiCheatLocked = true;
+      attempt.antiCheatLockedAt = nowIso;
+      attempt.antiCheatLockReason =
+        String(req.body?.lockReason || '').trim() ||
+        'تم إغلاق المسابقة تلقائياً بسبب مخالفة نظام منع الغش.';
+    }
+
+    if (lockNow && attempt.status === 'in_progress') {
+      const graded = gradeAttempt(questions, attempt.draftAnswers || {});
+      const startedMs = new Date(attempt.startedAt).getTime();
+      const durationSeconds = Number.isFinite(startedMs)
+        ? Math.max(1, Math.round((now.getTime() - startedMs) / 1000))
+        : null;
+      attempt.score = graded.score;
+      attempt.totalPoints = graded.totalPoints;
+      attempt.percentage = graded.percentage;
+      attempt.exactPercentage = graded.exactPercentage;
+      attempt.stars = graded.stars;
+      attempt.correctCount = graded.correctCount;
+      attempt.wrongCount = graded.wrongCount;
+      attempt.unansweredCount = graded.unansweredCount;
+      attempt.answers = graded.answers;
+      attempt.submittedAt = nowIso;
+      attempt.durationSeconds = durationSeconds;
+      attempt.status = 'completed';
+    }
+
+    const risk = computeAiCheatRiskAssessment(attempt.antiCheatViolations, {
+      durationSeconds: attempt.durationSeconds,
+      questionCount: questions.length,
+      locked: Boolean(attempt.antiCheatLocked),
+    });
+    attempt.aiCheatRiskScore = risk.score;
+    attempt.aiCheatRiskLevel = risk.level;
+    attempt.aiCheatFlags = risk.flags;
+    attempt.lastSavedAt = nowIso;
+    saveCompetitionsDb(db);
+
+    const showAnswers = Boolean(comp?.showCorrectAnswersAfterSubmit);
+    res.json({
+      ok: true,
+      locked: Boolean(attempt.antiCheatLocked),
+      attempt: sanitizeAttemptForParticipant(attempt, showAnswers, user.role === 'admin'),
+      showCorrectAnswersAfterSubmit: showAnswers,
+      violationsCount: (attempt.antiCheatViolations || []).length,
+      aiCheatRiskScore: risk.score,
+    });
+  });
+
   router.post('/attempts/:attemptId/submit', requireAuth, (req: AuthedRequest, res) => {
     const user = req.compUser!;
     const attemptId = String(req.params.attemptId || '');
     const incomingAnswers = (req.body?.answers || {}) as Record<string, SubmittedAnswerValue>;
     const submissionToken = String(req.body?.submissionToken || '').trim();
+    const acMeta = req.body?.antiCheatMeta as
+      | { violations?: AntiCheatViolation[]; locked?: boolean; lockReason?: string }
+      | undefined;
 
     const db = loadCompetitionsDb();
     const attempt = db.attempts.find((a) => a.id === attemptId);
@@ -1163,10 +1277,34 @@ export function createCompetitionsRouter(): express.Router {
 
     const graded = gradeAttempt(questions, mergedAnswers);
     const now = new Date();
+    const nowIso = now.toISOString();
     const startedMs = new Date(attempt.startedAt).getTime();
     const durationSeconds = Number.isFinite(startedMs)
       ? Math.max(1, Math.round((now.getTime() - startedMs) / 1000))
       : null;
+
+    if (acMeta && Array.isArray(acMeta.violations) && acMeta.violations.length > 0) {
+      const existingIds = new Set((attempt.antiCheatViolations || []).map((v) => v.id));
+      const merged = [...(attempt.antiCheatViolations || [])];
+      for (const v of acMeta.violations) {
+        if (v && v.type && !existingIds.has(v.id)) merged.push(v);
+      }
+      attempt.antiCheatViolations = merged;
+    }
+    if (acMeta?.locked) {
+      attempt.antiCheatLocked = true;
+      attempt.antiCheatLockedAt = attempt.antiCheatLockedAt || nowIso;
+      attempt.antiCheatLockReason =
+        acMeta.lockReason ||
+        attempt.antiCheatLockReason ||
+        'تم إغلاق المسابقة تلقائياً بسبب مخالفة نظام منع الغش.';
+    }
+
+    const risk = computeAiCheatRiskAssessment(attempt.antiCheatViolations, {
+      durationSeconds,
+      questionCount: questions.length,
+      locked: Boolean(attempt.antiCheatLocked),
+    });
 
     attempt.draftAnswers = mergedAnswers;
     attempt.score = graded.score;
@@ -1178,10 +1316,13 @@ export function createCompetitionsRouter(): express.Router {
     attempt.wrongCount = graded.wrongCount;
     attempt.unansweredCount = graded.unansweredCount;
     attempt.answers = graded.answers;
-    attempt.submittedAt = now.toISOString();
-    attempt.lastSavedAt = now.toISOString();
+    attempt.submittedAt = nowIso;
+    attempt.lastSavedAt = nowIso;
     attempt.durationSeconds = durationSeconds;
     attempt.status = 'completed';
+    attempt.aiCheatRiskScore = risk.score;
+    attempt.aiCheatRiskLevel = risk.level;
+    attempt.aiCheatFlags = risk.flags;
     if (submissionToken) {
       attempt.submissionToken = submissionToken;
     }
@@ -1502,6 +1643,9 @@ export function createCompetitionsRouter(): express.Router {
       status: 'draft',
       maxAttempts,
       showCorrectAnswersAfterSubmit,
+      antiCheatEnabled: Boolean(req.body?.antiCheatEnabled),
+      aiAntiCheatEnabled: Boolean(req.body?.aiAntiCheatEnabled),
+      antiCheatMaxViolations: clampMaxViolations(req.body?.antiCheatMaxViolations),
       timerMinutes: Number.isFinite(timerMinutes) ? timerMinutes : null,
       publishedAt: null,
       createdAt: now,
@@ -1588,6 +1732,15 @@ export function createCompetitionsRouter(): express.Router {
     }
     if (req.body?.showCorrectAnswersAfterSubmit !== undefined) {
       comp.showCorrectAnswersAfterSubmit = Boolean(req.body.showCorrectAnswersAfterSubmit);
+    }
+    if (req.body?.antiCheatEnabled !== undefined) {
+      comp.antiCheatEnabled = Boolean(req.body.antiCheatEnabled);
+    }
+    if (req.body?.aiAntiCheatEnabled !== undefined) {
+      comp.aiAntiCheatEnabled = Boolean(req.body.aiAntiCheatEnabled);
+    }
+    if (req.body?.antiCheatMaxViolations !== undefined) {
+      comp.antiCheatMaxViolations = clampMaxViolations(req.body.antiCheatMaxViolations);
     }
     if (req.body?.timerMinutes !== undefined) {
       const t = req.body.timerMinutes;
@@ -1834,13 +1987,14 @@ export function createCompetitionsRouter(): express.Router {
       return;
     }
     const type = String(req.body?.type || 'mcq');
-    if (type !== 'mcq' && type !== 'true_false' && type !== 'table_matching') {
-      res.status(400).json({ ok: false, error: 'نوع السؤال غير مدعوم في هذه المرحلة (المتاح: اختيار من متعدد، صح أو خطأ، جدول/توصيل).' });
+    if (type !== 'mcq' && type !== 'true_false' && type !== 'table_matching' && type !== 'text') {
+      res.status(400).json({ ok: false, error: 'نوع السؤال غير مدعوم (المتاح: اختيار من متعدد، صح أو خطأ، جدول/توصيل، إجابة كتابية).' });
       return;
     }
 
     const existingQs = db.questions.filter((q) => q.competitionId === comp.id);
     const now = new Date().toISOString();
+    const imgUrl = req.body?.imageUrl ? String(req.body.imageUrl).trim() : undefined;
     const q: CompetitionQuestion = {
       id: createEntityId('q'),
       competitionId: comp.id,
@@ -1849,7 +2003,14 @@ export function createCompetitionsRouter(): express.Router {
       points: Math.max(0.5, Number(req.body?.points) || 1),
       sortOrder: existingQs.length + 1,
       explanation: req.body?.explanation ? String(req.body.explanation).trim() : undefined,
-      imageUrl: req.body?.imageUrl ? String(req.body.imageUrl).trim() : undefined,
+      imageUrl: imgUrl,
+      ...(imgUrl
+        ? {
+            imageWidthPercent: clampQuestionImageWidth(req.body?.imageWidthPercent),
+            imageMaxHeightPx: clampQuestionImageMaxHeight(req.body?.imageMaxHeightPx),
+            imageFit: normalizeQuestionImageFit(req.body?.imageFit),
+          }
+        : {}),
       createdAt: now,
       updatedAt: now,
     };
@@ -1864,6 +2025,13 @@ export function createCompetitionsRouter(): express.Router {
       q.partialCredit = req.body?.partialCredit !== false;
       q.choices = Array.isArray(req.body?.choices) ? req.body.choices : [];
       q.rows = Array.isArray(req.body?.rows) ? req.body.rows : [];
+    } else if (type === 'text') {
+      q.correctText = String(req.body?.correctText || '').trim();
+      const alt = Array.isArray(req.body?.acceptedAnswers)
+        ? req.body.acceptedAnswers.map((a: unknown) => String(a ?? '').trim()).filter(Boolean)
+        : [];
+      q.acceptedAnswers = alt.length > 0 ? alt : undefined;
+      q.textPlaceholder = req.body?.textPlaceholder ? String(req.body.textPlaceholder).trim() : undefined;
     }
 
     db.questions.push(q);
@@ -1893,11 +2061,28 @@ export function createCompetitionsRouter(): express.Router {
       (a) => a.competitionId === q.competitionId && a.source === 'website' && a.status !== 'in_progress'
     );
 
+    const nextImageUrl =
+      req.body?.imageUrl !== undefined ? String(req.body.imageUrl).trim() || undefined : q.imageUrl;
     const nextPartial: Partial<CompetitionQuestion> = {
       text: req.body?.text !== undefined ? String(req.body.text).trim() : q.text,
       points: req.body?.points !== undefined ? Math.max(0.5, Number(req.body.points) || 1) : q.points,
       explanation: req.body?.explanation !== undefined ? String(req.body.explanation).trim() || undefined : q.explanation,
-      imageUrl: req.body?.imageUrl !== undefined ? String(req.body.imageUrl).trim() || undefined : q.imageUrl,
+      imageUrl: nextImageUrl,
+      imageWidthPercent: nextImageUrl
+        ? req.body?.imageWidthPercent !== undefined
+          ? clampQuestionImageWidth(req.body.imageWidthPercent)
+          : clampQuestionImageWidth(q.imageWidthPercent)
+        : undefined,
+      imageMaxHeightPx: nextImageUrl
+        ? req.body?.imageMaxHeightPx !== undefined
+          ? clampQuestionImageMaxHeight(req.body.imageMaxHeightPx)
+          : clampQuestionImageMaxHeight(q.imageMaxHeightPx)
+        : undefined,
+      imageFit: nextImageUrl
+        ? req.body?.imageFit !== undefined
+          ? normalizeQuestionImageFit(req.body.imageFit)
+          : normalizeQuestionImageFit(q.imageFit)
+        : undefined,
       allowMultiple: req.body?.allowMultiple !== undefined ? Boolean(req.body.allowMultiple) : q.allowMultiple,
       options: req.body?.options !== undefined ? req.body.options : q.options,
       correctOptionIds: req.body?.correctOptionIds !== undefined ? req.body.correctOptionIds : q.correctOptionIds,
@@ -1905,6 +2090,17 @@ export function createCompetitionsRouter(): express.Router {
       choices: req.body?.choices !== undefined ? req.body.choices : q.choices,
       rows: req.body?.rows !== undefined ? req.body.rows : q.rows,
       partialCredit: req.body?.partialCredit !== undefined ? Boolean(req.body.partialCredit) : q.partialCredit,
+      correctText: req.body?.correctText !== undefined ? String(req.body.correctText ?? '').trim() : q.correctText,
+      acceptedAnswers:
+        req.body?.acceptedAnswers !== undefined
+          ? Array.isArray(req.body.acceptedAnswers)
+            ? req.body.acceptedAnswers.map((a: unknown) => String(a ?? '').trim()).filter(Boolean)
+            : []
+          : q.acceptedAnswers,
+      textPlaceholder:
+        req.body?.textPlaceholder !== undefined
+          ? String(req.body.textPlaceholder ?? '').trim() || undefined
+          : q.textPlaceholder,
     };
 
     const answerChanged = hasCorrectAnswerChanged(q, nextPartial);
@@ -2140,6 +2336,33 @@ export function createCompetitionsRouter(): express.Router {
     });
     saveCompetitionsDb(db);
     res.json({ ok: true });
+  });
+
+  admin.post('/attempts/:id/unlock', (req: AuthedRequest, res) => {
+    const db = loadCompetitionsDb();
+    const target = db.attempts.find((a) => a.id === req.params.id);
+    if (!target) {
+      res.status(404).json({ ok: false, error: 'المحاولة غير موجودة.' });
+      return;
+    }
+    target.antiCheatLocked = false;
+    target.antiCheatLockedAt = null;
+    target.antiCheatLockReason = undefined;
+    target.status = 'in_progress';
+    target.submittedAt = null;
+    target.lastSavedAt = new Date().toISOString();
+    appendAuditLog(db, {
+      actorId: req.compUser!.id,
+      actorName: req.compUser!.fullName,
+      actorRole: 'admin',
+      action: 'فك قفل منع الغش',
+      entityType: 'attempt',
+      entityId: target.id,
+      entityTitle: `${target.userFullName} — ${target.competitionTitle}`,
+      details: String(req.body?.reason || 'إعادة فتح المسابقة للمشارك بعد مراجعة المسؤول').trim(),
+    });
+    saveCompetitionsDb(db);
+    res.json({ ok: true, attempt: target });
   });
 
   // ---- USERS & ADMINS ----
@@ -2553,6 +2776,15 @@ export function createCompetitionsRouter(): express.Router {
       const submittedStr = a.submittedAt
         ? new Date(a.submittedAt).toLocaleString('ar-EG', { timeZone: 'Africa/Cairo' })
         : '—';
+      const gradedAnswers = Array.isArray(a.answers)
+        ? a.answers.filter((item) => !item.importedLabel)
+        : [];
+      const totalQuestions =
+        gradedAnswers.length > 0
+          ? gradedAnswers.length
+          : a.correctCount + a.wrongCount > 0
+          ? a.correctCount + a.wrongCount
+          : 0;
       return {
         'الاسم': cleanCsvCell(a.userFullName),
         'رقم التليفون': cleanCsvCell(a.userPhone),
@@ -2562,11 +2794,15 @@ export function createCompetitionsRouter(): express.Router {
         'الدرجة الكلية': a.totalPoints,
         'النسبة المئوية': `${Math.round(exactPct * 100) / 100}%`,
         'النجوم': stars,
+        'إجمالي الأسئلة': totalQuestions,
         'عدد الإجابات الصحيحة': a.correctCount,
         'عدد الإجابات الخاطئة': a.wrongCount,
         'تاريخ ووقت الحل': submittedStr,
         'مدة الحل': formatDurationArabic(a.durationSeconds),
         'مصدر المحاولة': a.source === 'google_forms' ? 'Google Forms' : 'الموقع',
+        'حالة منع الغش': formatAntiCheatStatusArabic(a),
+        'عدد المخالفات': Array.isArray(a.antiCheatViolations) ? a.antiCheatViolations.length : 0,
+        'درجة اشتباه AI %': Number(a.aiCheatRiskScore) || 0,
       };
     });
 
@@ -2594,11 +2830,15 @@ export function createCompetitionsRouter(): express.Router {
       'الدرجة الكلية': '',
       'النسبة المئوية': '',
       'النجوم': '',
+      'إجمالي الأسئلة': '',
       'عدد الإجابات الصحيحة': '',
       'عدد الإجابات الخاطئة': '',
       'تاريخ ووقت الحل': '',
       'مدة الحل': '',
       'مصدر المحاولة': '',
+      'حالة منع الغش': '',
+      'عدد المخالفات': '',
+      'درجة اشتباه AI %': '',
     }]);
 
     // Enable RTL view inside Excel worksheet
@@ -2615,6 +2855,9 @@ export function createCompetitionsRouter(): express.Router {
       { wch: 20 },
       { wch: 20 },
       { wch: 24 },
+      { wch: 14 },
+      { wch: 16 },
+      { wch: 20 },
       { wch: 14 },
       { wch: 16 },
     ];
@@ -3279,6 +3522,13 @@ export function createCompetitionsRouter(): express.Router {
         base.choices = draft.choices || [];
         base.rows = draft.rows || [];
         base.partialCredit = draft.partialCredit !== false;
+      } else if (draft.type === 'text') {
+        base.correctText = String(draft.correctText || '').trim();
+        base.acceptedAnswers =
+          draft.acceptedAnswers && draft.acceptedAnswers.length > 0
+            ? draft.acceptedAnswers
+            : undefined;
+        base.textPlaceholder = draft.textPlaceholder;
       }
       db.questions.push(base);
       savedQuestions.push(base);

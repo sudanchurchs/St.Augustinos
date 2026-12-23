@@ -30,9 +30,9 @@ export const StarRating: React.FC<StarRatingProps> = ({
       data-testid="star-rating"
       data-stars={safeStars}
       aria-label={`التقييم: ${safeStars} من 5 نجوم`}
-      className={`inline-flex items-center gap-1 ${className}`}
+      className={`inline-flex flex-wrap items-center gap-1 max-w-full min-w-0 ${className}`}
     >
-      <span className="inline-flex items-center gap-0.5" dir="ltr">
+      <span className="inline-flex items-center gap-0.5 shrink-0" dir="ltr">
         {[1, 2, 3, 4, 5].map((idx) => {
           const filled = idx <= safeStars;
           return (
@@ -49,7 +49,7 @@ export const StarRating: React.FC<StarRatingProps> = ({
         })}
       </span>
       {showLabel && (
-        <span className="text-xs font-bold text-[#0E2A47] dark:text-[#F2D17B] whitespace-nowrap">
+        <span className="text-[11px] leading-tight font-bold text-[#0E2A47] dark:text-[#F2D17B] break-words">
           {getStarsArabicLabel(safeStars)}
         </span>
       )}

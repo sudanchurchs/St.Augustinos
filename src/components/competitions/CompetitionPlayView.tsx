@@ -10,13 +10,18 @@ import {
   Clock,
   FileQuestion,
   Link2,
+  Lock,
   Play,
   Save,
   Send,
+  ShieldAlert,
+  ShieldCheck,
   Trophy,
   XCircle,
 } from 'lucide-react';
 import type {
+  AntiCheatViolation,
+  AntiCheatViolationType,
   CompetitionAttempt,
   CompetitionUserPublic,
   PublicCompetitionQuestion,
@@ -28,6 +33,7 @@ import {
   ATTEMPT_STATUS_LABELS,
   buildCompetitionShareUrl,
   COMPETITION_PREVIEW_SITE_NAME,
+  computeAttemptSummaryStats,
   copyTextToClipboard,
   formatArabicDateTime,
   formatCompetitionDuration,
@@ -37,7 +43,19 @@ import {
   getEncouragingMessageByStars,
   QUESTION_TYPE_LABELS,
 } from '../../utils/competitionsShared';
+import {
+  createAntiCheatViolation,
+  detectBulkTextInsertion,
+  detectSplitScreenResize,
+  detectSuspiciousAiOverlayInDom,
+  doesViolationCountTowardLock,
+  getAntiCheatPolicy,
+  getBlockedShortcutLabel,
+  isAnyAntiCheatEnabled,
+  type AntiCheatPolicy,
+} from '../../utils/antiCheat';
 import { CompetitionsAuthCard } from './CompetitionsAuthCard';
+import { QuestionImageBlock } from './QuestionImageBlock';
 import { StarRating } from './StarRating';
 
 interface CompetitionPlayViewProps {
@@ -50,7 +68,7 @@ interface CompetitionPlayViewProps {
   onAuthenticated: (user: CompetitionUserPublic) => void;
 }
 
-type Stage = 'loading' | 'intro' | 'playing' | 'result' | 'error';
+type Stage = 'loading' | 'intro' | 'playing' | 'result' | 'locked' | 'error';
 
 function isQuestionAnswered(
   q: PublicCompetitionQuestion,
@@ -67,6 +85,9 @@ function isQuestionAnswered(
     const rows = q.rows || [];
     if (rows.length === 0) return false;
     return rows.every((r) => Boolean(val.rowSelections[r.id]));
+  }
+  if (q.type === 'text' && val.type === 'text') {
+    return String(val.textAnswer || '').trim().length > 0;
   }
   return false;
 }
@@ -101,6 +122,8 @@ export const CompetitionPlayView: React.FC<CompetitionPlayViewProps> = ({
       stars: number;
       submittedAt: string | null;
       startedAt: string;
+      antiCheatLocked?: boolean;
+      antiCheatLockReason?: string;
     }>
   >([]);
 
@@ -120,6 +143,25 @@ export const CompetitionPlayView: React.FC<CompetitionPlayViewProps> = ({
   const [resultAttempt, setResultAttempt] = useState<CompetitionAttempt | null>(null);
   const [showAnswersAfterSubmit, setShowAnswersAfterSubmit] = useState(true);
   const [linkCopied, setLinkCopied] = useState(false);
+
+  // Anti-cheat live state
+  const [activePolicy, setActivePolicy] = useState<AntiCheatPolicy>({
+    antiCheatEnabled: false,
+    aiAntiCheatEnabled: false,
+    maxViolations: 1,
+  });
+  const [violations, setViolations] = useState<AntiCheatViolation[]>([]);
+  const [antiCheatBanner, setAntiCheatBanner] = useState<string>('');
+  const [lockedReason, setLockedReason] = useState<string>('');
+  const violationsRef = useRef<AntiCheatViolation[]>([]);
+  violationsRef.current = violations;
+  const lockingRef = useRef(false);
+  const currentIdxRef = useRef(0);
+  currentIdxRef.current = currentIdx;
+  const quizStartGraceUntilRef = useRef(0);
+  const baselineWidthRef = useRef(0);
+  const lastWrittenInputRef = useRef<Record<string, { len: number; ts: number }>>({});
+  const lastViolationTsRef = useRef<Record<string, number>>({});
 
   const isAdmin = user?.role === 'admin';
 
@@ -243,7 +285,7 @@ export const CompetitionPlayView: React.FC<CompetitionPlayViewProps> = ({
   }, []);
 
   const handleSubmitConfirmed = useCallback(async () => {
-    if (!attemptId || submitting) return;
+    if (!attemptId || submitting || lockingRef.current) return;
     setSubmitting(true);
     setConfirmOpen(false);
     if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current);
@@ -251,8 +293,14 @@ export const CompetitionPlayView: React.FC<CompetitionPlayViewProps> = ({
       const res = await competitionsApi.submitAttempt(
         attemptId,
         latestAnswersRef.current,
-        submissionTokenRef.current
+        submissionTokenRef.current,
+        violationsRef.current.length > 0
+          ? { violations: violationsRef.current, locked: false }
+          : undefined
       );
+      if (typeof document !== 'undefined' && document.fullscreenElement) {
+        document.exitFullscreen?.().catch(() => {});
+      }
       setResultAttempt(res.attempt);
       setShowAnswersAfterSubmit(res.showCorrectAnswersAfterSubmit);
       setStage('result');
@@ -263,6 +311,209 @@ export const CompetitionPlayView: React.FC<CompetitionPlayViewProps> = ({
       setSubmitting(false);
     }
   }, [attemptId, submitting]);
+
+  const recordViolation = useCallback(
+    (type: AntiCheatViolationType, source: 'general' | 'ai', detail?: string) => {
+      if (!attemptId || lockingRef.current) return;
+      if (!isAnyAntiCheatEnabled(activePolicy)) return;
+
+      // Short cooldown per violation type to prevent duplicate blur+visibility storm
+      const now = Date.now();
+      const last = lastViolationTsRef.current[type] || 0;
+      if (now - last < 900) return;
+      lastViolationTsRef.current[type] = now;
+
+      const violation = createAntiCheatViolation({
+        type,
+        source,
+        detail,
+        questionIndex: currentIdxRef.current + 1,
+      });
+      const nextList = [...violationsRef.current, violation];
+      violationsRef.current = nextList;
+      setViolations(nextList);
+
+      const lockEligibleCount = nextList.filter((v) =>
+        doesViolationCountTowardLock(v.type, activePolicy)
+      ).length;
+      const shouldLock =
+        doesViolationCountTowardLock(type, activePolicy) &&
+        lockEligibleCount >= activePolicy.maxViolations;
+
+      if (shouldLock) {
+        lockingRef.current = true;
+        const reason = `تم إغلاق المسابقة تلقائياً بسبب مخالفة نظام منع الغش: ${violation.label}${detail ? ` (${detail})` : ''}.`;
+        setLockedReason(reason);
+        setAntiCheatBanner(reason);
+        if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current);
+        if (typeof document !== 'undefined' && document.fullscreenElement) {
+          document.exitFullscreen?.().catch(() => {});
+        }
+        setStage('locked');
+        competitionsApi
+          .reportAntiCheatViolation(attemptId, {
+            violation,
+            draftAnswers: latestAnswersRef.current,
+            lockAttempt: true,
+            lockReason: reason,
+          })
+          .then((res) => {
+            if (res.attempt) setResultAttempt(res.attempt);
+            if (typeof res.showCorrectAnswersAfterSubmit === 'boolean') {
+              setShowAnswersAfterSubmit(res.showCorrectAnswersAfterSubmit);
+            }
+          })
+          .catch(() => {
+            // Fallback best-effort submit with lock flag
+            competitionsApi
+              .submitAttempt(attemptId, latestAnswersRef.current, submissionTokenRef.current, {
+                violations: nextList,
+                locked: true,
+                lockReason: reason,
+              })
+              .catch(() => {});
+          });
+      } else {
+        const remainingWarnings = Math.max(0, activePolicy.maxViolations - lockEligibleCount);
+        const warningText = doesViolationCountTowardLock(type, activePolicy)
+          ? `تحذير منع الغش: ${violation.label}. تبقى لك (${remainingWarnings}) تحذير قبل إغلاق المسابقة نهائياً!`
+          : `تنبيه الحماية: تم منع ${violation.label}. يُرجى الالتزام بحل المسابقة داخل الصفحة فقط.`;
+        setAntiCheatBanner(warningText);
+        competitionsApi
+          .reportAntiCheatViolation(attemptId, {
+            violation,
+            draftAnswers: latestAnswersRef.current,
+            lockAttempt: false,
+          })
+          .catch(() => {});
+      }
+    },
+    [attemptId, activePolicy]
+  );
+
+  // Live Anti-Cheating & AI/Search Blocking Listeners while playing
+  useEffect(() => {
+    if (stage !== 'playing' || !attemptId || !isAnyAntiCheatEnabled(activePolicy)) return;
+    if (typeof window === 'undefined' || typeof document === 'undefined') return;
+
+    baselineWidthRef.current = window.innerWidth || 0;
+
+    const onVisibilityChange = () => {
+      if (Date.now() < quizStartGraceUntilRef.current) return;
+      if (document.hidden || document.visibilityState === 'hidden') {
+        recordViolation('tab_hidden', 'general', 'تم إخفاء أو تغيير تبويب المتصفح');
+      }
+    };
+
+    const onWindowBlur = () => {
+      if (Date.now() < quizStartGraceUntilRef.current) return;
+      // Ignore brief focus shifts while still inside same document
+      window.setTimeout(() => {
+        if (lockingRef.current || stage !== 'playing') return;
+        if (!document.hasFocus()) {
+          recordViolation('window_blur', activePolicy.aiAntiCheatEnabled ? 'ai' : 'general', 'فقدان التركيز أو فتح نافذة/بحث خارجي');
+        }
+      }, 220);
+    };
+
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      if (lockingRef.current) return;
+      recordViolation('page_leave', 'general', 'محاولة إغلاق أو إعادة تحميل الصفحة');
+      e.preventDefault();
+      e.returnValue = '';
+    };
+
+    const onPageHide = () => {
+      if (lockingRef.current || Date.now() < quizStartGraceUntilRef.current) return;
+      recordViolation('page_leave', 'general', 'مغادرة أو إغلاق صفحة المسابقة');
+    };
+
+    const onCopy = (e: ClipboardEvent) => {
+      e.preventDefault();
+      recordViolation('copy_attempt', 'general', 'محاولة نسخ نص السؤال');
+    };
+    const onCut = (e: ClipboardEvent) => {
+      e.preventDefault();
+      recordViolation('cut_attempt', 'general', 'محاولة قص نص');
+    };
+    const onPaste = (e: ClipboardEvent) => {
+      e.preventDefault();
+      recordViolation('paste_attempt', activePolicy.aiAntiCheatEnabled ? 'ai' : 'general', 'تم حظر اللصق داخل المسابقة');
+    };
+    const onContextMenu = (e: MouseEvent) => {
+      e.preventDefault();
+      recordViolation('context_menu', 'general', 'تم حظر القائمة اليمنى');
+    };
+    const onDragStart = (e: DragEvent) => {
+      e.preventDefault();
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      const blocked = getBlockedShortcutLabel(e, activePolicy);
+      if (blocked) {
+        e.preventDefault();
+        e.stopPropagation();
+        recordViolation('shortcut_blocked', activePolicy.aiAntiCheatEnabled ? 'ai' : 'general', blocked);
+      }
+    };
+    const onResize = () => {
+      if (!activePolicy.aiAntiCheatEnabled || Date.now() < quizStartGraceUntilRef.current) return;
+      if (detectSplitScreenResize(baselineWidthRef.current, window.innerWidth)) {
+        recordViolation(
+          'split_screen_resize',
+          'ai',
+          `عرض الشاشة انخفض من ${baselineWidthRef.current}px إلى ${window.innerWidth}px`
+        );
+      }
+    };
+    const onFullscreenChange = () => {
+      if (Date.now() < quizStartGraceUntilRef.current) return;
+      if (!document.fullscreenElement && activePolicy.antiCheatEnabled && baselineWidthRef.current >= 900) {
+        recordViolation('fullscreen_exit', 'general', 'الخروج من ملء الشاشة');
+      }
+    };
+
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    window.addEventListener('blur', onWindowBlur);
+    window.addEventListener('beforeunload', onBeforeUnload);
+    window.addEventListener('pagehide', onPageHide);
+    document.addEventListener('copy', onCopy, true);
+    document.addEventListener('cut', onCut, true);
+    document.addEventListener('paste', onPaste, true);
+    document.addEventListener('contextmenu', onContextMenu, true);
+    document.addEventListener('dragstart', onDragStart, true);
+    document.addEventListener('keydown', onKeyDown, true);
+    window.addEventListener('resize', onResize);
+    document.addEventListener('fullscreenchange', onFullscreenChange);
+
+    // Periodic DOM scan for injected AI sidebar browser extensions when AI mode is enabled
+    let aiScanTimer: number | null = null;
+    if (activePolicy.aiAntiCheatEnabled) {
+      const scanNow = () => {
+        if (lockingRef.current) return;
+        const found = detectSuspiciousAiOverlayInDom(document);
+        if (found) {
+          recordViolation('ai_extension_detected', 'ai', `تم رصد عنصر مساعد ذكي داخل الصفحة`);
+        }
+      };
+      aiScanTimer = window.setInterval(scanNow, 2500);
+    }
+
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      window.removeEventListener('blur', onWindowBlur);
+      window.removeEventListener('beforeunload', onBeforeUnload);
+      window.removeEventListener('pagehide', onPageHide);
+      document.removeEventListener('copy', onCopy, true);
+      document.removeEventListener('cut', onCut, true);
+      document.removeEventListener('paste', onPaste, true);
+      document.removeEventListener('contextmenu', onContextMenu, true);
+      document.removeEventListener('dragstart', onDragStart, true);
+      document.removeEventListener('keydown', onKeyDown, true);
+      window.removeEventListener('resize', onResize);
+      document.removeEventListener('fullscreenchange', onFullscreenChange);
+      if (aiScanTimer) window.clearInterval(aiScanTimer);
+    };
+  }, [stage, attemptId, activePolicy, recordViolation]);
 
   // Countdown timer if configured
   useEffect(() => {
@@ -285,6 +536,22 @@ export const CompetitionPlayView: React.FC<CompetitionPlayViewProps> = ({
     setError('');
     try {
       const res = await competitionsApi.startAttempt(competition.id);
+      const policy = getAntiCheatPolicy({
+        antiCheatEnabled: res.competition.antiCheatEnabled ?? competition.antiCheatEnabled,
+        aiAntiCheatEnabled: res.competition.aiAntiCheatEnabled ?? competition.aiAntiCheatEnabled,
+        antiCheatMaxViolations:
+          res.competition.antiCheatMaxViolations ?? competition.antiCheatMaxViolations,
+      });
+      setActivePolicy(policy);
+      setViolations([]);
+      violationsRef.current = [];
+      setAntiCheatBanner('');
+      setLockedReason('');
+      lockingRef.current = false;
+      lastViolationTsRef.current = {};
+      lastWrittenInputRef.current = {};
+      quizStartGraceUntilRef.current = Date.now() + 1800;
+
       setAttemptId(res.attempt.id);
       setQuestions(res.questions);
       setAnswers(res.attempt.draftAnswers || {});
@@ -300,6 +567,16 @@ export const CompetitionPlayView: React.FC<CompetitionPlayViewProps> = ({
       } else {
         setRemainingSeconds(null);
       }
+
+      if (isAnyAntiCheatEnabled(policy) && typeof document !== 'undefined') {
+        const el = document.documentElement;
+        if (el.requestFullscreen && !document.fullscreenElement) {
+          el.requestFullscreen().catch(() => {
+            // Gracefully continue if browser blocks fullscreen without user gesture
+          });
+        }
+      }
+
       setStage('playing');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'تعذر بدء المسابقة.');
@@ -367,11 +644,53 @@ export const CompetitionPlayView: React.FC<CompetitionPlayViewProps> = ({
     );
   }
 
+  // ---- STAGE: LOCKED BY ANTI-CHEAT ----
+  if (stage === 'locked') {
+    return (
+      <div
+        data-testid="anticheat-locked-screen"
+        className="max-w-lg mx-auto bg-white dark:bg-slate-900 border-2 border-rose-400 dark:border-rose-800 rounded-2xl p-8 text-center space-y-4 shadow-xl"
+      >
+        <div className="w-16 h-16 rounded-full bg-rose-100 dark:bg-rose-950/60 flex items-center justify-center mx-auto">
+          <Lock className="w-8 h-8 text-rose-600 dark:text-rose-400" aria-hidden="true" />
+        </div>
+        <h2 className="text-xl font-bold text-rose-800 dark:text-rose-200">
+          تم إغلاق المسابقة بسبب مخالفة نظام منع الغش
+        </h2>
+        <p className="text-sm text-slate-700 dark:text-slate-300 leading-relaxed">
+          {lockedReason ||
+            'تم رصد مغادرة الصفحة أو محاولة استخدام أداة خارجية أثناء المسابقة، وتم قفل المحاولة وتسجيلها لدى المسؤول.'}
+        </p>
+        <div className="p-3 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-900 text-xs font-semibold text-rose-700 dark:text-rose-300">
+          لا يمكنك إعادة فتح المسابقة إلا بعد مراجعة مسؤول المسابقات وفك القفل عن حسابك.
+        </div>
+        <div className="flex flex-wrap items-center justify-center gap-3 pt-2">
+          <button
+            type="button"
+            onClick={onBackToHub}
+            className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-[#0E2A47] text-white text-xs font-bold cursor-pointer"
+          >
+            <ArrowRight className="w-4 h-4" aria-hidden="true" />
+            <span>العودة إلى المسابقات</span>
+          </button>
+          <button
+            type="button"
+            onClick={onGoToAccount}
+            className="px-5 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 text-xs font-bold cursor-pointer"
+          >
+            سجل نتائجي
+          </button>
+        </div>
+      </div>
+    );
+  }
+
   // ---- STAGE: RESULT ----
   if (stage === 'result' && resultAttempt) {
-    const stars = resultAttempt.stars ?? 1;
+    const summaryStats = computeAttemptSummaryStats(resultAttempt);
+    const stars = summaryStats.stars;
     const msg = getEncouragingMessageByStars(stars);
-    const exactPct = resultAttempt.exactPercentage;
+    const exactPct = summaryStats.exactPercentage;
     return (
       <div className="max-w-3xl mx-auto space-y-6">
         <div
@@ -410,13 +729,15 @@ export const CompetitionPlayView: React.FC<CompetitionPlayViewProps> = ({
             <div className="rounded-xl bg-white/10 p-3">
               <div className="text-xs text-blue-100">إجابات صحيحة</div>
               <div className="text-xl font-mono font-bold text-emerald-300">
-                {resultAttempt.correctCount}
+                {summaryStats.totalQuestions > 0
+                  ? `${summaryStats.correctCount} / ${summaryStats.totalQuestions}`
+                  : summaryStats.correctCount}
               </div>
             </div>
             <div className="rounded-xl bg-white/10 p-3">
               <div className="text-xs text-blue-100">خاطئة / غير مجابة</div>
               <div className="text-xl font-mono font-bold text-rose-300">
-                {resultAttempt.wrongCount + resultAttempt.unansweredCount}
+                {summaryStats.wrongCount}
               </div>
             </div>
           </div>
@@ -468,6 +789,15 @@ export const CompetitionPlayView: React.FC<CompetitionPlayViewProps> = ({
                       {ans.earnedPoints} / {ans.maxPoints}
                     </span>
                   </div>
+
+                  {!ans.importedLabel && snap.imageUrl && (
+                    <QuestionImageBlock
+                      imageUrl={snap.imageUrl}
+                      imageWidthPercent={snap.imageWidthPercent}
+                      imageMaxHeightPx={snap.imageMaxHeightPx}
+                      imageFit={snap.imageFit}
+                    />
+                  )}
 
                   {/* Imported Google Forms row */}
                   {ans.importedLabel && (
@@ -568,6 +898,34 @@ export const CompetitionPlayView: React.FC<CompetitionPlayViewProps> = ({
                     </div>
                   )}
 
+                  {/* Written / Text Answer review */}
+                  {!ans.importedLabel && snap.type === 'text' && (
+                    <div className="space-y-2 text-xs">
+                      <div
+                        className={`p-3 rounded-xl border font-bold ${
+                          ans.isCorrect
+                            ? 'bg-emerald-50 dark:bg-emerald-950/30 border-emerald-300 dark:border-emerald-800 text-emerald-900 dark:text-emerald-200'
+                            : 'bg-red-50 dark:bg-red-950/30 border-red-300 dark:border-red-800 text-red-900 dark:text-red-200'
+                        }`}
+                      >
+                        إجابتك:{' '}
+                        <span>
+                          {ans.answer?.type === 'text' && ans.answer.textAnswer.trim()
+                            ? ans.answer.textAnswer
+                            : 'لم تُجب'}
+                        </span>
+                      </div>
+                      <div className="p-3 rounded-xl bg-emerald-50/70 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800 text-emerald-900 dark:text-emerald-200 font-bold">
+                        الإجابة الصحيحة: {snap.correctText || '—'}
+                        {snap.acceptedAnswers && snap.acceptedAnswers.length > 0 && (
+                          <div className="text-[11px] font-normal mt-1 text-emerald-800 dark:text-emerald-300">
+                            إجابات أخرى مقبولة: {snap.acceptedAnswers.join(' · ')}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  )}
+
                   {snap.explanation && (
                     <p className="text-xs text-slate-600 dark:text-slate-300 bg-amber-50/70 dark:bg-slate-950 border border-amber-200/70 dark:border-slate-800 rounded-xl p-3">
                       <strong className="text-[#8B6514] dark:text-[#F2D17B]">توضيح: </strong>
@@ -610,8 +968,40 @@ export const CompetitionPlayView: React.FC<CompetitionPlayViewProps> = ({
     const progressPct =
       questions.length > 0 ? Math.round((answeredCount / questions.length) * 100) : 0;
 
+    const antiCheatActive = isAnyAntiCheatEnabled(activePolicy);
     return (
       <div className="max-w-3xl mx-auto space-y-5">
+        {antiCheatActive && (
+          <div
+            data-testid="anticheat-active-badge"
+            className="rounded-xl bg-rose-950/90 text-rose-50 border border-rose-500/60 px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-[11px] font-bold"
+          >
+            <span className="inline-flex items-center gap-1.5">
+              <ShieldAlert className="w-4 h-4 text-amber-300 shrink-0" aria-hidden="true" />
+              <span>
+                {activePolicy.antiCheatEnabled && activePolicy.aiAntiCheatEnabled
+                  ? 'وضع منع الغش العام + الذكي (AI / البحث) مفعّل'
+                  : activePolicy.aiAntiCheatEnabled
+                  ? 'وضع منع الغش الذكي (AI / البحث) مفعّل'
+                  : 'وضع منع الغش العام مفعّل'}
+              </span>
+            </span>
+            <span className="text-rose-200">
+              مغادرة الصفحة أو النسخ أو استخدام أدوات مساعدة سيُغلق المسابقة تلقائياً
+            </span>
+          </div>
+        )}
+
+        {antiCheatBanner && (
+          <div
+            role="alert"
+            data-testid="anticheat-warning-toast"
+            className="rounded-xl bg-rose-100 dark:bg-rose-950/70 border-2 border-rose-400 dark:border-rose-700 px-4 py-3 text-xs font-bold text-rose-800 dark:text-rose-200 flex items-center gap-2"
+          >
+            <AlertTriangle className="w-4 h-4 shrink-0" aria-hidden="true" />
+            <span>{antiCheatBanner}</span>
+          </div>
+        )}
         {/* Progress & Timer Header */}
         <div className="bg-white dark:bg-slate-900 border border-amber-200/80 dark:border-slate-800 rounded-2xl p-4 space-y-3 shadow-xs">
           <div className="flex flex-wrap items-center justify-between gap-2">
@@ -684,7 +1074,11 @@ export const CompetitionPlayView: React.FC<CompetitionPlayViewProps> = ({
         </div>
 
         {/* Active Question Card */}
-        <article className="bg-white dark:bg-slate-900 border border-amber-200/80 dark:border-slate-800 rounded-2xl p-5 sm:p-7 space-y-5 shadow-sm">
+        <article
+          className={`bg-white dark:bg-slate-900 border border-amber-200/80 dark:border-slate-800 rounded-2xl p-5 sm:p-7 space-y-5 shadow-sm ${
+            isAnyAntiCheatEnabled(activePolicy) ? 'select-none' : ''
+          }`}
+        >
           <div className="flex flex-wrap items-center justify-between gap-2">
             <span className="inline-flex items-center gap-1.5 text-xs font-bold text-[#1E3A8A] dark:text-[#F2D17B]">
               <span>السؤال {currentIdx + 1} من {questions.length}</span>
@@ -701,10 +1095,12 @@ export const CompetitionPlayView: React.FC<CompetitionPlayViewProps> = ({
           </h3>
 
           {currentQuestion.imageUrl && (
-            <img
-              src={currentQuestion.imageUrl}
-              alt="صورة توضيحية للسؤال"
-              className="max-h-64 rounded-xl border border-slate-200 dark:border-slate-800 object-contain mx-auto"
+            <QuestionImageBlock
+              imageUrl={currentQuestion.imageUrl}
+              imageWidthPercent={currentQuestion.imageWidthPercent}
+              imageMaxHeightPx={currentQuestion.imageMaxHeightPx}
+              imageFit={currentQuestion.imageFit}
+              allowZoom={!isAnyAntiCheatEnabled(activePolicy)}
             />
           )}
 
@@ -833,6 +1229,57 @@ export const CompetitionPlayView: React.FC<CompetitionPlayViewProps> = ({
                   );
                 })}
               </div>
+            </div>
+          )}
+
+          {/* Written / Text Answer */}
+          {currentQuestion.type === 'text' && (
+            <div className="space-y-2">
+              <label
+                htmlFor={`written-answer-${currentQuestion.id}`}
+                className="block text-xs font-bold text-[#0E2A47] dark:text-slate-200"
+              >
+                اكتب إجابتك هنا:
+              </label>
+              <textarea
+                id={`written-answer-${currentQuestion.id}`}
+                data-testid="play-written-answer-input"
+                rows={3}
+                value={val?.type === 'text' ? val.textAnswer : ''}
+                onChange={(e) => {
+                  const nextText = e.target.value;
+                  if (activePolicy.aiAntiCheatEnabled) {
+                    const now = Date.now();
+                    const prev = lastWrittenInputRef.current[currentQuestion.id] || {
+                      len: 0,
+                      ts: now,
+                    };
+                    const nativeEvent = e.nativeEvent as Event | undefined;
+                    if (nativeEvent && nativeEvent.isTrusted === false) {
+                      recordViolation('synthetic_input', 'ai', 'إدخال آلي غير موثوق داخل خانة الإجابة');
+                    } else if (detectBulkTextInsertion(prev.len, nextText.length, now - prev.ts)) {
+                      recordViolation(
+                        'rapid_paste_burst',
+                        'ai',
+                        `تم إدخال ${nextText.length - prev.len} حرف دفعة واحدة`
+                      );
+                    }
+                    lastWrittenInputRef.current[currentQuestion.id] = { len: nextText.length, ts: now };
+                  }
+                  updateAnswer(currentQuestion.id, {
+                    type: 'text',
+                    textAnswer: nextText,
+                  });
+                }}
+                onPaste={(e) => {
+                  if (isAnyAntiCheatEnabled(activePolicy)) {
+                    e.preventDefault();
+                    recordViolation('paste_attempt', activePolicy.aiAntiCheatEnabled ? 'ai' : 'general', 'تم حظر اللصق في خانة الإجابة الكتابية');
+                  }
+                }}
+                placeholder={currentQuestion.textPlaceholder || 'اكتب الإجابة بوضوح...'}
+                className="w-full px-4 py-3 text-sm sm:text-base bg-[#FCF9F2]/70 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-xl text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-[#1E3A8A] select-text"
+              />
             </div>
           )}
 
@@ -1042,6 +1489,43 @@ export const CompetitionPlayView: React.FC<CompetitionPlayViewProps> = ({
             <li>تأكد من مراجعة جميع الأسئلة قبل الضغط على «تأكيد التسليم».</li>
           </ul>
         </div>
+
+        {(competition.antiCheatEnabled || competition.aiAntiCheatEnabled) && (
+          <div
+            data-testid="intro-anticheat-notice"
+            className="rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-300 dark:border-rose-800 p-4 space-y-1.5 text-xs text-rose-900 dark:text-rose-200 leading-relaxed"
+          >
+            <div className="font-bold flex items-center gap-1.5 text-rose-800 dark:text-rose-300">
+              <ShieldCheck className="w-4 h-4 shrink-0" aria-hidden="true" />
+              <span>نظام حماية ومنع الغش مفعّل لهذه المسابقة:</span>
+            </div>
+            <ul className="list-disc list-inside space-y-1">
+              {competition.antiCheatEnabled && (
+                <li>
+                  <strong>منع الغش العام:</strong> مغادرة الصفحة أو تبديل التبويب أو إغلاق المتصفح سيؤدي إلى إغلاق المسابقة تلقائياً (الحد الأقصى للمخالفات: {competition.antiCheatMaxViolations || 1}). كما تم تعطيل النسخ واللصق والقائمة اليمنى.
+                </li>
+              )}
+              {competition.aiAntiCheatEnabled && (
+                <li>
+                  <strong>منع الغش الذكي (AI / البحث):</strong> يتم رصد وحظر محاولات البحث أو فتح نافذة مقسمة أو اللصق السريع أو إضافات الذكاء الاصطناعي داخل المتصفح وتسجيل درجة الاشتباه لدى المسؤول.
+                </li>
+              )}
+            </ul>
+          </div>
+        )}
+
+        {pastAttempts.some((a) => a.antiCheatLocked) && (
+          <div
+            data-testid="intro-locked-warning"
+            className="rounded-xl bg-rose-100 dark:bg-rose-950/70 border-2 border-rose-400 dark:border-rose-700 p-4 text-xs font-bold text-rose-800 dark:text-rose-200 flex items-start gap-2"
+          >
+            <Lock className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
+            <span>
+              {pastAttempts.find((a) => a.antiCheatLocked)?.antiCheatLockReason ||
+                'تم إغلاق محاولتك في هذه المسابقة بسبب مخالفة نظام منع الغش. يرجى التواصل مع مسؤول المسابقات لفك القفل.'}
+            </span>
+          </div>
+        )}
 
         {error && (
           <div role="alert" className="p-3 rounded-xl bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900 text-xs font-bold text-red-700 dark:text-red-300">

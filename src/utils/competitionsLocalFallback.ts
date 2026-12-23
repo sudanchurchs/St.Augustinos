@@ -1,4 +1,5 @@
 import type {
+  AntiCheatViolation,
   AuditLogEntry,
   AttemptAnswerRecord,
   CompetitionAttempt,
@@ -18,10 +19,15 @@ import type {
 } from '../types/competitions';
 import {
   buildCompetitionSlug,
+  clampQuestionImageMaxHeight,
+  clampQuestionImageWidth,
   computeExactPercentage,
   computeStarRating,
   getCompetitionSlugAliases,
+  isWrittenAnswerCorrect,
+  normalizeQuestionImageFit,
 } from './competitionsShared';
+import { clampMaxViolations, computeAiCheatRiskAssessment } from './antiCheat';
 import {
   extractGoogleFormInBrowser,
   extractImagesInBrowser,
@@ -624,10 +630,19 @@ function sanitizeQuestion(q: CompetitionQuestion): PublicCompetitionQuestion {
     text: q.text,
     points: q.points,
     sortOrder: q.sortOrder,
+    imageUrl: q.imageUrl,
+    ...(q.imageUrl
+      ? {
+          imageWidthPercent: clampQuestionImageWidth(q.imageWidthPercent),
+          imageMaxHeightPx: clampQuestionImageMaxHeight(q.imageMaxHeightPx),
+          imageFit: normalizeQuestionImageFit(q.imageFit),
+        }
+      : {}),
     allowMultiple: q.allowMultiple,
     options: q.options?.map((o) => ({ id: o.id, text: o.text })),
     choices: q.choices?.map((c) => ({ id: c.id, text: c.text })),
     rows: q.rows?.map((r) => ({ id: r.id, prompt: r.prompt })),
+    ...(q.type === 'text' && q.textPlaceholder ? { textPlaceholder: q.textPlaceholder } : {}),
   };
 }
 
@@ -709,6 +724,10 @@ function gradeQuestionLocal(
     }
     return { isCorrect: allCorrect, earnedPoints: allCorrect ? maxPts : 0 };
   }
+  if (q.type === 'text' && ans.type === 'text') {
+    const ok = isWrittenAnswerCorrect(ans.textAnswer, q.correctText, q.acceptedAnswers);
+    return { isCorrect: ok, earnedPoints: ok ? maxPts : 0 };
+  }
   return { isCorrect: false, earnedPoints: 0 };
 }
 
@@ -726,6 +745,9 @@ function validateForPublish(comp: CompetitionPart, qs: CompetitionQuestion[]): P
     }
     if (q.type === 'table_matching' && (!q.rows?.length || !q.choices?.length)) {
       issues.push({ message: `السؤال ${idx + 1} (مطابقة) غير مكتمل.` });
+    }
+    if (q.type === 'text' && !String(q.correctText ?? '').trim()) {
+      issues.push({ message: `السؤال ${idx + 1} (إجابة كتابية) بدون إجابة صحيحة نموذجية.` });
     }
   });
   return issues;
@@ -952,6 +974,8 @@ export async function handleLocalCompetitionsRequest(
           stars: a.stars ?? computeStarRating(a.exactPercentage ?? a.percentage),
           submittedAt: a.submittedAt,
           startedAt: a.startedAt,
+          antiCheatLocked: Boolean(a.antiCheatLocked),
+          antiCheatLockReason: a.antiCheatLockReason,
         })),
       requiresAuth: !u,
     };
@@ -964,6 +988,16 @@ export async function handleLocalCompetitionsRequest(
     const compId = decodeURIComponent(startMatch[1]);
     const comp = db.competitions.find((c) => c.id === compId);
     if (!comp || comp.status !== 'published') fail('هذه المسابقة غير متاحة حالياً.', 404);
+    const lockedAttempt = db.attempts.find(
+      (a) => a.userId === u.id && a.competitionId === comp.id && a.antiCheatLocked
+    );
+    if (lockedAttempt) {
+      fail(
+        lockedAttempt.antiCheatLockReason ||
+          'تم إغلاق هذه المسابقة لحسابك بسبب مخالفة نظام منع الغش. يرجى التواصل مع مسؤول المسابقات لفك القفل.',
+        403
+      );
+    }
     const existing = db.attempts.find(
       (a) => a.userId === u.id && a.competitionId === comp.id && a.status === 'in_progress'
     );
@@ -989,6 +1023,9 @@ export async function handleLocalCompetitionsRequest(
           description: comp.description,
           timerMinutes: comp.timerMinutes,
           showCorrectAnswersAfterSubmit: comp.showCorrectAnswersAfterSubmit,
+          antiCheatEnabled: Boolean(comp.antiCheatEnabled),
+          aiAntiCheatEnabled: Boolean(comp.aiAntiCheatEnabled),
+          antiCheatMaxViolations: clampMaxViolations(comp.antiCheatMaxViolations),
         },
         questions: qs.map(sanitizeQuestion),
       };
@@ -1047,6 +1084,9 @@ export async function handleLocalCompetitionsRequest(
         description: comp.description,
         timerMinutes: comp.timerMinutes,
         showCorrectAnswersAfterSubmit: comp.showCorrectAnswersAfterSubmit,
+        antiCheatEnabled: Boolean(comp.antiCheatEnabled),
+        aiAntiCheatEnabled: Boolean(comp.aiAntiCheatEnabled),
+        antiCheatMaxViolations: clampMaxViolations(comp.antiCheatMaxViolations),
       },
       questions: qs.map(sanitizeQuestion),
     };
@@ -1062,6 +1102,134 @@ export async function handleLocalCompetitionsRequest(
     att.lastSavedAt = new Date().toISOString();
     saveDb(db);
     return { ok: true, lastSavedAt: att.lastSavedAt };
+  }
+
+  const acViolationMatch = pathname.match(/^\/attempts\/([^/]+)\/anticheat-violation$/);
+  if (acViolationMatch && method === 'POST') {
+    const u = getCurrentUser(db);
+    if (!u) fail('يرجى تسجيل الدخول.', 401);
+    const att = db.attempts.find((a) => a.id === decodeURIComponent(acViolationMatch[1]) && a.userId === u.id);
+    if (!att) fail('المحاولة غير موجودة.', 404);
+    const comp = db.competitions.find((c) => c.id === att.competitionId);
+    const now = new Date().toISOString();
+    const incomingViolation = body.violation as AntiCheatViolation | undefined;
+    if (incomingViolation && incomingViolation.type) {
+      if (!Array.isArray(att.antiCheatViolations)) att.antiCheatViolations = [];
+      att.antiCheatViolations.push({
+        ...incomingViolation,
+        timestamp: incomingViolation.timestamp || now,
+      });
+    }
+    if (body.draftAnswers && typeof body.draftAnswers === 'object') {
+      att.draftAnswers = body.draftAnswers as Record<string, SubmittedAnswerValue>;
+    }
+    const qs = db.questions
+      .filter((q) => q.competitionId === att.competitionId)
+      .sort((a, b) => a.sortOrder - b.sortOrder);
+    const lockNow = Boolean(body.lockAttempt);
+    if (lockNow && !att.antiCheatLocked) {
+      att.antiCheatLocked = true;
+      att.antiCheatLockedAt = now;
+      att.antiCheatLockReason =
+        String(body.lockReason || '').trim() ||
+        'تم إغلاق المسابقة تلقائياً بسبب مخالفة نظام منع الغش.';
+    }
+    if (lockNow && att.status === 'in_progress') {
+      const answersMap = att.draftAnswers || {};
+      let score = 0;
+      let totalPoints = 0;
+      let correctCount = 0;
+      let wrongCount = 0;
+      let unansweredCount = 0;
+      const records: AttemptAnswerRecord[] = qs.map((q) => {
+        const val = answersMap[q.id];
+        const hasVal =
+          val &&
+          ((val.type === 'mcq' && val.selectedOptionIds.length > 0) ||
+            (val.type === 'true_false' && typeof val.selectedBoolean === 'boolean') ||
+            (val.type === 'table_matching' && Object.keys(val.rowSelections || {}).length > 0) ||
+            (val.type === 'text' && String(val.textAnswer || '').trim().length > 0));
+        const { isCorrect, earnedPoints } = gradeQuestionLocal(q, val);
+        const maxPoints = Number(q.points) || 0;
+        const isPartiallyCorrect = !isCorrect && earnedPoints > 0 && earnedPoints < maxPoints;
+        score += earnedPoints;
+        totalPoints += maxPoints;
+        if (!hasVal) {
+          unansweredCount++;
+          wrongCount++;
+        } else if (isCorrect) {
+          correctCount++;
+        } else {
+          wrongCount++;
+        }
+        return {
+          questionId: q.id,
+          answer: val || null,
+          earnedPoints,
+          maxPoints,
+          isCorrect,
+          ...(isPartiallyCorrect ? { isPartiallyCorrect: true } : {}),
+          snapshot: {
+            questionId: q.id,
+            type: q.type,
+            text: q.text,
+            points: maxPoints,
+            sortOrder: q.sortOrder,
+            explanation: q.explanation,
+            imageUrl: q.imageUrl,
+            imageWidthPercent: q.imageUrl ? q.imageWidthPercent : undefined,
+            imageMaxHeightPx: q.imageUrl ? q.imageMaxHeightPx : undefined,
+            imageFit: q.imageUrl ? q.imageFit : undefined,
+            allowMultiple: q.allowMultiple,
+            options: q.options,
+            correctOptionIds: q.correctOptionIds,
+            correctBoolean: q.correctBoolean,
+            choices: q.choices,
+            rows: q.rows,
+            partialCredit: q.partialCredit,
+            correctText: q.correctText,
+            acceptedAnswers: q.acceptedAnswers,
+            textPlaceholder: q.textPlaceholder,
+          },
+        };
+      });
+      score = Math.round(score * 100) / 100;
+      totalPoints = Math.round(totalPoints * 100) / 100;
+      const exactPercentage = computeExactPercentage(score, totalPoints);
+      att.score = score;
+      att.totalPoints = totalPoints;
+      att.exactPercentage = exactPercentage;
+      att.percentage = Math.round(exactPercentage);
+      att.stars = computeStarRating(exactPercentage);
+      att.correctCount = correctCount;
+      att.wrongCount = wrongCount;
+      att.unansweredCount = unansweredCount;
+      att.answers = records;
+      att.submittedAt = now;
+      att.durationSeconds = Math.max(
+        1,
+        Math.round((new Date(now).getTime() - new Date(att.startedAt).getTime()) / 1000)
+      );
+      att.status = 'completed';
+    }
+    const risk = computeAiCheatRiskAssessment(att.antiCheatViolations, {
+      durationSeconds: att.durationSeconds,
+      questionCount: qs.length,
+      locked: Boolean(att.antiCheatLocked),
+    });
+    att.aiCheatRiskScore = risk.score;
+    att.aiCheatRiskLevel = risk.level;
+    att.aiCheatFlags = risk.flags;
+    att.lastSavedAt = now;
+    await saveDbAndFlush(db);
+    return {
+      ok: true,
+      locked: Boolean(att.antiCheatLocked),
+      attempt: att,
+      showCorrectAnswersAfterSubmit: comp?.showCorrectAnswersAfterSubmit !== false,
+      violationsCount: (att.antiCheatViolations || []).length,
+      aiCheatRiskScore: risk.score,
+    };
   }
 
   const submitMatch = pathname.match(/^\/attempts\/([^/]+)\/submit$/);
@@ -1094,15 +1262,21 @@ export async function handleLocalCompetitionsRequest(
         val &&
         ((val.type === 'mcq' && val.selectedOptionIds.length > 0) ||
           (val.type === 'true_false' && typeof val.selectedBoolean === 'boolean') ||
-          (val.type === 'table_matching' && Object.keys(val.rowSelections || {}).length > 0));
+          (val.type === 'table_matching' && Object.keys(val.rowSelections || {}).length > 0) ||
+          (val.type === 'text' && String(val.textAnswer || '').trim().length > 0));
       const { isCorrect, earnedPoints } = gradeQuestionLocal(q, val);
       const maxPoints = Number(q.points) || 0;
       const isPartiallyCorrect = !isCorrect && earnedPoints > 0 && earnedPoints < maxPoints;
       score += earnedPoints;
       totalPoints += maxPoints;
-      if (!hasVal) unansweredCount++;
-      else if (isCorrect) correctCount++;
-      else wrongCount++;
+      if (!hasVal) {
+        unansweredCount++;
+        wrongCount++;
+      } else if (isCorrect) {
+        correctCount++;
+      } else {
+        wrongCount++;
+      }
       return {
         questionId: q.id,
         answer: val || null,
@@ -1117,6 +1291,10 @@ export async function handleLocalCompetitionsRequest(
           points: maxPoints,
           sortOrder: q.sortOrder,
           explanation: q.explanation,
+          imageUrl: q.imageUrl,
+          imageWidthPercent: q.imageUrl ? q.imageWidthPercent : undefined,
+          imageMaxHeightPx: q.imageUrl ? q.imageMaxHeightPx : undefined,
+          imageFit: q.imageUrl ? q.imageFit : undefined,
           allowMultiple: q.allowMultiple,
           options: q.options,
           correctOptionIds: q.correctOptionIds,
@@ -1124,10 +1302,32 @@ export async function handleLocalCompetitionsRequest(
           choices: q.choices,
           rows: q.rows,
           partialCredit: q.partialCredit,
+          correctText: q.correctText,
+          acceptedAnswers: q.acceptedAnswers,
+          textPlaceholder: q.textPlaceholder,
         },
       };
     });
     const now = new Date().toISOString();
+    const acMeta = body.antiCheatMeta as
+      | { violations?: AntiCheatViolation[]; locked?: boolean; lockReason?: string }
+      | undefined;
+    if (acMeta?.violations && Array.isArray(acMeta.violations) && acMeta.violations.length > 0) {
+      const existingIds = new Set((att.antiCheatViolations || []).map((v) => v.id));
+      const merged = [...(att.antiCheatViolations || [])];
+      for (const v of acMeta.violations) {
+        if (v && (!v.id || !existingIds.has(v.id))) merged.push(v);
+      }
+      att.antiCheatViolations = merged;
+    }
+    if (acMeta?.locked) {
+      att.antiCheatLocked = true;
+      att.antiCheatLockedAt = att.antiCheatLockedAt || now;
+      att.antiCheatLockReason =
+        acMeta.lockReason ||
+        att.antiCheatLockReason ||
+        'تم إغلاق المسابقة تلقائياً بسبب مخالفة نظام منع الغش.';
+    }
     score = Math.round(score * 100) / 100;
     totalPoints = Math.round(totalPoints * 100) / 100;
     const exactPercentage = computeExactPercentage(score, totalPoints);
@@ -1147,6 +1347,14 @@ export async function handleLocalCompetitionsRequest(
       Math.round((new Date(now).getTime() - new Date(att.startedAt).getTime()) / 1000)
     );
     att.status = 'completed';
+    const risk = computeAiCheatRiskAssessment(att.antiCheatViolations, {
+      durationSeconds: att.durationSeconds,
+      questionCount: qs.length,
+      locked: Boolean(att.antiCheatLocked),
+    });
+    att.aiCheatRiskScore = risk.score;
+    att.aiCheatRiskLevel = risk.level;
+    att.aiCheatFlags = risk.flags;
     await saveDbAndFlush(db);
     return {
       ok: true,
@@ -1332,6 +1540,9 @@ export async function handleLocalCompetitionsRequest(
         maxAttempts: Math.max(1, Math.round(Number(body.maxAttempts) || 1)),
         showCorrectAnswersAfterSubmit: body.showCorrectAnswersAfterSubmit !== false,
         timerMinutes: body.timerMinutes ? Math.max(1, Math.round(Number(body.timerMinutes))) : null,
+        antiCheatEnabled: Boolean(body.antiCheatEnabled),
+        aiAntiCheatEnabled: Boolean(body.aiAntiCheatEnabled),
+        antiCheatMaxViolations: clampMaxViolations(body.antiCheatMaxViolations),
         publishedAt: null,
         createdAt: now,
         updatedAt: now,
@@ -1448,6 +1659,15 @@ export async function handleLocalCompetitionsRequest(
       if (body.timerMinutes !== undefined) {
         comp.timerMinutes = body.timerMinutes ? Math.max(1, Math.round(Number(body.timerMinutes))) : null;
       }
+      if (body.antiCheatEnabled !== undefined) {
+        comp.antiCheatEnabled = Boolean(body.antiCheatEnabled);
+      }
+      if (body.aiAntiCheatEnabled !== undefined) {
+        comp.aiAntiCheatEnabled = Boolean(body.aiAntiCheatEnabled);
+      }
+      if (body.antiCheatMaxViolations !== undefined) {
+        comp.antiCheatMaxViolations = clampMaxViolations(body.antiCheatMaxViolations);
+      }
       comp.updatedAt = new Date().toISOString();
       await saveDbAndFlush(db);
       return { ok: true, competition: comp };
@@ -1559,6 +1779,33 @@ export async function handleLocalCompetitionsRequest(
       });
       await saveDbAndFlush(db);
       return { ok: true };
+    }
+
+    const attUnlockMatch = pathname.match(/^\/admin\/attempts\/([^/]+)\/unlock$/);
+    if (attUnlockMatch && method === 'POST') {
+      const id = decodeURIComponent(attUnlockMatch[1]);
+      const target = db.attempts.find((a) => a.id === id);
+      if (!target) fail('المحاولة غير موجودة.', 404);
+      target.antiCheatLocked = false;
+      target.antiCheatLockedAt = null;
+      target.antiCheatLockReason = undefined;
+      target.status = 'in_progress';
+      target.submittedAt = null;
+      target.lastSavedAt = new Date().toISOString();
+      db.auditLogs.unshift({
+        id: makeId('log'),
+        action: 'فك قفل منع الغش',
+        entityType: 'attempt',
+        entityId: id,
+        entityTitle: `${target.userFullName} — ${target.competitionTitle}`,
+        actorId: adminUser.id,
+        actorName: adminUser.fullName,
+        actorRole: adminUser.role,
+        details: String(body.reason || 'إعادة فتح المسابقة للمشارك بعد مراجعة المسؤول'),
+        createdAt: new Date().toISOString(),
+      });
+      await saveDbAndFlush(db);
+      return { ok: true, attempt: target };
     }
     if (pathname === '/admin/users' && method === 'GET') {
       const q = (params.get('search') || '').trim().toLowerCase();
@@ -1828,6 +2075,9 @@ export async function handleLocalCompetitionsRequest(
           choices: draft.choices,
           rows: draft.rows,
           partialCredit: draft.partialCredit,
+          correctText: draft.correctText,
+          acceptedAnswers: draft.acceptedAnswers,
+          textPlaceholder: draft.textPlaceholder,
           createdAt: now,
           updatedAt: now,
         };
@@ -1893,6 +2143,32 @@ export async function handleLocalCompetitionsRequest(
         const rawType = String(row.type || row['النوع'] || 'mcq').trim().toLowerCase();
         const points = Math.max(0.5, Number(row.points || row['الدرجة'] || 1) || 1);
         const explanation = String(row.explanation || row['الشرح'] || '').trim() || undefined;
+        if (rawType.includes('كتاب') || rawType.includes('مقالي') || rawType.includes('نص') || rawType === 'text' || rawType === 'short_text') {
+          const parts = String(row.correct || row.answer || row['الإجابة'] || row['الإجابة الصحيحة'] || '')
+            .split(/[|؛]/)
+            .map((s) => s.trim())
+            .filter(Boolean);
+          if (parts.length === 0) {
+            skippedCount++;
+            issues.push(`سطر ${idx + 1}: السؤال الكتابي بدون إجابة صحيحة.`);
+            return;
+          }
+          db.questions.push({
+            id: makeId('q'),
+            competitionId: targetComp.id,
+            type: 'text',
+            text,
+            points,
+            sortOrder: startOrder + successCount + 1,
+            correctText: parts[0],
+            acceptedAnswers: parts.slice(1).length > 0 ? parts.slice(1) : undefined,
+            explanation,
+            createdAt: now,
+            updatedAt: now,
+          });
+          successCount++;
+          return;
+        }
         if (rawType.includes('true') || rawType.includes('false') || rawType.includes('صح') || rawType.includes('خط')) {
           const ansRaw = String(row.correct || row.answer || row['الإجابة'] || '').trim().toLowerCase();
           const correctBoolean = /^(true|1|yes|صح|صحيح|صواب|نعم)$/i.test(ansRaw);

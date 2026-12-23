@@ -1,5 +1,6 @@
 import type {
   AttemptStatus,
+  CompetitionAttempt,
   CompetitionStatus,
   SupportTicketStatus,
   SupportTicketType,
@@ -39,6 +40,143 @@ export function computeStarRating(exactPercentage: number): 1 | 2 | 3 | 4 | 5 {
 
 export function getStarsFromScore(score: number, totalPoints: number): 1 | 2 | 3 | 4 | 5 {
   return computeStarRating(computeExactPercentage(score, totalPoints));
+}
+
+export interface AttemptSummaryStats {
+  totalQuestions: number;
+  correctCount: number;
+  wrongCount: number; // total not-correct questions (wrongAnswered + unansweredCount)
+  wrongAnsweredCount: number; // explicitly answered wrong or partial
+  unansweredCount: number;
+  partialCount: number;
+  hasDetailedBreakdown: boolean;
+  exactPercentage: number;
+  stars: 1 | 2 | 3 | 4 | 5;
+}
+
+function hasSubmittedAnswerValue(val: CompetitionAttempt['answers'][number]['answer']): boolean {
+  if (!val) return false;
+  if (val.type === 'mcq') return val.selectedOptionIds.length > 0;
+  if (val.type === 'true_false') return typeof val.selectedBoolean === 'boolean';
+  if (val.type === 'table_matching') return Object.keys(val.rowSelections || {}).length > 0;
+  if (val.type === 'text') return String(val.textAnswer || '').trim().length > 0;
+  return false;
+}
+
+/**
+ * Normalizes a written Arabic/Latin answer for tolerant auto-grading:
+ * removes bidi controls, tashkeel/diacritics, tatweel, and punctuation; unifies Alef/Ta-Marbuta/Alif-Maksura;
+ * converts Arabic/Persian digits to ASCII; collapses spaces and lowercases.
+ */
+export function normalizeWrittenAnswerForCompare(raw: string): string {
+  return normalizeSlugDigits(String(raw ?? ''))
+    .replace(/[\u200B-\u200F\u202A-\u202E\u2066-\u2069]/g, '')
+    .replace(/\u00A0/g, ' ')
+    .replace(/[\u064B-\u065F\u0670\u0640]/g, '')
+    .replace(/[أإآٱ]/g, 'ا')
+    .replace(/ة/g, 'ه')
+    .replace(/ى/g, 'ي')
+    .replace(/[.,!?؟،؛:"'()[\]{}«»\-—–_/\\|+*=]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
+}
+
+/**
+ * Returns true if the participant's written answer matches the primary correctText
+ * or any entry in acceptedAnswers after normalization.
+ */
+export function isWrittenAnswerCorrect(
+  userText: string | null | undefined,
+  correctText: string | null | undefined,
+  acceptedAnswers?: string[] | null
+): boolean {
+  const got = normalizeWrittenAnswerForCompare(String(userText ?? ''));
+  if (!got) return false;
+  const candidates = [String(correctText ?? ''), ...(Array.isArray(acceptedAnswers) ? acceptedAnswers : [])]
+    .map((c) => normalizeWrittenAnswerForCompare(c))
+    .filter(Boolean);
+  if (candidates.length === 0) return false;
+  return candidates.includes(got);
+}
+
+/**
+ * Single source of truth for participant attempt question counts (correct / wrong / unanswered / total),
+ * exact percentage, and 1..5 star rating. Handles both live graded attempts and legacy imported rows.
+ */
+export function computeAttemptSummaryStats(
+  attempt: Partial<CompetitionAttempt>
+): AttemptSummaryStats {
+  const answers = Array.isArray(attempt.answers) ? attempt.answers : [];
+  const gradedAnswers = answers.filter((a) => !a.importedLabel);
+  const hasDetailedBreakdown = gradedAnswers.length > 0;
+
+  let totalQuestions = 0;
+  let correctCount = 0;
+  let wrongAnsweredCount = 0;
+  let unansweredCount = 0;
+  let partialCount = 0;
+
+  if (hasDetailedBreakdown) {
+    totalQuestions = gradedAnswers.length;
+    for (const ans of gradedAnswers) {
+      const answered = hasSubmittedAnswerValue(ans.answer);
+      if (!answered) {
+        unansweredCount += 1;
+      } else if (ans.isCorrect) {
+        correctCount += 1;
+      } else {
+        wrongAnsweredCount += 1;
+        if (ans.isPartiallyCorrect || (ans.earnedPoints > 0 && ans.earnedPoints < ans.maxPoints)) {
+          partialCount += 1;
+        }
+      }
+    }
+  } else {
+    const rawCorrect = Math.max(0, Math.round(Number(attempt.correctCount) || 0));
+    const rawWrong = Math.max(0, Math.round(Number(attempt.wrongCount) || 0));
+    const rawUnanswered = Math.max(0, Math.round(Number(attempt.unansweredCount) || 0));
+    correctCount = rawCorrect;
+    unansweredCount = rawUnanswered;
+    // Express server sets wrongCount including unanswered; local fallback sets wrongCount excluding unanswered.
+    // Reconcile both cleanly:
+    if (answers.length > 0 && rawCorrect + rawWrong === answers.length && rawWrong >= rawUnanswered) {
+      wrongAnsweredCount = rawWrong - rawUnanswered;
+      totalQuestions = answers.length;
+    } else if (rawCorrect + rawWrong + rawUnanswered > 0) {
+      wrongAnsweredCount = rawWrong;
+      totalQuestions = rawCorrect + rawWrong + rawUnanswered;
+    }
+  }
+
+  const wrongCount = Math.max(0, totalQuestions - correctCount);
+
+  let exactPercentage: number;
+  const totalPoints = Number(attempt.totalPoints);
+  const score = Number(attempt.score);
+  if (Number.isFinite(totalPoints) && totalPoints > 0 && Number.isFinite(score)) {
+    exactPercentage = computeExactPercentage(score, totalPoints);
+  } else if (typeof attempt.exactPercentage === 'number' && Number.isFinite(attempt.exactPercentage)) {
+    exactPercentage = Math.max(0, Math.min(100, attempt.exactPercentage));
+  } else if (totalQuestions > 0) {
+    exactPercentage = computeExactPercentage(correctCount, totalQuestions);
+  } else {
+    exactPercentage = Math.max(0, Math.min(100, Number(attempt.percentage) || 0));
+  }
+
+  const stars = computeStarRating(exactPercentage);
+
+  return {
+    totalQuestions,
+    correctCount,
+    wrongCount,
+    wrongAnsweredCount,
+    unansweredCount,
+    partialCount,
+    hasDetailedBreakdown,
+    exactPercentage,
+    stars,
+  };
 }
 
 export function getStarsArabicLabel(stars: number): string {
@@ -145,10 +283,11 @@ export const SUPPORT_STATUS_LABELS: Record<SupportTicketStatus, string> = {
   resolved: 'تم الحل',
 };
 
-export const QUESTION_TYPE_LABELS: Record<'mcq' | 'true_false' | 'table_matching', string> = {
+export const QUESTION_TYPE_LABELS: Record<'mcq' | 'true_false' | 'table_matching' | 'text', string> = {
   mcq: 'اختيار من متعدد',
   true_false: 'صح أو خطأ',
   table_matching: 'جدول / توصيل',
+  text: 'إجابة كتابية',
 };
 
 export function formatPointsArabic(pts: number): string {
@@ -664,4 +803,33 @@ export function validateCountryPhone(
     digits,
   };
 }
+
+export const DEFAULT_QUESTION_IMAGE_WIDTH_PERCENT = 70;
+export const DEFAULT_QUESTION_IMAGE_MAX_HEIGHT_PX = 360;
+
+export function clampQuestionImageWidth(raw: unknown): number {
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return DEFAULT_QUESTION_IMAGE_WIDTH_PERCENT;
+  return Math.max(20, Math.min(100, Math.round(n)));
+}
+
+export function clampQuestionImageMaxHeight(raw: unknown): number {
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return DEFAULT_QUESTION_IMAGE_MAX_HEIGHT_PX;
+  return Math.max(120, Math.min(900, Math.round(n)));
+}
+
+export function normalizeQuestionImageFit(raw: unknown): 'contain' | 'cover' {
+  return raw === 'cover' ? 'cover' : 'contain';
+}
+
+export function isSafeQuestionImageUrl(url: string | null | undefined): boolean {
+  const clean = String(url ?? '').trim();
+  if (!clean) return false;
+  if (/^data:image\/(?:png|jpe?g|webp|gif);base64,/i.test(clean)) return true;
+  if (/^https?:\/\//i.test(clean)) return true;
+  if (clean.startsWith('/') && !clean.startsWith('//')) return true;
+  return false;
+}
+
 

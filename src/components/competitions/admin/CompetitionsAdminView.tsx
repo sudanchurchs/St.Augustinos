@@ -4,6 +4,7 @@ import {
   BarChart3,
   BookOpen,
   Check,
+  Eye,
   FileSpreadsheet,
   LayoutDashboard,
   Link2,
@@ -12,18 +13,25 @@ import {
   Star,
   Users,
 } from 'lucide-react';
-import type { CompetitionUserPublic } from '../../../types/competitions';
+import type { CompetitionAttempt, CompetitionUserPublic } from '../../../types/competitions';
 import {
   competitionsApi,
   type AdminCompetitionItem,
   type AdminSeriesItem,
 } from '../../../utils/competitionsApi';
-import { buildIsolatedPortalUrl, copyTextToClipboard } from '../../../utils/competitionsShared';
+import {
+  buildIsolatedPortalUrl,
+  computeAttemptSummaryStats,
+  copyTextToClipboard,
+  formatPercentDisplay,
+} from '../../../utils/competitionsShared';
+import { StarRating } from '../StarRating';
 import { AdminArchiveExportTab } from './AdminArchiveExportTab';
 import { AdminImportTab } from './AdminImportTab';
 import { AdminQuestionsEditor } from './AdminQuestionsEditor';
 import { AdminSeriesPartsTab } from './AdminSeriesPartsTab';
 import { AdminUsersSupportTab } from './AdminUsersSupportTab';
+import { AttemptPreviewModal } from './AttemptPreviewModal';
 
 interface CompetitionsAdminViewProps {
   currentUser: CompetitionUserPublic;
@@ -67,6 +75,8 @@ export const CompetitionsAdminView: React.FC<CompetitionsAdminViewProps> = ({
   } | null>(null);
   const [loading, setLoading] = useState(true);
   const [portalLinkCopied, setPortalLinkCopied] = useState(false);
+  const [recentAttempts, setRecentAttempts] = useState<CompetitionAttempt[]>([]);
+  const [previewAttempt, setPreviewAttempt] = useState<CompetitionAttempt | null>(null);
 
   const handleCopyPortalLink = async () => {
     const ok = await copyTextToClipboard(buildIsolatedPortalUrl());
@@ -79,14 +89,25 @@ export const CompetitionsAdminView: React.FC<CompetitionsAdminViewProps> = ({
   const reloadAll = useCallback(async (silent = false) => {
     if (!silent) setLoading(true);
     try {
-      const [ov, sr, cp] = await Promise.all([
+      const [ov, sr, cp, att] = await Promise.all([
         competitionsApi.adminOverview(),
         competitionsApi.adminListSeries(),
         competitionsApi.adminListCompetitions(),
+        competitionsApi.adminListAttempts({ sort: 'newest' }).catch(() => ({ attempts: [] as CompetitionAttempt[] })),
       ]);
       setOverview(ov.stats);
       setSeriesList(sr.series);
       setCompetitionsList(cp.competitions);
+      setRecentAttempts(
+        (att.attempts || [])
+          .filter((a) => a.status !== 'in_progress')
+          .sort(
+            (a, b) =>
+              new Date(b.submittedAt || b.startedAt).getTime() -
+              new Date(a.submittedAt || a.startedAt).getTime()
+          )
+          .slice(0, 12)
+      );
     } catch {
       // handled per tab
     } finally {
@@ -307,6 +328,123 @@ export const CompetitionsAdminView: React.FC<CompetitionsAdminViewProps> = ({
               </button>
             </div>
           </div>
+
+          {/* Recent Results Table */}
+          <section className="bg-white dark:bg-slate-900 border border-amber-200/80 dark:border-slate-800 rounded-2xl overflow-hidden shadow-sm">
+            <div className="px-5 py-3.5 border-b border-amber-200/70 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h2 className="text-sm font-bold text-[#0E2A47] dark:text-slate-100">
+                  آخر المشاركات والنتائج
+                </h2>
+                <p className="text-[11px] text-slate-500">
+                  نتائج المتسابقين (صح / إجمالي، عدد الأخطاء، النسبة المئوية، والنجوم) مع معاينة الإجابات
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setActiveTab('archive')}
+                className="px-3 py-1.5 rounded-lg bg-[#FCF9F2] dark:bg-slate-800 border border-amber-200 dark:border-slate-700 text-xs font-bold text-[#0E2A47] dark:text-amber-200 cursor-pointer"
+              >
+                عرض الأرشيف الكامل والتصدير
+              </button>
+            </div>
+
+            {recentAttempts.length === 0 ? (
+              <div className="p-8 text-center text-xs font-semibold text-slate-500">
+                لا توجد محاولات مكتملة بعد. ستظهر هنا نتائج كل متسابق فور تسليم المسابقة.
+              </div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-xs text-start border-collapse">
+                  <thead className="bg-[#FCF9F2] dark:bg-slate-950 text-[#0E2A47] dark:text-amber-100">
+                    <tr>
+                      <th className="p-3 text-start font-bold whitespace-nowrap">المشارك</th>
+                      <th className="p-3 text-start font-bold whitespace-nowrap">المسابقة</th>
+                      <th className="p-3 text-start font-bold whitespace-nowrap">النتيجة (صح / إجمالي)</th>
+                      <th className="p-3 text-start font-bold whitespace-nowrap">الأخطاء</th>
+                      <th className="p-3 text-start font-bold whitespace-nowrap">النسبة</th>
+                      <th className="p-3 text-start font-bold whitespace-nowrap">النجوم</th>
+                      <th className="p-3 text-center font-bold whitespace-nowrap">معاينة</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
+                    {recentAttempts.map((a) => {
+                      const stats = computeAttemptSummaryStats(a);
+                      return (
+                        <tr
+                          key={a.id}
+                          data-testid={`overview-attempt-row-${a.id}`}
+                          className="hover:bg-amber-50/40 dark:hover:bg-slate-800/40"
+                        >
+                          <td className="p-3 font-bold whitespace-nowrap">
+                            <div>{a.userFullName}</div>
+                            {a.antiCheatLocked && (
+                              <span className="inline-block mt-0.5 px-1.5 py-0.5 rounded bg-rose-100 dark:bg-rose-950/60 text-rose-800 dark:text-rose-200 text-[10px] font-bold">
+                                مغلقة: منع الغش
+                              </span>
+                            )}
+                            {!a.antiCheatLocked && (a.aiCheatRiskScore || 0) >= 25 && (
+                              <span className="inline-block mt-0.5 px-1.5 py-0.5 rounded bg-purple-100 dark:bg-purple-950/60 text-purple-800 dark:text-purple-200 text-[10px] font-bold font-mono">
+                                اشتباه AI {a.aiCheatRiskScore}%
+                              </span>
+                            )}
+                          </td>
+                          <td className="p-3 whitespace-nowrap">
+                            <div className="font-semibold">{a.competitionTitle}</div>
+                            <div className="text-[10px] text-slate-500">{a.seriesTitle}</div>
+                          </td>
+                          <td className="p-3 whitespace-nowrap">
+                            {stats.totalQuestions > 0 ? (
+                              <span className="inline-flex items-center px-2 py-0.5 rounded-md bg-emerald-50 dark:bg-emerald-950/50 border border-emerald-200 dark:border-emerald-800 font-mono font-bold text-emerald-800 dark:text-emerald-200">
+                                {stats.correctCount} / {stats.totalQuestions} صح
+                              </span>
+                            ) : (
+                              <span className="font-mono font-bold">
+                                {a.score} / {a.totalPoints}
+                              </span>
+                            )}
+                          </td>
+                          <td className="p-3 whitespace-nowrap">
+                            {stats.totalQuestions > 0 ? (
+                              <span
+                                className={`inline-flex items-center px-2 py-0.5 rounded-md font-mono font-bold border ${
+                                  stats.wrongCount > 0
+                                    ? 'bg-rose-50 dark:bg-rose-950/50 border-rose-200 dark:border-rose-800 text-rose-700 dark:text-rose-200'
+                                    : 'bg-emerald-50 dark:bg-emerald-950/50 border-emerald-200 dark:border-emerald-800 text-emerald-700 dark:text-emerald-200'
+                                }`}
+                              >
+                                {stats.wrongCount} غلط
+                              </span>
+                            ) : (
+                              <span className="text-slate-400">—</span>
+                            )}
+                          </td>
+                          <td className="p-3 font-mono font-bold whitespace-nowrap text-[#0E2A47] dark:text-amber-100">
+                            {formatPercentDisplay(stats.exactPercentage, a.percentage)}
+                          </td>
+                          <td className="p-3 whitespace-nowrap">
+                            <StarRating stars={stats.stars} size="xs" />
+                          </td>
+                          <td className="p-3 whitespace-nowrap text-center">
+                            <button
+                              type="button"
+                              data-testid={`overview-preview-btn-${a.id}`}
+                              onClick={() => setPreviewAttempt(a)}
+                              aria-label={`معاينة إجابات ${a.userFullName}`}
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#0E2A47] hover:bg-[#1E3A8A] text-white text-[11px] font-bold cursor-pointer transition-colors"
+                            >
+                              <Eye className="w-3.5 h-3.5" aria-hidden="true" />
+                              <span>معاينة</span>
+                            </button>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </section>
         </div>
       ) : activeTab === 'series_parts' ? (
         <AdminSeriesPartsTab
@@ -364,6 +502,17 @@ export const CompetitionsAdminView: React.FC<CompetitionsAdminViewProps> = ({
           onClearPrefill={() => {}}
           onMetaChanged={onMetaChanged}
           onJumpToResetUser={handleJumpToResetUser}
+        />
+      )}
+
+      {previewAttempt && (
+        <AttemptPreviewModal
+          attempt={previewAttempt}
+          onClose={() => setPreviewAttempt(null)}
+          onUnlockAttempt={async (id) => {
+            await competitionsApi.adminUnlockAttempt(id, 'فك قفل من ملخص لوحة التحكم');
+            reloadAll();
+          }}
         />
       )}
     </div>

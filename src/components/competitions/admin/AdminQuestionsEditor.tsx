@@ -20,7 +20,16 @@ import type {
   TableMatchingRow,
 } from '../../../types/competitions';
 import { competitionsApi, CompetitionsApiError } from '../../../utils/competitionsApi';
-import { QUESTION_TYPE_LABELS } from '../../../utils/competitionsShared';
+import {
+  clampQuestionImageMaxHeight,
+  clampQuestionImageWidth,
+  DEFAULT_QUESTION_IMAGE_MAX_HEIGHT_PX,
+  DEFAULT_QUESTION_IMAGE_WIDTH_PERCENT,
+  normalizeQuestionImageFit,
+  QUESTION_TYPE_LABELS,
+} from '../../../utils/competitionsShared';
+import { QuestionImageBlock } from '../QuestionImageBlock';
+import { QuestionImageEditorField } from './QuestionImageEditorField';
 
 interface AdminQuestionsEditorProps {
   competitionId: string;
@@ -34,6 +43,9 @@ interface QuestionDraft {
   points: number;
   explanation: string;
   imageUrl: string;
+  imageWidthPercent: number;
+  imageMaxHeightPx: number;
+  imageFit: 'contain' | 'cover';
   allowMultiple: boolean;
   options: McqOption[];
   correctOptionIds: string[];
@@ -41,6 +53,9 @@ interface QuestionDraft {
   choices: TableMatchingChoice[];
   rows: TableMatchingRow[];
   partialCredit: boolean;
+  correctText: string;
+  acceptedAnswers: string[];
+  textPlaceholder: string;
 }
 
 function makeUid(prefix: string): string {
@@ -58,6 +73,9 @@ function createEmptyDraft(type: CompetitionQuestionType = 'mcq'): QuestionDraft 
     points: 1,
     explanation: '',
     imageUrl: '',
+    imageWidthPercent: DEFAULT_QUESTION_IMAGE_WIDTH_PERCENT,
+    imageMaxHeightPx: DEFAULT_QUESTION_IMAGE_MAX_HEIGHT_PX,
+    imageFit: 'contain',
     allowMultiple: false,
     options: [
       { id: o1, text: '' },
@@ -71,6 +89,9 @@ function createEmptyDraft(type: CompetitionQuestionType = 'mcq'): QuestionDraft 
     ],
     rows: [{ id: makeUid('row'), prompt: '', correctChoiceId: c1 }],
     partialCredit: true,
+    correctText: '',
+    acceptedAnswers: [],
+    textPlaceholder: '',
   };
 }
 
@@ -82,6 +103,9 @@ function questionToDraft(q: CompetitionQuestion): QuestionDraft {
     points: q.points,
     explanation: q.explanation || '',
     imageUrl: q.imageUrl || '',
+    imageWidthPercent: clampQuestionImageWidth(q.imageWidthPercent),
+    imageMaxHeightPx: clampQuestionImageMaxHeight(q.imageMaxHeightPx),
+    imageFit: normalizeQuestionImageFit(q.imageFit),
     allowMultiple: Boolean(q.allowMultiple),
     options: q.options?.length ? q.options.map((o) => ({ ...o })) : createEmptyDraft('mcq').options,
     correctOptionIds: q.correctOptionIds ? [...q.correctOptionIds] : [],
@@ -89,6 +113,9 @@ function questionToDraft(q: CompetitionQuestion): QuestionDraft {
     choices: q.choices?.length ? q.choices.map((c) => ({ ...c })) : createEmptyDraft('table_matching').choices,
     rows: q.rows?.length ? q.rows.map((r) => ({ ...r })) : createEmptyDraft('table_matching').rows,
     partialCredit: q.partialCredit !== false,
+    correctText: q.correctText || '',
+    acceptedAnswers: Array.isArray(q.acceptedAnswers) ? [...q.acceptedAnswers] : [],
+    textPlaceholder: q.textPlaceholder || '',
   };
 }
 
@@ -99,6 +126,9 @@ function buildPayload(draft: QuestionDraft): Record<string, unknown> {
     points: Number(draft.points) || 1,
     explanation: draft.explanation.trim() || undefined,
     imageUrl: draft.imageUrl.trim() || undefined,
+    imageWidthPercent: draft.imageUrl.trim() ? clampQuestionImageWidth(draft.imageWidthPercent) : undefined,
+    imageMaxHeightPx: draft.imageUrl.trim() ? clampQuestionImageMaxHeight(draft.imageMaxHeightPx) : undefined,
+    imageFit: draft.imageUrl.trim() ? normalizeQuestionImageFit(draft.imageFit) : undefined,
   };
   if (draft.type === 'mcq') {
     base.allowMultiple = draft.allowMultiple;
@@ -108,6 +138,10 @@ function buildPayload(draft: QuestionDraft): Record<string, unknown> {
     );
   } else if (draft.type === 'true_false') {
     base.correctBoolean = draft.correctBoolean;
+  } else if (draft.type === 'text') {
+    base.correctText = draft.correctText.trim();
+    base.acceptedAnswers = draft.acceptedAnswers.map((a) => a.trim()).filter(Boolean);
+    base.textPlaceholder = draft.textPlaceholder.trim() || undefined;
   } else {
     base.choices = draft.choices.map((c) => ({ id: c.id, text: c.text.trim() }));
     base.rows = draft.rows.map((r) => ({
@@ -386,6 +420,19 @@ export const AdminQuestionsEditor: React.FC<AdminQuestionsEditorProps> = ({
                       )}
                     </div>
                     <p className="text-sm font-bold text-[#0E2A47] dark:text-slate-100">{q.text}</p>
+                    {q.imageUrl && (
+                      <div className="pt-2 max-w-md">
+                        <QuestionImageBlock
+                          imageUrl={q.imageUrl}
+                          imageWidthPercent={q.imageWidthPercent}
+                          imageMaxHeightPx={Math.min(200, clampQuestionImageMaxHeight(q.imageMaxHeightPx))}
+                          imageFit={q.imageFit}
+                        />
+                        <div className="text-[10px] text-slate-400 mt-1 font-mono">
+                          صورة مرفقة · العرض {clampQuestionImageWidth(q.imageWidthPercent)}% · أقصى ارتفاع {clampQuestionImageMaxHeight(q.imageMaxHeightPx)}px
+                        </div>
+                      </div>
+                    )}
                   </div>
                 </div>
 
@@ -482,6 +529,19 @@ export const AdminQuestionsEditor: React.FC<AdminQuestionsEditorProps> = ({
                   }).join(' | ')}
                 </div>
               )}
+
+              {q.type === 'text' && (
+                <div className="ps-6 space-y-1 text-xs">
+                  <div className="font-bold text-emerald-700 dark:text-emerald-300">
+                    الإجابة الصحيحة: {q.correctText || '—'}
+                  </div>
+                  {q.acceptedAnswers && q.acceptedAnswers.length > 0 && (
+                    <div className="text-[11px] text-slate-600 dark:text-slate-400">
+                      إجابات بديلة مقبولة: {q.acceptedAnswers.join(' · ')}
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
           ))}
         </div>
@@ -532,9 +592,7 @@ export const AdminQuestionsEditor: React.FC<AdminQuestionsEditorProps> = ({
                   <option value="mcq">اختيار من متعدد (MCQ)</option>
                   <option value="true_false">صح أو خطأ</option>
                   <option value="table_matching">جدول / توصيل</option>
-                  <option value="essay" disabled>
-                    سؤال مقالي (قريباً في المرحلة القادمة)
-                  </option>
+                  <option value="text">سؤال بإجابة كتابية</option>
                 </select>
               </div>
               <div>
@@ -822,29 +880,118 @@ export const AdminQuestionsEditor: React.FC<AdminQuestionsEditorProps> = ({
               </div>
             )}
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <div>
-                <label className="block text-xs font-bold mb-1">شرح الإجابة (اختياري)</label>
-                <input
-                  type="text"
-                  value={draft.explanation}
-                  onChange={(e) => setDraft({ ...draft, explanation: e.target.value })}
-                  placeholder="الشاهد أو الشرح المختصر بعد التسليم"
-                  className="w-full px-3 py-2 text-sm bg-[#FCF9F2]/60 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-xl"
-                />
+            {/* Written / Text Answer Config */}
+            {draft.type === 'text' && (
+              <div className="space-y-3 p-4 rounded-xl bg-[#FCF9F2]/70 dark:bg-slate-950 border border-amber-200/70 dark:border-slate-800">
+                <div>
+                  <label className="block text-xs font-bold mb-1">
+                    الإجابة الصحيحة النموذجية *
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    data-testid="question-correct-text-input"
+                    value={draft.correctText}
+                    onChange={(e) => setDraft({ ...draft, correctText: e.target.value })}
+                    placeholder="مثال: بيت لحم"
+                    className="w-full px-3 py-2 text-sm bg-white dark:bg-slate-900 border border-emerald-300 dark:border-emerald-800 rounded-xl"
+                  />
+                  <p className="text-[11px] text-slate-500 mt-1">
+                    التصحيح التلقائي يتجاهل التشكيل والمسافات الزائدة وعلامات الترقيم والفروق البسيطة مثل (أ/إ/آ/ا وة/ه وى/ي).
+                  </p>
+                </div>
+
+                <div className="space-y-2 pt-2 border-t border-amber-200/70 dark:border-slate-800">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-bold">إجابات بديلة مقبولة (اختياري)</span>
+                    <button
+                      type="button"
+                      data-testid="add-alt-answer-btn"
+                      onClick={() =>
+                        setDraft({
+                          ...draft,
+                          acceptedAnswers: [...draft.acceptedAnswers, ''],
+                        })
+                      }
+                      className="inline-flex items-center gap-1 text-xs font-bold text-[#1E3A8A] dark:text-[#F2D17B] cursor-pointer"
+                    >
+                      <Plus className="w-3.5 h-3.5" /> إضافة إجابة بديلة
+                    </button>
+                  </div>
+                  {draft.acceptedAnswers.length === 0 ? (
+                    <p className="text-[11px] text-slate-400">
+                      يمكنك إضافة صياغات أخرى مقبولة لنفس الإجابة (مثال: «بيت لحم اليهودية»).
+                    </p>
+                  ) : (
+                    draft.acceptedAnswers.map((alt, i) => (
+                      <div key={i} className="flex items-center gap-2">
+                        <input
+                          type="text"
+                          value={alt}
+                          onChange={(e) =>
+                            setDraft({
+                              ...draft,
+                              acceptedAnswers: draft.acceptedAnswers.map((item, idx) =>
+                                idx === i ? e.target.value : item
+                              ),
+                            })
+                          }
+                          placeholder={`إجابة بديلة ${i + 1}`}
+                          className="flex-1 px-3 py-1.5 text-sm bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-lg"
+                        />
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setDraft({
+                              ...draft,
+                              acceptedAnswers: draft.acceptedAnswers.filter((_, idx) => idx !== i),
+                            })
+                          }
+                          aria-label={`حذف الإجابة البديلة ${i + 1}`}
+                          className="p-1.5 text-red-500 cursor-pointer"
+                        >
+                          <Trash2 className="w-4 h-4" />
+                        </button>
+                      </div>
+                    ))
+                  )}
+                </div>
+
+                <div>
+                  <label className="block text-xs font-bold mb-1">
+                    نص تلميحي داخل خانة الإجابة (اختياري)
+                  </label>
+                  <input
+                    type="text"
+                    value={draft.textPlaceholder}
+                    onChange={(e) => setDraft({ ...draft, textPlaceholder: e.target.value })}
+                    placeholder="مثال: اكتب اسم المدينة هنا..."
+                    className="w-full px-3 py-1.5 text-sm bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-lg"
+                  />
+                </div>
               </div>
-              <div>
-                <label className="block text-xs font-bold mb-1">رابط صورة (اختياري مستقبلاً)</label>
-                <input
-                  type="url"
-                  dir="ltr"
-                  value={draft.imageUrl}
-                  onChange={(e) => setDraft({ ...draft, imageUrl: e.target.value })}
-                  placeholder="https://..."
-                  className="w-full px-3 py-2 text-sm text-left bg-[#FCF9F2]/60 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-xl"
-                />
-              </div>
+            )}
+
+            <div>
+              <label className="block text-xs font-bold mb-1">شرح الإجابة (اختياري)</label>
+              <input
+                type="text"
+                value={draft.explanation}
+                onChange={(e) => setDraft({ ...draft, explanation: e.target.value })}
+                placeholder="الشاهد أو الشرح المختصر بعد التسليم"
+                className="w-full px-3 py-2 text-sm bg-[#FCF9F2]/60 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-xl"
+              />
             </div>
+
+            <QuestionImageEditorField
+              imageUrl={draft.imageUrl}
+              imageWidthPercent={draft.imageWidthPercent}
+              imageMaxHeightPx={draft.imageMaxHeightPx}
+              imageFit={draft.imageFit}
+              onChange={(nextImg) =>
+                setDraft((prev) => (prev ? { ...prev, ...nextImg } : prev))
+              }
+            />
 
             <div className="flex justify-end gap-2 pt-2">
               <button
