@@ -832,4 +832,58 @@ export function isSafeQuestionImageUrl(url: string | null | undefined): boolean 
   return false;
 }
 
+export interface CompetitionUserRbacRef {
+  id: string;
+  role: 'admin' | 'participant';
+  isPrimaryAdmin?: boolean;
+}
 
+/**
+ * Deletion RBAC matrix:
+ * - Nobody can delete their own account.
+ * - Nobody can delete the primary admin (جرجس سمير).
+ * - Only the primary admin can delete other admin accounts.
+ * - Both primary admin and additional admins can delete participants.
+ */
+export function canDeleteCompetitionUser(
+  actor: CompetitionUserRbacRef | null | undefined,
+  target: CompetitionUserRbacRef | null | undefined
+): boolean {
+  if (!actor || !target || actor.role !== 'admin') return false;
+  if (actor.id === target.id) return false;
+  if (target.isPrimaryAdmin) return false;
+  if (target.role === 'admin') return Boolean(actor.isPrimaryAdmin);
+  return true;
+}
+
+/**
+ * Password-reset RBAC matrix:
+ * - Admins can reset their own password and any participant's password.
+ * - Only the primary admin can reset another admin's or the primary admin's password.
+ */
+export function canResetCompetitionUserPassword(
+  actor: CompetitionUserRbacRef | null | undefined,
+  target: CompetitionUserRbacRef | null | undefined
+): boolean {
+  if (!actor || !target || actor.role !== 'admin') return false;
+  if (actor.id === target.id) return true;
+  if (target.isPrimaryAdmin || target.role === 'admin') return Boolean(actor.isPrimaryAdmin);
+  return true;
+}
+
+/**
+ * Toggle-active RBAC matrix:
+ * - Nobody can disable their own account or the primary admin.
+ * - Only the primary admin can disable/enable another admin account.
+ * - Any admin can disable/enable participant accounts.
+ */
+export function canToggleCompetitionUserActive(
+  actor: CompetitionUserRbacRef | null | undefined,
+  target: CompetitionUserRbacRef | null | undefined
+): boolean {
+  if (!actor || !target || actor.role !== 'admin') return false;
+  if (actor.id === target.id) return false;
+  if (target.isPrimaryAdmin) return false;
+  if (target.role === 'admin') return Boolean(actor.isPrimaryAdmin);
+  return true;
+}

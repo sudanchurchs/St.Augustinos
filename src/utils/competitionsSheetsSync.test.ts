@@ -163,3 +163,62 @@ test('extractCompetitionsSheetsPayload rejects Attendance DB payload safely', ()
   assert.equal(compPopulated.lastUpdated, '99999');
   assert.equal(compPopulated.data?.users.length, 1);
 });
+
+test('mergeCompetitionsDbs keeps local promotion on timestamp tie and permanently blocks deleted users even with clock skew', () => {
+  const local = baseDb({
+    updatedAt: '2026-12-24T12:00:00.000Z',
+    users: [
+      ...baseDb().users,
+      {
+        id: 'promoted-1',
+        fullName: 'بيشوي عادل',
+        phone: '201011111111',
+        rawPhone: '01011111111',
+        passwordHash: 'h1',
+        role: 'admin',
+        isActive: true,
+        createdAt: '2026-12-20T10:00:00.000Z',
+        updatedAt: '2026-12-24T12:00:00.000Z',
+      },
+    ],
+    deletedIds: {
+      'deleted-user-1': '2026-12-24T12:00:00.000Z',
+    },
+  });
+
+  const staleRemote = baseDb({
+    updatedAt: '2026-12-24T12:00:00.000Z',
+    users: [
+      ...baseDb().users,
+      {
+        id: 'promoted-1',
+        fullName: 'بيشوي عادل',
+        phone: '201011111111',
+        rawPhone: '01011111111',
+        passwordHash: 'h1',
+        role: 'participant',
+        isActive: true,
+        createdAt: '2026-12-20T10:00:00.000Z',
+        updatedAt: '2026-12-24T12:00:00.000Z',
+      },
+      {
+        id: 'deleted-user-1',
+        fullName: 'محذوف نهائياً',
+        phone: '201022222222',
+        rawPhone: '01022222222',
+        passwordHash: 'h2',
+        role: 'participant',
+        isActive: true,
+        createdAt: '2026-12-20T10:00:00.000Z',
+        // Simulates a device whose clock is ahead by 10 minutes
+        updatedAt: '2026-12-24T12:10:00.000Z',
+      },
+    ],
+  });
+
+  const merged = mergeCompetitionsDbs(local, staleRemote);
+  assert.equal(merged.users.find((u) => u.id === 'promoted-1')?.role, 'admin');
+  assert.equal(merged.users.some((u) => u.id === 'deleted-user-1'), false);
+  assert.ok(merged.users.some((u) => u.fullName === 'جرجس سمير'));
+});
+

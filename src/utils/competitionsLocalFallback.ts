@@ -510,29 +510,52 @@ function schedulePushToSheets(db: LocalDb, immediate = false): Promise<void> | v
   }, 180);
 }
 
-function markDeleted(db: LocalDb, id: string): void {
+function nextMonotonicIso(...isoCandidates: Array<string | null | undefined>): string {
+  let maxMs = Date.now();
+  for (const iso of isoCandidates) {
+    if (!iso) continue;
+    const ms = Date.parse(iso);
+    if (Number.isFinite(ms) && ms >= maxMs) {
+      maxMs = ms + 1;
+    }
+  }
+  return new Date(maxMs).toISOString();
+}
+
+function markDeleted(db: LocalDb, id: string, ...itemIsoCandidates: Array<string | null | undefined>): void {
   if (!db.deletedIds) db.deletedIds = {};
-  db.deletedIds[id] = new Date().toISOString();
+  db.deletedIds[id] = nextMonotonicIso(db.deletedIds[id], db.updatedAt, ...itemIsoCandidates);
 }
 
 function saveDb(db: LocalDb, options?: { skipRemotePush?: boolean }): void {
   db.version = (db.version || 0) + 1;
-  db.updatedAt = new Date().toISOString();
+  db.updatedAt = nextMonotonicIso(db.updatedAt);
   persistDbLocalOnly(db);
   if (!options?.skipRemotePush) {
     void schedulePushToSheets(db, false);
   }
 }
 
+function saveDbImmediateBackground(db: LocalDb): void {
+  db.version = (db.version || 0) + 1;
+  db.updatedAt = nextMonotonicIso(db.updatedAt);
+  persistDbLocalOnly(db);
+  void schedulePushToSheets(db, true);
+}
+
 async function saveDbAndFlush(db: LocalDb): Promise<void> {
   db.version = (db.version || 0) + 1;
-  db.updatedAt = new Date().toISOString();
+  db.updatedAt = nextMonotonicIso(db.updatedAt);
   persistDbLocalOnly(db);
   await schedulePushToSheets(db, true);
 }
 
 async function syncFromSheetsIfNeeded(force = false): Promise<LocalDb> {
   const local = loadDb();
+  // Never race a pull against an active push (prevents stale remote snapshots overwriting instant edits)
+  if (inFlightPush) {
+    return local;
+  }
   const now = Date.now();
   const hadDirtyLocal = hasPendingPushFlag();
   if (!force && !hadDirtyLocal && now - lastSheetsPullAt < 2500) {
@@ -558,9 +581,9 @@ async function syncFromSheetsIfNeeded(force = false): Promise<LocalDb> {
         void schedulePushToSheets(local, false);
         return false;
       }
-      const merged = mergeCompetitionsDbs(local, remoteRes.data) as LocalDb;
+      const merged = mergeCompetitionsDbs(loadDb(), remoteRes.data) as LocalDb;
       persistDbLocalOnly(merged);
-      if (hadDirtyLocal) {
+      if (hadDirtyLocal || hasPendingPushFlag()) {
         await schedulePushToSheets(merged, true);
       }
       return true;
@@ -787,12 +810,22 @@ export async function handleLocalCompetitionsRequest(
   const params = new URLSearchParams(queryString);
   const body = options.body ? (JSON.parse(String(options.body)) as Record<string, unknown>) : {};
   const isGateEndpoint = pathname.startsWith('/gate/');
+  const isInstantAdminUserMutation =
+    (method === 'POST' && pathname === '/admin/users') ||
+    (method === 'PATCH' && /^\/admin\/users\/[^/]+\/(role|toggle-active)$/.test(pathname)) ||
+    (method === 'POST' && /^\/admin\/users\/[^/]+\/reset-password$/.test(pathname)) ||
+    (method === 'DELETE' && /^\/admin\/users\/[^/]+$/.test(pathname));
+  const hasLocalDirtyOrPush = hasPendingPushFlag() || Boolean(inFlightPush);
   const forceCloudSync =
-    pathname === '/auth/login' ||
-    pathname === '/auth/register' ||
-    pathname === '/admin/users' ||
-    pathname === '/admin/overview';
-  const db = isGateEndpoint ? loadDb() : await syncFromSheetsIfNeeded(forceCloudSync);
+    !hasLocalDirtyOrPush &&
+    (pathname === '/auth/login' ||
+      pathname === '/auth/register' ||
+      pathname === '/admin/users' ||
+      pathname === '/admin/overview');
+  const db =
+    isGateEndpoint || isInstantAdminUserMutation
+      ? loadDb()
+      : await syncFromSheetsIfNeeded(forceCloudSync);
 
   // ---- Gate ----
   if (pathname === '/gate/status' && method === 'GET') {
@@ -1809,14 +1842,37 @@ export async function handleLocalCompetitionsRequest(
     }
     if (pathname === '/admin/users' && method === 'GET') {
       const q = (params.get('search') || '').trim().toLowerCase();
+      const primaryId =
+        db.users.find((u) => u.role === 'admin' && u.isPrimaryAdmin)?.id ||
+        db.users.find((u) => u.role === 'admin' && normalizeName(u.fullName).startsWith('جرجس سمير'))?.id ||
+        null;
       const users = db.users
         .filter((u) => !q || u.fullName.toLowerCase().includes(q) || u.rawPhone.includes(q))
-        .map((u) => toPublicUser(u, db.attempts.filter((a) => a.userId === u.id && a.status !== 'in_progress').length));
+        .map((u) => {
+          const pub = toPublicUser(
+            u,
+            db.attempts.filter((a) => a.userId === u.id && a.status !== 'in_progress').length
+          );
+          pub.isPrimaryAdmin = Boolean(u.isPrimaryAdmin) || (primaryId !== null && u.id === primaryId);
+          return pub;
+        })
+        .sort((a, b) => {
+          if (Boolean(a.isPrimaryAdmin) !== Boolean(b.isPrimaryAdmin)) return a.isPrimaryAdmin ? -1 : 1;
+          if (a.role !== b.role) return a.role === 'admin' ? -1 : 1;
+          return new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
+        });
       return { ok: true, users };
     }
+    const primaryAdminIdLocal =
+      db.users.find((u) => u.role === 'admin' && u.isPrimaryAdmin)?.id ||
+      db.users.find((u) => u.role === 'admin' && normalizeName(u.fullName).startsWith('جرجس سمير'))?.id ||
+      null;
+    const actorIsPrimaryLocal =
+      Boolean(adminUser.isPrimaryAdmin) ||
+      (primaryAdminIdLocal !== null && adminUser.id === primaryAdminIdLocal);
     if (pathname === '/admin/users' && method === 'POST') {
       const role = body.role === 'admin' ? 'admin' : 'participant';
-      if (role === 'admin' && !adminUser.isPrimaryAdmin) {
+      if (role === 'admin' && !actorIsPrimaryLocal) {
         fail('إضافة حساب أدمن جديد متاحة فقط من داخل حساب الأدمن الرئيسي (جرجس سمير).', 403);
       }
       const nc = role === 'admin' ? validateAdminName(String(body.fullName ?? '')) : validateTripartiteName(String(body.fullName ?? ''));
@@ -1827,7 +1883,7 @@ export async function handleLocalCompetitionsRequest(
       if (db.users.some((u) => !u.isImportedPlaceholder && normalizeName(u.fullName) === ncNorm)) {
         fail('يوجد حساب مسجل بهذا الاسم بالفعل.', 409);
       }
-      const now = new Date().toISOString();
+      const now = nextMonotonicIso(db.updatedAt);
       const newUser: LocalUser = {
         id: makeId('usr'),
         fullName: nc.fullName,
@@ -1835,6 +1891,7 @@ export async function handleLocalCompetitionsRequest(
         rawPhone: String(body.phone ?? '').trim(),
         passwordHash: await hashPassword(pw),
         role,
+        isPrimaryAdmin: false,
         isActive: true,
         createdAt: now,
         updatedAt: now,
@@ -1852,20 +1909,22 @@ export async function handleLocalCompetitionsRequest(
         details: role === 'admin' ? 'تم إنشاء حساب أدمن جديد' : 'تم إنشاء حساب مشارك جديد',
         createdAt: now,
       });
-      await saveDbAndFlush(db);
+      saveDbImmediateBackground(db);
       return { ok: true, user: toPublicUser(newUser, 0) };
     }
     const userRoleMatch = pathname.match(/^\/admin\/users\/([^/]+)\/role$/);
     if (userRoleMatch && method === 'PATCH') {
-      if (!adminUser.isPrimaryAdmin) {
+      if (!actorIsPrimaryLocal) {
         fail('تعديل صلاحية الأدمن متاح للأدمن الرئيسي (جرجس سمير) فقط.', 403);
       }
       const target = db.users.find((u) => u.id === decodeURIComponent(userRoleMatch[1]));
       if (!target) fail('الحساب غير موجود.', 404);
-      if (target.isPrimaryAdmin) fail('لا يمكن تغيير صلاحية الأدمن الرئيسي.', 400);
+      if (target.isPrimaryAdmin || target.id === primaryAdminIdLocal) {
+        fail('لا يمكن تغيير صلاحية الأدمن الرئيسي.', 400);
+      }
       const nextRole = body.role === 'admin' ? 'admin' : 'participant';
       target.role = nextRole;
-      target.updatedAt = new Date().toISOString();
+      target.updatedAt = nextMonotonicIso(target.updatedAt, target.createdAt, db.updatedAt);
       db.auditLogs.unshift({
         id: makeId('log'),
         action: nextRole === 'admin' ? 'ترقية إلى أدمن' : 'إرجاع إلى مشارك',
@@ -1878,7 +1937,7 @@ export async function handleLocalCompetitionsRequest(
         details: nextRole === 'admin' ? 'تمت الترقية إلى صلاحية أدمن' : 'تم الإرجاع إلى صلاحية مشارك',
         createdAt: target.updatedAt,
       });
-      await saveDbAndFlush(db);
+      saveDbImmediateBackground(db);
       return {
         ok: true,
         user: toPublicUser(target, db.attempts.filter((a) => a.userId === target.id && a.status !== 'in_progress').length),
@@ -1888,13 +1947,22 @@ export async function handleLocalCompetitionsRequest(
     if (userResetPwMatch && method === 'POST') {
       const target = db.users.find((u) => u.id === decodeURIComponent(userResetPwMatch[1]));
       if (!target) fail('الحساب غير موجود.', 404);
-      if (target.role === 'admin' && target.id !== adminUser.id && !adminUser.isPrimaryAdmin) {
-        fail('إعادة تعيين كلمة مرور أدمن آخر متاحة للأدمن الرئيسي فقط.', 403);
+      const targetIsPrimary = Boolean(target.isPrimaryAdmin) || target.id === primaryAdminIdLocal;
+      if ((targetIsPrimary || target.role === 'admin') && target.id !== adminUser.id && !actorIsPrimaryLocal) {
+        fail('إعادة تعيين كلمة مرور الأدمن الرئيسي أو أي أدمن آخر متاحة للأدمن الرئيسي (جرجس سمير) فقط.', 403);
       }
       const newPw = String(body.newPassword ?? '');
-      if (newPw.length < 4) fail('كلمة المرور يجب أن تكون 4 أحرف أو أرقام على الأقل.', 400);
+      const minLen = target.role === 'admin' ? 8 : 6;
+      if (newPw.length < minLen) {
+        fail(
+          target.role === 'admin'
+            ? 'كلمة مرور الأدمن الجديدة يجب أن تكون 8 أحرف على الأقل.'
+            : 'كلمة المرور الجديدة يجب أن تكون 6 أحرف على الأقل.',
+          400
+        );
+      }
       target.passwordHash = await hashPassword(newPw);
-      target.updatedAt = new Date().toISOString();
+      target.updatedAt = nextMonotonicIso(target.updatedAt, target.createdAt, db.updatedAt);
       db.auditLogs.unshift({
         id: makeId('log'),
         action: 'إعادة تعيين كلمة مرور',
@@ -1907,17 +1975,22 @@ export async function handleLocalCompetitionsRequest(
         details: 'تم تحديث كلمة مرور الحساب من لوحة المسؤول',
         createdAt: target.updatedAt,
       });
-      await saveDbAndFlush(db);
+      saveDbImmediateBackground(db);
       return { ok: true };
     }
     const userToggleMatch = pathname.match(/^\/admin\/users\/([^/]+)\/toggle-active$/);
     if (userToggleMatch && method === 'PATCH') {
       const target = db.users.find((u) => u.id === decodeURIComponent(userToggleMatch[1]));
       if (!target) fail('الحساب غير موجود.', 404);
-      if (target.isPrimaryAdmin) fail('لا يمكن إيقاف حساب الأدمن الرئيسي.', 400);
+      if (target.isPrimaryAdmin || target.id === primaryAdminIdLocal) {
+        fail('لا يمكن إيقاف حساب الأدمن الرئيسي.', 403);
+      }
       if (target.id === adminUser.id) fail('لا يمكنك إيقاف حسابك الحالي.', 400);
+      if (target.role === 'admin' && !actorIsPrimaryLocal) {
+        fail('إيقاف أو تفعيل حساب أدمن آخر متاح للأدمن الرئيسي (جرجس سمير) فقط.', 403);
+      }
       target.isActive = !target.isActive;
-      target.updatedAt = new Date().toISOString();
+      target.updatedAt = nextMonotonicIso(target.updatedAt, target.createdAt, db.updatedAt);
       db.auditLogs.unshift({
         id: makeId('log'),
         action: target.isActive ? 'تفعيل حساب' : 'إيقاف حساب',
@@ -1930,11 +2003,41 @@ export async function handleLocalCompetitionsRequest(
         details: target.isActive ? 'تم تفعيل الحساب' : 'تم إيقاف الحساب مؤقتاً',
         createdAt: target.updatedAt,
       });
-      await saveDbAndFlush(db);
+      saveDbImmediateBackground(db);
       return {
         ok: true,
         user: toPublicUser(target, db.attempts.filter((a) => a.userId === target.id && a.status !== 'in_progress').length),
       };
+    }
+    const userDeleteMatch = pathname.match(/^\/admin\/users\/([^/]+)$/);
+    if (userDeleteMatch && method === 'DELETE') {
+      const targetId = decodeURIComponent(userDeleteMatch[1]);
+      const idx = db.users.findIndex((u) => u.id === targetId);
+      if (idx === -1) fail('الحساب غير موجود.', 404);
+      const target = db.users[idx];
+      if (target.id === adminUser.id) fail('لا يمكنك حذف حسابك الحالي.', 400);
+      if (target.isPrimaryAdmin || target.id === primaryAdminIdLocal) {
+        fail('لا يمكن حذف حساب الأدمن الرئيسي (جرجس سمير).', 403);
+      }
+      if (target.role === 'admin' && !actorIsPrimaryLocal) {
+        fail('حذف حسابات الأدمن الأخرى متاح للأدمن الرئيسي (جرجس سمير) فقط.', 403);
+      }
+      db.users.splice(idx, 1);
+      markDeleted(db, target.id, target.updatedAt, target.createdAt);
+      db.auditLogs.unshift({
+        id: makeId('log'),
+        action: target.role === 'admin' ? 'حذف حساب أدمن إضافي' : 'حذف حساب مشارك',
+        entityType: 'user',
+        entityId: target.id,
+        entityTitle: target.fullName,
+        actorId: adminUser.id,
+        actorName: adminUser.fullName,
+        actorRole: adminUser.role,
+        details: `${target.rawPhone ? `رقم الهاتف: ${target.rawPhone} — ` : ''}تم حذف الحساب ومزامنة الحذف مع Google Sheets.`,
+        createdAt: nextMonotonicIso(target.updatedAt, db.updatedAt),
+      });
+      saveDbImmediateBackground(db);
+      return { ok: true };
     }
     if (pathname === '/admin/support' && method === 'GET') {
       return { ok: true, tickets: db.supportTickets };

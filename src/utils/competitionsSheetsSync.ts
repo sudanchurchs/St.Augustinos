@@ -94,12 +94,18 @@ function mergeTombstones(
   return out;
 }
 
+function isProtectedPrimaryAdminRecord(u: SyncableCompetitionUser | null | undefined): boolean {
+  if (!u) return false;
+  if (Boolean(u.isPrimaryAdmin)) return true;
+  return u.role === 'admin' && String(u.fullName || '').trim().startsWith('جرجس سمير');
+}
+
 function mergeEntitiesById<T extends { id: string }>(
   localList: T[],
   remoteList: T[],
   getTimestamp: (item: T) => number,
   deletedIds: Record<string, string>,
-  options?: { protectItem?: (item: T) => boolean }
+  options?: { protectItem?: (item: T) => boolean; permanentTombstone?: boolean }
 ): T[] {
   const byId = new Map<string, T>();
 
@@ -108,7 +114,7 @@ function mergeEntitiesById<T extends { id: string }>(
     const isProtected = options?.protectItem ? options.protectItem(item) : false;
     const itemTs = getTimestamp(item);
     const deletedTs = parseIsoMs(deletedIds[item.id]);
-    if (!isProtected && deletedTs > 0 && deletedTs >= itemTs) {
+    if (!isProtected && deletedTs > 0 && (options?.permanentTombstone || deletedTs >= itemTs)) {
       byId.delete(item.id);
       return;
     }
@@ -118,7 +124,8 @@ function mergeEntitiesById<T extends { id: string }>(
       return;
     }
     const existingTs = getTimestamp(existing);
-    if (itemTs >= existingTs) {
+    // Strict `>` guarantees fresh local state wins on exact timestamp ties
+    if (itemTs > existingTs) {
       byId.set(item.id, item);
     }
   };
@@ -173,7 +180,10 @@ export function mergeCompetitionsDbs(
     remote.users,
     (u) => Math.max(parseIsoMs(u.updatedAt), parseIsoMs(u.createdAt)),
     deletedIds,
-    { protectItem: (u) => Boolean(u.isPrimaryAdmin) }
+    {
+      protectItem: (u) => isProtectedPrimaryAdminRecord(u),
+      permanentTombstone: true,
+    }
   );
 
   const attempts = mergeEntitiesById(

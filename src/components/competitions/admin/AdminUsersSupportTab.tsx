@@ -1,6 +1,8 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import {
+  Check,
   CheckCircle2,
+  Copy,
   DatabaseBackup,
   KeyRound,
   MessageSquareHeart,
@@ -8,6 +10,7 @@ import {
   Settings,
   Shield,
   ShieldCheck,
+  Trash2,
   UserCheck,
   UserPlus,
   UserX,
@@ -22,6 +25,10 @@ import type {
 } from '../../../types/competitions';
 import { competitionsApi } from '../../../utils/competitionsApi';
 import {
+  canDeleteCompetitionUser,
+  canResetCompetitionUserPassword,
+  canToggleCompetitionUserActive,
+  copyTextToClipboard,
   formatArabicDateTime,
   SUPPORT_STATUS_LABELS,
   SUPPORT_TYPE_LABELS,
@@ -52,6 +59,10 @@ export const AdminUsersSupportTab: React.FC<AdminUsersSupportTabProps> = ({
   const [roleFilter, setRoleFilter] = useState<'all' | 'admin' | 'participant'>('all');
   const [resetTarget, setResetTarget] = useState<CompetitionUserPublic | null>(null);
   const [newPassword, setNewPassword] = useState('');
+  const [copiedResetPw, setCopiedResetPw] = useState(false);
+  const [deleteTarget, setDeleteTarget] = useState<CompetitionUserPublic | null>(null);
+  const [deletingUser, setDeletingUser] = useState(false);
+  const [busyUserId, setBusyUserId] = useState<string | null>(null);
 
   // Create User / Additional Admin modal
   const isActorPrimaryAdmin = Boolean(currentUser.isPrimaryAdmin);
@@ -149,6 +160,14 @@ export const AdminUsersSupportTab: React.FC<AdminUsersSupportTabProps> = ({
     setCreateOpen(true);
   };
 
+  const sortUsersList = useCallback((list: CompetitionUserPublic[]) => {
+    return [...list].sort((a, b) => {
+      if (Boolean(a.isPrimaryAdmin) !== Boolean(b.isPrimaryAdmin)) return a.isPrimaryAdmin ? -1 : 1;
+      if (a.role !== b.role) return a.role === 'admin' ? -1 : 1;
+      return new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
+    });
+  }, []);
+
   const handleCreateUser = async (e: React.FormEvent) => {
     e.preventDefault();
     if (createSubmitting) return;
@@ -162,6 +181,7 @@ export const AdminUsersSupportTab: React.FC<AdminUsersSupportTabProps> = ({
         password: createPassword,
         confirmPassword: createConfirm,
       });
+      setUsers((prev) => sortUsersList([res.user, ...prev.filter((u) => u.id !== res.user.id)]));
       setCreateOpen(false);
       setFeedback({
         tone: 'ok',
@@ -170,7 +190,6 @@ export const AdminUsersSupportTab: React.FC<AdminUsersSupportTabProps> = ({
             ? `تم إضافة حساب أدمن إضافي باسم "${res.user.fullName}" بنجاح.`
             : `تم إضافة المشارك "${res.user.fullName}" بنجاح.`,
       });
-      loadUsers();
     } catch (err) {
       setCreateError(err instanceof Error ? err.message : 'تعذر إنشاء الحساب.');
     } finally {
@@ -179,23 +198,91 @@ export const AdminUsersSupportTab: React.FC<AdminUsersSupportTabProps> = ({
   };
 
   const handleToggleRole = async (u: CompetitionUserPublic) => {
+    if (busyUserId === u.id) return;
+    setBusyUserId(u.id);
     setFeedback(null);
     const nextRole: 'admin' | 'participant' = u.role === 'admin' ? 'participant' : 'admin';
+    // Optimistically reflect the new role immediately so the UI never feels stuck
+    setUsers((prev) =>
+      sortUsersList(prev.map((item) => (item.id === u.id ? { ...item, role: nextRole } : item)))
+    );
     try {
-      await competitionsApi.adminUpdateUserRole(u.id, nextRole);
+      const res = await competitionsApi.adminUpdateUserRole(u.id, nextRole);
+      setUsers((prev) =>
+        sortUsersList(prev.map((item) => (item.id === res.user.id ? { ...item, ...res.user } : item)))
+      );
       setFeedback({
         tone: 'ok',
         text:
           nextRole === 'admin'
-            ? `تم ترقية "${u.fullName}" إلى أدمن إضافي بنجاح.`
+            ? `تم ترقية "${u.fullName}" إلى أدمن إضافي بنجاح وحُفظت الصلاحية فوراً.`
             : `تم إرجاع "${u.fullName}" إلى حساب مشارك.`,
       });
-      loadUsers();
     } catch (err) {
+      // Revert optimistic update only on a genuine error
+      setUsers((prev) =>
+        sortUsersList(prev.map((item) => (item.id === u.id ? { ...item, role: u.role } : item)))
+      );
       setFeedback({
         tone: 'err',
         text: err instanceof Error ? err.message : 'تعذر تعديل صلاحية الحساب.',
       });
+    } finally {
+      setBusyUserId(null);
+    }
+  };
+
+  const handleToggleActive = async (u: CompetitionUserPublic) => {
+    if (busyUserId === u.id) return;
+    setBusyUserId(u.id);
+    setFeedback(null);
+    const prevActive = u.isActive;
+    setUsers((prev) =>
+      prev.map((item) => (item.id === u.id ? { ...item, isActive: !prevActive } : item))
+    );
+    try {
+      const res = await competitionsApi.adminToggleUserActive(u.id);
+      setUsers((prev) =>
+        prev.map((item) => (item.id === res.user.id ? { ...item, ...res.user } : item))
+      );
+    } catch (err) {
+      setUsers((prev) =>
+        prev.map((item) => (item.id === u.id ? { ...item, isActive: prevActive } : item))
+      );
+      setFeedback({
+        tone: 'err',
+        text: err instanceof Error ? err.message : 'تعذر تعديل الحالة.',
+      });
+    } finally {
+      setBusyUserId(null);
+    }
+  };
+
+  const handleConfirmDeleteUser = async () => {
+    if (!deleteTarget || deletingUser) return;
+    const target = deleteTarget;
+    setDeletingUser(true);
+    setBusyUserId(target.id);
+    setFeedback(null);
+    try {
+      await competitionsApi.adminDeleteUser(target.id);
+      setUsers((prev) => prev.filter((item) => item.id !== target.id));
+      setDeleteTarget(null);
+      setFeedback({
+        tone: 'ok',
+        text:
+          target.role === 'admin'
+            ? `تم حذف حساب الأدمن "${target.fullName}" نهائياً ومزامنة الحذف مع Google Sheets.`
+            : `تم حذف حساب المشارك "${target.fullName}" نهائياً ومزامنة الحذف مع Google Sheets.`,
+      });
+    } catch (err) {
+      setFeedback({
+        tone: 'err',
+        text: err instanceof Error ? err.message : 'تعذر حذف الحساب.',
+      });
+    } finally {
+      setDeletingUser(false);
+      setBusyUserId(null);
     }
   };
 
@@ -263,10 +350,11 @@ export const AdminUsersSupportTab: React.FC<AdminUsersSupportTabProps> = ({
               <h2 className="text-base font-bold text-[#0E2A47] dark:text-slate-100">
                 إدارة المشاركين وحسابات الأدمن
               </h2>
-              <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+              <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 leading-relaxed">
                 {isActorPrimaryAdmin
-                  ? 'بصفتك الأدمن الرئيسي يمكنك إضافة حسابات أدمن إضافية أو ترقية أي مشارك — ويتم الدخول بالاسم الثلاثي وكلمة المرور فقط.'
-                  : 'إضافة حسابات الأدمن أو تعديل صلاحياتهم متاحة للأدمن الرئيسي (جرجس سمير) فقط.'}
+                  ? 'بصفتك الأدمن الرئيسي يمكنك إضافة أو حذف حسابات الأدمن الأخرى والمشاركين وترقية أي مشارك.'
+                  : 'يمكنك إضافة أو حذف المشاركين فقط؛ حذف أو تعديل حساب الأدمن الرئيسي أو أي أدمن آخر متاح لـ (جرجس سمير) فقط.'}
+                {' '}كلمات المرور محفوظة بتشفير أحادي الاتجاه لحماية الحسابات فلا يمكن عرض كلمة المرور الحالية، ويمكنك تعيين ونسخ كلمة مرور جديدة من زر «كلمة مرور».
               </p>
             </div>
             <div className="flex flex-wrap items-center gap-2">
@@ -392,51 +480,64 @@ export const AdminUsersSupportTab: React.FC<AdminUsersSupportTabProps> = ({
                       <td className="p-3 font-mono">{u.attemptCount ?? 0}</td>
                       <td className="p-3">
                         <div className="flex flex-wrap items-center justify-center gap-1.5">
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setResetTarget(u);
-                              setNewPassword('');
-                            }}
-                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#0E2A47] text-white text-[11px] font-bold cursor-pointer whitespace-nowrap"
-                          >
-                            <KeyRound className="w-3 h-3" /> كلمة مرور
-                          </button>
+                          {canResetCompetitionUserPassword(currentUser, u) && (
+                            <button
+                              type="button"
+                              data-testid={`reset-pw-${u.id}`}
+                              onClick={() => {
+                                setResetTarget(u);
+                                setNewPassword('');
+                                setCopiedResetPw(false);
+                              }}
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#0E2A47] text-white text-[11px] font-bold cursor-pointer whitespace-nowrap"
+                            >
+                              <KeyRound className="w-3 h-3" /> كلمة مرور
+                            </button>
+                          )}
 
                           {isActorPrimaryAdmin && !isSelf && !isPrimary && !u.isImportedPlaceholder && (
                             <button
                               type="button"
+                              disabled={busyUserId === u.id}
                               data-testid={`toggle-role-${u.id}`}
                               onClick={() => handleToggleRole(u)}
-                              className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-[11px] font-bold cursor-pointer whitespace-nowrap border ${
+                              className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-[11px] font-bold cursor-pointer disabled:opacity-60 disabled:cursor-wait whitespace-nowrap border ${
                                 u.role === 'admin'
                                   ? 'border-amber-300 bg-amber-50 text-[#8B6514] dark:bg-amber-950/40 dark:text-[#F2D17B] dark:border-amber-800'
                                   : 'border-indigo-300 bg-indigo-50 text-indigo-800 dark:bg-indigo-950/40 dark:text-indigo-200 dark:border-indigo-800'
                               }`}
                             >
                               <ShieldCheck className="w-3 h-3" />
-                              {u.role === 'admin' ? 'إرجاع لمشارك' : 'ترقية لأدمن'}
+                              {busyUserId === u.id
+                                ? 'جاري التحديث...'
+                                : u.role === 'admin'
+                                ? 'إرجاع لمشارك'
+                                : 'ترقية لأدمن'}
                             </button>
                           )}
 
-                          {!isSelf && !isPrimary && (
+                          {canToggleCompetitionUserActive(currentUser, u) && (
                             <button
                               type="button"
-                              onClick={async () => {
-                                try {
-                                  await competitionsApi.adminToggleUserActive(u.id);
-                                  loadUsers();
-                                } catch (err) {
-                                  setFeedback({
-                                    tone: 'err',
-                                    text: err instanceof Error ? err.message : 'تعذر تعديل الحالة.',
-                                  });
-                                }
-                              }}
-                              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 text-[11px] font-bold cursor-pointer whitespace-nowrap"
+                              disabled={busyUserId === u.id}
+                              data-testid={`toggle-active-${u.id}`}
+                              onClick={() => handleToggleActive(u)}
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 text-[11px] font-bold cursor-pointer disabled:opacity-60 whitespace-nowrap"
                             >
                               {u.isActive ? <UserX className="w-3 h-3" /> : <UserCheck className="w-3 h-3" />}
                               {u.isActive ? 'إيقاف' : 'تفعيل'}
+                            </button>
+                          )}
+
+                          {canDeleteCompetitionUser(currentUser, u) && (
+                            <button
+                              type="button"
+                              disabled={busyUserId === u.id}
+                              data-testid={`delete-user-${u.id}`}
+                              onClick={() => setDeleteTarget(u)}
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-red-300 bg-red-50 hover:bg-red-100 text-red-700 dark:border-red-900 dark:bg-red-950/40 dark:text-red-300 dark:hover:bg-red-950/70 text-[11px] font-bold cursor-pointer disabled:opacity-60 whitespace-nowrap"
+                            >
+                              <Trash2 className="w-3 h-3" /> حذف
                             </button>
                           )}
                         </div>
@@ -631,18 +732,46 @@ export const AdminUsersSupportTab: React.FC<AdminUsersSupportTabProps> = ({
               <label className="block text-xs font-bold mb-1">
                 كلمة المرور الجديدة ({resetTarget.role === 'admin' ? '8 أحرف' : '6 أحرف'} على الأقل)
               </label>
-              <input
-                type="text"
-                required
-                minLength={resetTarget.role === 'admin' ? 8 : 6}
-                value={newPassword}
-                onChange={(e) => setNewPassword(e.target.value)}
-                placeholder="أدخل كلمة مرور جديدة"
-                className="w-full px-3 py-2 text-sm bg-[#FCF9F2]/60 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-xl"
-              />
+              <div className="flex items-center gap-2">
+                <input
+                  type="text"
+                  required
+                  minLength={resetTarget.role === 'admin' ? 8 : 6}
+                  value={newPassword}
+                  onChange={(e) => {
+                    setNewPassword(e.target.value);
+                    setCopiedResetPw(false);
+                  }}
+                  placeholder="أدخل كلمة مرور جديدة"
+                  className="flex-1 px-3 py-2 text-sm bg-[#FCF9F2]/60 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-xl"
+                />
+                <button
+                  type="button"
+                  data-testid="copy-reset-password-btn"
+                  disabled={!newPassword}
+                  onClick={async () => {
+                    const ok = await copyTextToClipboard(newPassword);
+                    if (ok) setCopiedResetPw(true);
+                  }}
+                  className="inline-flex items-center gap-1 px-3 py-2 text-xs font-bold rounded-xl border border-amber-300 bg-amber-50 text-[#0E2A47] hover:bg-amber-100 disabled:opacity-50 cursor-pointer whitespace-nowrap"
+                >
+                  {copiedResetPw ? <Check className="w-3.5 h-3.5 text-emerald-700" /> : <Copy className="w-3.5 h-3.5" />}
+                  {copiedResetPw ? 'تم النسخ' : 'نسخ'}
+                </button>
+              </div>
+              <p className="text-[11px] text-slate-500 mt-1.5">
+                انسخ كلمة المرور الجديدة قبل الحفظ لإرسالها للمستخدم؛ بعد الحفظ تُشفَّر ولا يمكن عرضها مرة أخرى.
+              </p>
             </div>
             <div className="flex justify-end gap-2">
-              <button type="button" onClick={() => setResetTarget(null)} className="px-4 py-2 text-xs font-bold rounded-xl border border-slate-300 cursor-pointer">
+              <button
+                type="button"
+                onClick={() => {
+                  setResetTarget(null);
+                  setCopiedResetPw(false);
+                }}
+                className="px-4 py-2 text-xs font-bold rounded-xl border border-slate-300 cursor-pointer"
+              >
                 إلغاء
               </button>
               <button type="submit" className="px-5 py-2 text-xs font-bold rounded-xl bg-gradient-to-l from-[#0E2A47] to-[#1E3A8A] text-white cursor-pointer">
@@ -650,6 +779,57 @@ export const AdminUsersSupportTab: React.FC<AdminUsersSupportTabProps> = ({
               </button>
             </div>
           </form>
+        </div>
+      )}
+
+      {/* Confirm Delete User Modal */}
+      {deleteTarget && (
+        <div
+          data-testid="confirm-delete-user-modal"
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/65"
+          role="dialog"
+          aria-modal="true"
+        >
+          <div className="w-full max-w-md bg-white dark:bg-slate-900 border border-red-200 dark:border-red-900 rounded-2xl p-5 space-y-4 shadow-2xl">
+            <div className="flex items-start gap-3">
+              <div className="p-2 rounded-xl bg-red-100 text-red-700 dark:bg-red-950/60 dark:text-red-300 shrink-0">
+                <Trash2 className="w-5 h-5" />
+              </div>
+              <div className="space-y-1">
+                <h3 className="text-base font-bold text-[#0E2A47] dark:text-slate-100">
+                  تأكيد حذف الحساب
+                </h3>
+                <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+                  هل أنت متأكد من حذف حساب{' '}
+                  <strong>{deleteTarget.fullName}</strong>{' '}
+                  ({deleteTarget.role === 'admin' ? 'أدمن إضافي' : 'مشارك'})؟
+                </p>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                  سيتم إيقاف جلسات هذا الحساب وحذفه نهائياً من النظام ومزامنة الحذف مع Google Sheets.
+                  تبقى سجلات المحاولات السابقة محفوظة في الأرشيف.
+                </p>
+              </div>
+            </div>
+            <div className="flex justify-end gap-2 pt-1">
+              <button
+                type="button"
+                disabled={deletingUser}
+                onClick={() => setDeleteTarget(null)}
+                className="px-4 py-2 text-xs font-bold rounded-xl border border-slate-300 dark:border-slate-700 cursor-pointer"
+              >
+                إلغاء
+              </button>
+              <button
+                type="button"
+                disabled={deletingUser}
+                data-testid="confirm-delete-user-btn"
+                onClick={handleConfirmDeleteUser}
+                className="px-5 py-2 text-xs font-bold rounded-xl bg-red-600 hover:bg-red-700 text-white cursor-pointer disabled:opacity-60"
+              >
+                {deletingUser ? 'جاري الحذف...' : 'نعم، احذف الحساب'}
+              </button>
+            </div>
+          </div>
         </div>
       )}
 

@@ -632,6 +632,10 @@ export const competitionsApi = {
       `/admin/users/${encodeURIComponent(id)}/toggle-active`,
       { method: 'PATCH' }
     ),
+  adminDeleteUser: (id: string) =>
+    apiRequest<{ ok: true }>(`/admin/users/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
 
   adminListSupport: () => apiRequest<{ ok: true; tickets: SupportTicket[] }>('/admin/support'),
   adminUpdateSupport: (id: string, payload: { status?: SupportTicketStatus; adminNote?: string }) =>

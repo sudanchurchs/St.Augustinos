@@ -47,7 +47,7 @@ var TELEGRAM_CHAT_IDS = [];
 // رابط Web App الخاص بمشروعك (محفوظ مسبقاً):
 var WEB_APP_URL = 'https://script.google.com/macros/s/AKfycbwa52cb5kJIOhtEI2Us07KZYuT7JCK00jU5xUSkBATMt6pbTUPIq3j4qN3Un0Ujtm7A/exec';
 var TELEGRAM_SUBS_SHEET = 'مشتركي التليجرام';
-var BOT_SCRIPT_VERSION = 'v15-competitions-images-anticheat';
+var BOT_SCRIPT_VERSION = 'v17-competitions-fast-role-delete';
 var BOT_LITE_CACHE_KEY = 'tg_bot_lite_v2';
 var BOT_SUBS_CACHE_KEY = 'tg_subs_v2';
 var BOT_TRACE_CACHE_KEY = 'tg_trace_v5';
@@ -1640,7 +1640,7 @@ function mergeTombstonesServer_(a, b) {
   return out;
 }
 
-function mergeListByIdServer_(existingList, incomingList, getTs, deletedIds, protectPrimary) {
+function mergeListByIdServer_(existingList, incomingList, getTs, deletedIds, protectPrimary, permanentTombstone) {
   var byId = {};
   var lists = [existingList || [], incomingList || []];
   for (var l = 0; l < lists.length; l++) {
@@ -1648,10 +1648,10 @@ function mergeListByIdServer_(existingList, incomingList, getTs, deletedIds, pro
     for (var i = 0; i < list.length; i++) {
       var item = list[i];
       if (!item || typeof item.id !== 'string' || !item.id) continue;
-      var isProt = protectPrimary && Boolean(item.isPrimaryAdmin);
+      var isProt = protectPrimary && (Boolean(item.isPrimaryAdmin) || (item.role === 'admin' && String(item.fullName || '').trim().indexOf('جرجس سمير') === 0));
       var itemTs = getTs(item);
       var delTs = parseIsoMsServer_(deletedIds[item.id]);
-      if (!isProt && delTs > 0 && delTs >= itemTs) {
+      if (!isProt && delTs > 0 && (permanentTombstone || delTs >= itemTs)) {
         delete byId[item.id];
         continue;
       }
@@ -1690,7 +1690,7 @@ function mergeCompetitionsDbsServer_(existing, incoming) {
     }, deletedIds, false).sort(function (a, b) { return (Number(a.sortOrder) || 0) - (Number(b.sortOrder) || 0); }),
     users: mergeListByIdServer_(existing.users, incoming.users, function (u) {
       return Math.max(parseIsoMsServer_(u.updatedAt), parseIsoMsServer_(u.createdAt));
-    }, deletedIds, true),
+    }, deletedIds, true, true),
     attempts: mergeListByIdServer_(existing.attempts, incoming.attempts, function (a) {
       return Math.max(parseIsoMsServer_(a.submittedAt), parseIsoMsServer_(a.lastSavedAt), parseIsoMsServer_(a.startedAt));
     }, deletedIds, false).sort(function (a, b) {
@@ -1755,8 +1755,19 @@ function handleCompetitionsPostAction_(action, payload) {
       payload.user.updatedAt = now;
       compUpsertById_(db.users, payload.user);
     } else if (action === 'comp_delete_user' && payload.id) {
-      db.users = db.users.filter(function (u) { return u.id !== payload.id || u.isPrimaryAdmin; });
-      compMarkDeleted_(db, String(payload.id));
+      var delUserId = String(payload.id);
+      var targetDelUser = null;
+      for (var du = 0; du < db.users.length; du++) {
+        if (db.users[du] && db.users[du].id === delUserId) {
+          targetDelUser = db.users[du];
+          break;
+        }
+      }
+      if (targetDelUser && (targetDelUser.isPrimaryAdmin || (targetDelUser.role === 'admin' && String(targetDelUser.fullName || '').trim().indexOf('جرجس سمير') === 0))) {
+        return { ok: false, scope: 'competitions', error: 'Cannot delete primary admin' };
+      }
+      db.users = db.users.filter(function (u) { return u.id !== delUserId; });
+      compMarkDeleted_(db, delUserId);
     } else if (action === 'comp_update_user_role' && payload.id) {
       for (var ur = 0; ur < db.users.length; ur++) {
         if (db.users[ur].id === payload.id && !db.users[ur].isPrimaryAdmin) {

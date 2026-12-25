@@ -1,6 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  canDeleteCompetitionUser,
+  canResetCompetitionUserPassword,
+  canToggleCompetitionUserActive,
   clampQuestionImageMaxHeight,
   clampQuestionImageWidth,
   computeAttemptSummaryStats,
@@ -213,3 +216,43 @@ test('question image sizing clamps and safe URL check behave strictly', () => {
   assert.equal(isSafeQuestionImageUrl(''), false);
 });
 
+test('competition user RBAC helpers enforce strict primary-admin vs secondary-admin rules', () => {
+  const primaryAdmin = { id: 'adm-primary', role: 'admin' as const, isPrimaryAdmin: true };
+  const adminA = { id: 'adm-a', role: 'admin' as const, isPrimaryAdmin: false };
+  const adminB = { id: 'adm-b', role: 'admin' as const, isPrimaryAdmin: false };
+  const participant = { id: 'usr-1', role: 'participant' as const, isPrimaryAdmin: false };
+
+  // Deletion rules
+  assert.equal(canDeleteCompetitionUser(primaryAdmin, primaryAdmin), false);
+  assert.equal(canDeleteCompetitionUser(primaryAdmin, adminA), true);
+  assert.equal(canDeleteCompetitionUser(primaryAdmin, participant), true);
+
+  assert.equal(canDeleteCompetitionUser(adminA, primaryAdmin), false);
+  assert.equal(canDeleteCompetitionUser(adminA, adminA), false);
+  assert.equal(canDeleteCompetitionUser(adminA, adminB), false);
+  assert.equal(canDeleteCompetitionUser(adminA, participant), true);
+
+  assert.equal(canDeleteCompetitionUser(participant, participant), false);
+  assert.equal(canDeleteCompetitionUser(participant, adminA), false);
+  assert.equal(canDeleteCompetitionUser(null, participant), false);
+
+  // Password reset rules
+  assert.equal(canResetCompetitionUserPassword(primaryAdmin, primaryAdmin), true);
+  assert.equal(canResetCompetitionUserPassword(primaryAdmin, adminA), true);
+  assert.equal(canResetCompetitionUserPassword(primaryAdmin, participant), true);
+
+  assert.equal(canResetCompetitionUserPassword(adminA, primaryAdmin), false);
+  assert.equal(canResetCompetitionUserPassword(adminA, adminB), false);
+  assert.equal(canResetCompetitionUserPassword(adminA, adminA), true);
+  assert.equal(canResetCompetitionUserPassword(adminA, participant), true);
+  assert.equal(canResetCompetitionUserPassword(participant, participant), false);
+
+  // Toggle-active rules
+  assert.equal(canToggleCompetitionUserActive(primaryAdmin, primaryAdmin), false);
+  assert.equal(canToggleCompetitionUserActive(primaryAdmin, adminA), true);
+  assert.equal(canToggleCompetitionUserActive(primaryAdmin, participant), true);
+  assert.equal(canToggleCompetitionUserActive(adminA, primaryAdmin), false);
+  assert.equal(canToggleCompetitionUserActive(adminA, adminB), false);
+  assert.equal(canToggleCompetitionUserActive(adminA, adminA), false);
+  assert.equal(canToggleCompetitionUserActive(adminA, participant), true);
+});

@@ -2573,9 +2573,22 @@ export function createCompetitionsRouter(): express.Router {
   admin.post('/users/:id/reset-password', (req: AuthedRequest, res) => {
     const newPassword = String(req.body?.newPassword || '');
     const db = loadCompetitionsDb();
+    const primaryAdminId = getPrimaryAdminId(db.users);
     const user = db.users.find((u) => u.id === req.params.id);
     if (!user) {
       res.status(404).json({ ok: false, error: 'المستخدم غير موجود.' });
+      return;
+    }
+    const targetIsPrimary = user.id === primaryAdminId || Boolean(user.isPrimaryAdmin);
+    if (
+      user.id !== req.compUser!.id &&
+      (targetIsPrimary || user.role === 'admin') &&
+      !isActorPrimaryAdmin(req.compUser!, db.users)
+    ) {
+      res.status(403).json({
+        ok: false,
+        error: 'إعادة تعيين كلمة مرور الأدمن الرئيسي أو أي أدمن آخر متاحة للأدمن الرئيسي (جرجس سمير) فقط.',
+      });
       return;
     }
     const minLen = user.role === 'admin' ? 8 : 6;
@@ -2619,8 +2632,15 @@ export function createCompetitionsRouter(): express.Router {
       res.status(400).json({ ok: false, error: 'لا يمكنك تعطيل حساب المسؤول الخاص بك.' });
       return;
     }
-    if (user.id === primaryAdminId) {
+    if (user.id === primaryAdminId || user.isPrimaryAdmin) {
       res.status(403).json({ ok: false, error: 'لا يمكن تعطيل حساب الأدمن الرئيسي.' });
+      return;
+    }
+    if (user.role === 'admin' && !isActorPrimaryAdmin(req.compUser!, db.users)) {
+      res.status(403).json({
+        ok: false,
+        error: 'تعطيل أو تفعيل حساب أدمن آخر متاح للأدمن الرئيسي (جرجس سمير) فقط.',
+      });
       return;
     }
     user.isActive = !user.isActive;
@@ -2642,6 +2662,47 @@ export function createCompetitionsRouter(): express.Router {
     const pub = toPublicUser(user);
     pub.isPrimaryAdmin = user.id === primaryAdminId;
     res.json({ ok: true, user: pub });
+  });
+
+  admin.delete('/users/:id', (req: AuthedRequest, res) => {
+    const db = loadCompetitionsDb();
+    const primaryAdminId = getPrimaryAdminId(db.users);
+    const idx = db.users.findIndex((u) => u.id === req.params.id);
+    if (idx === -1) {
+      res.status(404).json({ ok: false, error: 'الحساب غير موجود.' });
+      return;
+    }
+    const target = db.users[idx];
+    if (target.id === req.compUser!.id) {
+      res.status(400).json({ ok: false, error: 'لا يمكنك حذف حسابك الحالي.' });
+      return;
+    }
+    if (target.id === primaryAdminId || target.isPrimaryAdmin) {
+      res.status(403).json({ ok: false, error: 'لا يمكن حذف حساب الأدمن الرئيسي (جرجس سمير).' });
+      return;
+    }
+    if (target.role === 'admin' && !isActorPrimaryAdmin(req.compUser!, db.users)) {
+      res.status(403).json({
+        ok: false,
+        error: 'حذف حسابات الأدمن الأخرى متاح للأدمن الرئيسي (جرجس سمير) فقط.',
+      });
+      return;
+    }
+
+    db.users.splice(idx, 1);
+    revokeAllUserSessions(target.id);
+    appendAuditLog(db, {
+      actorId: req.compUser!.id,
+      actorName: req.compUser!.fullName,
+      actorRole: 'admin',
+      action: target.role === 'admin' ? 'حذف حساب أدمن إضافي' : 'حذف حساب مشارك',
+      entityType: 'user',
+      entityId: target.id,
+      entityTitle: target.fullName,
+      details: `${target.rawPhone ? `رقم الهاتف: ${target.rawPhone} — ` : ''}تم حذف الحساب وإيقاف جميع جلساته.`,
+    });
+    saveCompetitionsDb(db);
+    res.json({ ok: true });
   });
 
   // ---- SUPPORT TICKETS ----
