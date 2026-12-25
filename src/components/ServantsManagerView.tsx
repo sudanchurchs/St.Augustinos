@@ -47,7 +47,7 @@ var TELEGRAM_CHAT_IDS = [];
 // رابط Web App الخاص بمشروعك (محفوظ مسبقاً):
 var WEB_APP_URL = 'https://script.google.com/macros/s/AKfycbwa52cb5kJIOhtEI2Us07KZYuT7JCK00jU5xUSkBATMt6pbTUPIq3j4qN3Un0Ujtm7A/exec';
 var TELEGRAM_SUBS_SHEET = 'مشتركي التليجرام';
-var BOT_SCRIPT_VERSION = 'v17-competitions-fast-role-delete';
+var BOT_SCRIPT_VERSION = 'v18-competitions-single-primary-edit';
 var BOT_LITE_CACHE_KEY = 'tg_bot_lite_v2';
 var BOT_SUBS_CACHE_KEY = 'tg_subs_v2';
 var BOT_TRACE_CACHE_KEY = 'tg_trace_v5';
@@ -1640,6 +1640,49 @@ function mergeTombstonesServer_(a, b) {
   return out;
 }
 
+function hasRealCompPhoneServer_(u) {
+  if (!u) return false;
+  var rawDigits = String(u.rawPhone || '').replace(/\\D+/g, '');
+  if (rawDigits.length >= 7) return true;
+  var phoneStr = String(u.phone || '').trim().toLowerCase();
+  if (!phoneStr || phoneStr === 'admin-primary-gerges' || phoneStr.indexOf('nophone-') === 0 || phoneStr.indexOf('ph_') === 0) {
+    return false;
+  }
+  return phoneStr.replace(/\\D+/g, '').length >= 7;
+}
+
+function isLegacyDupGergesPhoneServer_(u) {
+  if (!u) return false;
+  var rd = String(u.rawPhone || '').replace(/\\D+/g, '');
+  var pd = String(u.phone || '').replace(/\\D+/g, '');
+  return rd === '01000000001' || rd === '201000000001' || rd === '1000000001' ||
+         pd === '01000000001' || pd === '201000000001' || pd === '1000000001';
+}
+
+function isPrimaryAdminServer_(u) {
+  if (!u || u.role !== 'admin') return false;
+  if (u.id === 'u-primary') return false;
+  if (isLegacyDupGergesPhoneServer_(u)) return false;
+  if (hasRealCompPhoneServer_(u)) return false;
+  if (u.id === 'usr-adm-primary' || u.id === 'admin-primary') return true;
+  return Boolean(u.isPrimaryAdmin);
+}
+
+function resolvePrimaryAdminIdServer_(users) {
+  if (!Array.isArray(users)) return null;
+  for (var i = 0; i < users.length; i++) {
+    if (users[i] && users[i].id === 'usr-adm-primary' && isPrimaryAdminServer_(users[i])) {
+      return users[i].id;
+    }
+  }
+  for (var j = 0; j < users.length; j++) {
+    if (users[j] && isPrimaryAdminServer_(users[j])) {
+      return users[j].id;
+    }
+  }
+  return null;
+}
+
 function mergeListByIdServer_(existingList, incomingList, getTs, deletedIds, protectPrimary, permanentTombstone) {
   var byId = {};
   var lists = [existingList || [], incomingList || []];
@@ -1648,7 +1691,7 @@ function mergeListByIdServer_(existingList, incomingList, getTs, deletedIds, pro
     for (var i = 0; i < list.length; i++) {
       var item = list[i];
       if (!item || typeof item.id !== 'string' || !item.id) continue;
-      var isProt = protectPrimary && (Boolean(item.isPrimaryAdmin) || (item.role === 'admin' && String(item.fullName || '').trim().indexOf('جرجس سمير') === 0));
+      var isProt = protectPrimary && isPrimaryAdminServer_(item);
       var itemTs = getTs(item);
       var delTs = parseIsoMsServer_(deletedIds[item.id]);
       if (!isProt && delTs > 0 && (permanentTombstone || delTs >= itemTs)) {
@@ -1688,9 +1731,16 @@ function mergeCompetitionsDbsServer_(existing, incoming) {
     questions: mergeListByIdServer_(existing.questions, incoming.questions, function (q) {
       return Math.max(parseIsoMsServer_(q.updatedAt), parseIsoMsServer_(q.createdAt), inUp >= exUp ? inUp : exUp);
     }, deletedIds, false).sort(function (a, b) { return (Number(a.sortOrder) || 0) - (Number(b.sortOrder) || 0); }),
-    users: mergeListByIdServer_(existing.users, incoming.users, function (u) {
-      return Math.max(parseIsoMsServer_(u.updatedAt), parseIsoMsServer_(u.createdAt));
-    }, deletedIds, true, true),
+    users: (function () {
+      var mergedUsers = mergeListByIdServer_(existing.users, incoming.users, function (u) {
+        return Math.max(parseIsoMsServer_(u.updatedAt), parseIsoMsServer_(u.createdAt));
+      }, deletedIds, true, true);
+      var singlePrimaryId = resolvePrimaryAdminIdServer_(mergedUsers);
+      for (var mu = 0; mu < mergedUsers.length; mu++) {
+        mergedUsers[mu].isPrimaryAdmin = (singlePrimaryId !== null && mergedUsers[mu].id === singlePrimaryId);
+      }
+      return mergedUsers;
+    })(),
     attempts: mergeListByIdServer_(existing.attempts, incoming.attempts, function (a) {
       return Math.max(parseIsoMsServer_(a.submittedAt), parseIsoMsServer_(a.lastSavedAt), parseIsoMsServer_(a.startedAt));
     }, deletedIds, false).sort(function (a, b) {
@@ -1763,15 +1813,16 @@ function handleCompetitionsPostAction_(action, payload) {
           break;
         }
       }
-      if (targetDelUser && (targetDelUser.isPrimaryAdmin || (targetDelUser.role === 'admin' && String(targetDelUser.fullName || '').trim().indexOf('جرجس سمير') === 0))) {
+      if (targetDelUser && isPrimaryAdminServer_(targetDelUser)) {
         return { ok: false, scope: 'competitions', error: 'Cannot delete primary admin' };
       }
       db.users = db.users.filter(function (u) { return u.id !== delUserId; });
       compMarkDeleted_(db, delUserId);
     } else if (action === 'comp_update_user_role' && payload.id) {
       for (var ur = 0; ur < db.users.length; ur++) {
-        if (db.users[ur].id === payload.id && !db.users[ur].isPrimaryAdmin) {
+        if (db.users[ur].id === payload.id && !isPrimaryAdminServer_(db.users[ur])) {
           db.users[ur].role = payload.role === 'admin' ? 'admin' : 'participant';
+          db.users[ur].isPrimaryAdmin = false;
           db.users[ur].updatedAt = now;
           break;
         }
@@ -1786,7 +1837,7 @@ function handleCompetitionsPostAction_(action, payload) {
       }
     } else if (action === 'comp_toggle_user_active' && payload.id) {
       for (var ut = 0; ut < db.users.length; ut++) {
-        if (db.users[ut].id === payload.id && !db.users[ut].isPrimaryAdmin) {
+        if (db.users[ut].id === payload.id && !isPrimaryAdminServer_(db.users[ut])) {
           db.users[ut].isActive = payload.isActive !== undefined ? Boolean(payload.isActive) : !db.users[ut].isActive;
           db.users[ut].updatedAt = now;
           break;

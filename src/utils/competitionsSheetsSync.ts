@@ -8,6 +8,10 @@ import type {
   ImportBatchRecord,
   SupportTicket,
 } from '../types/competitions';
+import {
+  isPrimaryAdminUserRecord,
+  resolvePrimaryAdminId,
+} from './competitionsShared';
 
 export const COMPETITIONS_CLOUD_STORAGE_KEY = 'st_aug_cloud_sync_v4';
 export const DEFAULT_COMPETITIONS_SHEETS_URL =
@@ -95,9 +99,7 @@ function mergeTombstones(
 }
 
 function isProtectedPrimaryAdminRecord(u: SyncableCompetitionUser | null | undefined): boolean {
-  if (!u) return false;
-  if (Boolean(u.isPrimaryAdmin)) return true;
-  return u.role === 'admin' && String(u.fullName || '').trim().startsWith('جرجس سمير');
+  return isPrimaryAdminUserRecord(u);
 }
 
 function mergeEntitiesById<T extends { id: string }>(
@@ -175,7 +177,7 @@ export function mergeCompetitionsDbs(
     deletedIds
   ).sort((a, b) => (a.sortOrder ?? 0) - (b.sortOrder ?? 0));
 
-  const users = mergeEntitiesById(
+  const mergedUsersRaw = mergeEntitiesById(
     local.users,
     remote.users,
     (u) => Math.max(parseIsoMs(u.updatedAt), parseIsoMs(u.createdAt)),
@@ -185,6 +187,12 @@ export function mergeCompetitionsDbs(
       permanentTombstone: true,
     }
   );
+  const singlePrimaryId = resolvePrimaryAdminId(mergedUsersRaw);
+  const users = mergedUsersRaw.map((u) => {
+    const shouldBePrimary = singlePrimaryId !== null && u.id === singlePrimaryId;
+    if (Boolean(u.isPrimaryAdmin) === shouldBePrimary) return u;
+    return { ...u, isPrimaryAdmin: shouldBePrimary };
+  });
 
   const attempts = mergeEntitiesById(
     local.attempts,

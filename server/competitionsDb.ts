@@ -40,6 +40,8 @@ const DEFAULT_PRIMARY_ADMIN_NAME = 'جرجس سمير';
 const DEFAULT_PRIMARY_ADMIN_PASSWORD_HASH =
   '10aa3b59dbd77c1ea1c42c77fefcfe44:9bf3a3a2ebf61847b50de94df9243d63e99166245eac27eb17a26b09cfca2e66aed2202bf537e5b3e7c42c467ea65715600ad0cdee3e883871a373ea1822cae7';
 
+const SEED_BASELINE_ISO = '2026-01-01T00:00:00.000Z';
+
 function createDefaultPrimaryAdmin(now: string): CompetitionsDatabase['users'][number] {
   return {
     id: 'usr-adm-primary',
@@ -60,7 +62,6 @@ function ensurePrimaryAdminSeeded(db: CompetitionsDatabase): boolean {
   const envCfg = getEnvAdminConfig();
   if (envCfg.password) return false;
   if (db.adminClaimed || db.users.some((u) => u.role === 'admin')) return false;
-  const now = new Date().toISOString();
   const existing = db.users.find(
     (u) =>
       !u.isImportedPlaceholder &&
@@ -71,9 +72,9 @@ function ensurePrimaryAdminSeeded(db: CompetitionsDatabase): boolean {
     existing.isPrimaryAdmin = true;
     existing.isActive = true;
     existing.passwordHash = DEFAULT_PRIMARY_ADMIN_PASSWORD_HASH;
-    existing.updatedAt = now;
+    existing.updatedAt = SEED_BASELINE_ISO;
   } else {
-    db.users.push(createDefaultPrimaryAdmin(now));
+    db.users.push(createDefaultPrimaryAdmin(SEED_BASELINE_ISO));
   }
   db.adminClaimed = true;
   return true;
@@ -110,7 +111,7 @@ function atomicWriteJson(targetPath: string, data: unknown): void {
  *   OR claims their own password on first run via the inline Admin Setup form.
  */
 function buildInitialSeedDatabase(): CompetitionsDatabase {
-  const now = new Date().toISOString();
+  const now = SEED_BASELINE_ISO;
   const seriesId = 'series-matthew-demo';
 
   const series: CompetitionSeries[] = [
@@ -359,10 +360,55 @@ export function loadCompetitionsDb(): CompetitionsDatabase {
   return dbCache;
 }
 
-export function saveCompetitionsDb(db: CompetitionsDatabase): void {
+export function nextMonotonicIso(
+  ...isoCandidates: Array<string | null | undefined>
+): string {
+  let maxMs = Date.now();
+  for (const iso of isoCandidates) {
+    if (!iso) continue;
+    const ms = Date.parse(iso);
+    if (Number.isFinite(ms) && ms >= maxMs) {
+      maxMs = ms + 1;
+    }
+  }
+  return new Date(maxMs).toISOString();
+}
+
+export function markDbDeleted(
+  db: CompetitionsDatabase,
+  id: string,
+  ...itemIsoCandidates: Array<string | null | undefined>
+): void {
+  if (!db.deletedIds) db.deletedIds = {};
+  db.deletedIds[id] = nextMonotonicIso(db.deletedIds[id], db.updatedAt, ...itemIsoCandidates);
+}
+
+type DbSavedHook = (db: CompetitionsDatabase) => void;
+let dbSavedHook: DbSavedHook | null = null;
+
+export function registerCompetitionsDbSavedHook(hook: DbSavedHook | null): void {
+  dbSavedHook = hook;
+}
+
+export function saveCompetitionsDb(
+  db: CompetitionsDatabase,
+  options?: { skipSheetsPush?: boolean }
+): void {
+  if (!options?.skipSheetsPush) {
+    db.version = (Number(db.version) || 0) + 1;
+    db.updatedAt = nextMonotonicIso(db.updatedAt);
+  }
+  if (!db.deletedIds) db.deletedIds = {};
   dbCache = db;
   atomicWriteJson(DB_FILE, db);
   broadcastCompetitionsUpdate();
+  if (!options?.skipSheetsPush && dbSavedHook) {
+    try {
+      dbSavedHook(db);
+    } catch {
+      // never fail a local API write due to background Sheets scheduling
+    }
+  }
 }
 
 export function appendAuditLog(

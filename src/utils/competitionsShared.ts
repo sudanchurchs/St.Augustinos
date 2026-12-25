@@ -836,13 +836,143 @@ export interface CompetitionUserRbacRef {
   id: string;
   role: 'admin' | 'participant';
   isPrimaryAdmin?: boolean;
+  fullName?: string;
+  phone?: string;
+  rawPhone?: string;
+}
+
+/**
+ * Returns true if the account has an actual phone number (ignoring internal placeholders like admin-primary-gerges / nophone-*).
+ */
+export function hasRealCompetitionPhone(
+  u: { phone?: string | null; rawPhone?: string | null } | null | undefined
+): boolean {
+  if (!u) return false;
+  const rawDigits = normalizePhoneDigitsOnly(String(u.rawPhone || ''));
+  if (rawDigits.length >= 7) return true;
+  const phoneStr = String(u.phone || '').trim().toLowerCase();
+  if (!phoneStr || phoneStr === 'admin-primary-gerges' || phoneStr.startsWith('nophone-') || phoneStr.startsWith('ph_')) {
+    return false;
+  }
+  return normalizePhoneDigitsOnly(phoneStr).length >= 7;
+}
+
+/**
+ * Returns true if the phone digits represent the legacy duplicate account 01000000001 (+201000000001).
+ */
+function isLegacyDuplicateGergesPhone(u: { phone?: string | null; rawPhone?: string | null }): boolean {
+  const rawDigits = normalizePhoneDigitsOnly(String(u.rawPhone || ''));
+  const phoneDigits = normalizePhoneDigitsOnly(String(u.phone || ''));
+  return (
+    rawDigits === '01000000001' ||
+    rawDigits === '201000000001' ||
+    rawDigits === '1000000001' ||
+    phoneDigits === '01000000001' ||
+    phoneDigits === '201000000001' ||
+    phoneDigits === '1000000001'
+  );
+}
+
+/**
+ * Canonical SINGLE primary admin rule across client, server, Sheets sync, and Apps Script:
+ * ONLY the "جرجس سمير" admin account WITHOUT a phone number (usr-adm-primary / no real phone) is primary.
+ * Any duplicate account with the same name that carries a phone number (including 01000000001 / u-primary)
+ * is strictly a non-primary admin and can be edited or deleted by the primary admin.
+ */
+export function isPrimaryAdminUserRecord(
+  u: CompetitionUserRbacRef | null | undefined
+): boolean {
+  if (!u || u.role !== 'admin') return false;
+  if (u.id === 'u-primary') return false;
+  if (isLegacyDuplicateGergesPhone(u)) return false;
+  if (hasRealCompetitionPhone(u)) return false;
+  if (u.id === 'usr-adm-primary' || u.id === 'admin-primary') return true;
+  if (Boolean(u.isPrimaryAdmin)) return true;
+  return false;
+}
+
+/**
+ * Resolves the single primary admin user ID from a list of users.
+ */
+export function resolvePrimaryAdminId(
+  users: CompetitionUserRbacRef[]
+): string | null {
+  const canonical = users.find((u) => u.id === 'usr-adm-primary' && isPrimaryAdminUserRecord(u));
+  if (canonical) return canonical.id;
+  const matched = users.find((u) => isPrimaryAdminUserRecord(u));
+  return matched?.id ?? null;
+}
+
+/**
+ * Normalizes a user's stored phone into international digits suitable for tel: and https://wa.me/ links.
+ */
+export function normalizeContactPhoneDigits(
+  rawPhone?: string | null,
+  phone?: string | null
+): { intlDigits: string; telHref: string; waHref: string } | null {
+  if (!hasRealCompetitionPhone({ rawPhone, phone })) return null;
+  const candidate = normalizePhoneDigitsOnly(String(rawPhone || '').trim()) || normalizePhoneDigitsOnly(String(phone || '').trim());
+  if (!candidate || candidate.length < 7) return null;
+
+  let intlDigits = candidate;
+  if (intlDigits.startsWith('00')) {
+    intlDigits = intlDigits.slice(2);
+  } else if (intlDigits.length === 11 && intlDigits.startsWith('01')) {
+    // Egypt local mobile (01XXXXXXXXX -> 201XXXXXXXXX)
+    intlDigits = `20${intlDigits.slice(1)}`;
+  } else if (intlDigits.length === 10 && intlDigits.startsWith('1')) {
+    intlDigits = `20${intlDigits}`;
+  } else if (intlDigits.length === 10 && intlDigits.startsWith('09')) {
+    // Sudan local mobile (09XXXXXXXX -> 2499XXXXXXXX)
+    intlDigits = `249${intlDigits.slice(1)}`;
+  } else if (intlDigits.length === 9 && intlDigits.startsWith('9')) {
+    intlDigits = `249${intlDigits}`;
+  }
+
+  // Strictly digits only to avoid any unsafe URL injection
+  intlDigits = intlDigits.replace(/\D+/g, '');
+  if (intlDigits.length < 7 || intlDigits.length > 16) return null;
+
+  return {
+    intlDigits,
+    telHref: `tel:+${intlDigits}`,
+    waHref: `https://wa.me/${intlDigits}`,
+  };
+}
+
+export function buildCallUrl(rawPhone?: string | null, phone?: string | null): string | null {
+  return normalizeContactPhoneDigits(rawPhone, phone)?.telHref ?? null;
+}
+
+export function buildWhatsAppUrl(
+  rawPhone?: string | null,
+  phone?: string | null,
+  prefillMessage?: string
+): string | null {
+  const info = normalizeContactPhoneDigits(rawPhone, phone);
+  if (!info) return null;
+  const cleanMsg = String(prefillMessage || '').trim();
+  if (!cleanMsg) return info.waHref;
+  return `${info.waHref}?text=${encodeURIComponent(cleanMsg)}`;
+}
+
+/**
+ * Edit RBAC matrix:
+ * - Only the primary admin (جرجس سمير without phone) can edit participant & admin account details.
+ */
+export function canEditCompetitionUser(
+  actor: CompetitionUserRbacRef | null | undefined,
+  target: CompetitionUserRbacRef | null | undefined
+): boolean {
+  if (!actor || !target || actor.role !== 'admin') return false;
+  return Boolean(actor.isPrimaryAdmin);
 }
 
 /**
  * Deletion RBAC matrix:
  * - Nobody can delete their own account.
- * - Nobody can delete the primary admin (جرجس سمير).
- * - Only the primary admin can delete other admin accounts.
+ * - Nobody can delete the primary admin (جرجس سمير without phone).
+ * - Only the primary admin can delete other admin accounts (including duplicate accounts with a phone number).
  * - Both primary admin and additional admins can delete participants.
  */
 export function canDeleteCompetitionUser(

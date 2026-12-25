@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createCompetitionsRouter } from './server/competitionsRouter.ts';
 import { loadCompetitionsDb } from './server/competitionsDb.ts';
+import { startServerSheetsLiveSync } from './server/competitionsSheetsBridge.ts';
 import { getCoverMimeTypeFromExt, injectCompetitionOgMeta } from './server/competitionsCovers.ts';
 import {
   COMPETITION_PREVIEW_SITE_NAME,
@@ -91,8 +92,9 @@ function buildCompetitionOgHtml(
 }
 
 async function startServer() {
-  // Ensure competitions database initializes cleanly on startup
+  // Ensure competitions database initializes cleanly and starts live Google Sheets sync
   loadCompetitionsDb();
+  startServerSheetsLiveSync();
 
   const app = express();
   app.set('trust proxy', 1);

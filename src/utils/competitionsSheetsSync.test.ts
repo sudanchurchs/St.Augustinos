@@ -222,3 +222,46 @@ test('mergeCompetitionsDbs keeps local promotion on timestamp tie and permanentl
   assert.ok(merged.users.some((u) => u.fullName === 'جرجس سمير'));
 });
 
+test('mergeCompetitionsDbs keeps ONLY phone-less جرجس سمير primary and permanently deletes u-primary (01000000001)', () => {
+  const realPrimary = {
+    id: 'usr-adm-primary',
+    fullName: 'جرجس سمير',
+    phone: 'admin-primary-gerges',
+    rawPhone: '',
+    passwordHash: 'h0',
+    role: 'admin' as const,
+    isPrimaryAdmin: true,
+    isActive: true,
+    createdAt: '2026-12-20T10:00:00.000Z',
+    updatedAt: '2026-12-20T10:00:00.000Z',
+  };
+  const dup = {
+    id: 'u-primary',
+    fullName: 'جرجس سمير',
+    phone: '201000000001',
+    rawPhone: '01000000001',
+    passwordHash: 'h1',
+    role: 'admin' as const,
+    isPrimaryAdmin: true,
+    isActive: true,
+    createdAt: '2026-12-20T10:00:00.000Z',
+    updatedAt: '2026-12-20T10:00:00.000Z',
+  };
+
+  // Without tombstone: only usr-adm-primary has isPrimaryAdmin === true
+  const normalized = mergeCompetitionsDbs(
+    baseDb({ users: [realPrimary, dup] }),
+    baseDb({ users: [realPrimary, dup] })
+  );
+  assert.equal(normalized.users.find((u) => u.id === 'usr-adm-primary')?.isPrimaryAdmin, true);
+  assert.equal(normalized.users.find((u) => u.id === 'u-primary')?.isPrimaryAdmin, false);
+
+  // With tombstone: u-primary is permanently deleted while usr-adm-primary stays intact
+  const deleted = mergeCompetitionsDbs(
+    baseDb({ users: [realPrimary], deletedIds: { 'u-primary': '2026-12-25T12:00:00.000Z' } }),
+    baseDb({ users: [realPrimary, dup] })
+  );
+  assert.equal(deleted.users.some((u) => u.id === 'u-primary'), false);
+  assert.equal(deleted.users.some((u) => u.id === 'usr-adm-primary'), true);
+});
+

@@ -46,7 +46,7 @@ export function useCompetitionsSync(
       document.addEventListener('visibilitychange', onVis);
       window.addEventListener('focus', onFocusLocal);
       window.addEventListener('online', onFocusLocal);
-      const timer = window.setInterval(() => void pollSheets(), 10000);
+      const timer = window.setInterval(() => void pollSheets(), 3000);
       return () => {
         closedLocal = true;
         window.clearInterval(timer);

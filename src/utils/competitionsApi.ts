@@ -617,6 +617,20 @@ export const competitionsApi = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+  adminUpdateUser: (
+    id: string,
+    payload: {
+      fullName: string;
+      phone?: string;
+      role?: 'admin' | 'participant';
+      isActive?: boolean;
+      newPassword?: string;
+    }
+  ) =>
+    apiRequest<{ ok: true; user: CompetitionUserPublic }>(
+      `/admin/users/${encodeURIComponent(id)}`,
+      { method: 'PATCH', body: JSON.stringify(payload) }
+    ),
   adminUpdateUserRole: (id: string, role: 'admin' | 'participant') =>
     apiRequest<{ ok: true; user: CompetitionUserPublic }>(
       `/admin/users/${encodeURIComponent(id)}/role`,

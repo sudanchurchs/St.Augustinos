@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import { describe, it } from 'node:test';
 import type { CompetitionPart, CompetitionQuestion } from '../src/types/competitions.ts';
 import {
@@ -157,6 +158,21 @@ describe('Phone normalization & password hashing', () => {
     assert.ok(hash.includes(':'));
     assert.equal(verifyPassword('MyStrongP@ss1', hash), true);
     assert.equal(verifyPassword('WrongPassword', hash), false);
+  });
+
+  it('verifies synced GitHub Pages client SHA-256 hashes safely and rejects invalid inputs', () => {
+    const localSalt = 'local_abc123def';
+    const localHex = crypto.createHash('sha256').update(`${localSalt}:Pass1234`).digest('hex');
+    assert.equal(verifyPassword('Pass1234', `${localSalt}:${localHex}`), true);
+    assert.equal(verifyPassword('Wrong123', `${localSalt}:${localHex}`), false);
+
+    const adminSalt = 'st_aug_admin_salt_v1_4c7e1';
+    const adminHex = crypto.createHash('sha256').update(`${adminSalt}:AdminPass1`).digest('hex');
+    assert.equal(verifyPassword('AdminPass1', `${adminSalt}:${adminHex}`), true);
+    assert.equal(verifyPassword('WrongAdmin', `${adminSalt}:${adminHex}`), false);
+
+    assert.equal(verifyPassword('Pass1234', 'local_bad:nothex'), false);
+    assert.equal(verifyPassword('Pass1234', 'plainpassword'), false);
   });
 });
 

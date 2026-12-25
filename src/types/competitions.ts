@@ -355,6 +355,7 @@ export interface CompetitionsSettings {
 
 export interface CompetitionsDatabase {
   version: number;
+  updatedAt?: string;
   adminClaimed: boolean;
   series: CompetitionSeries[];
   competitions: CompetitionPart[];
@@ -365,6 +366,8 @@ export interface CompetitionsDatabase {
   auditLogs: AuditLogEntry[];
   imports: ImportBatchRecord[];
   settings: CompetitionsSettings;
+  settingsUpdatedAt?: string;
+  deletedIds?: Record<string, string>;
 }
 
 export interface CompetitionSessionRecord {

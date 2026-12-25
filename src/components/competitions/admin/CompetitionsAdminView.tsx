@@ -477,6 +477,7 @@ export const CompetitionsAdminView: React.FC<CompetitionsAdminViewProps> = ({
         <AdminUsersSupportTab
           section="users"
           currentUser={currentUser}
+          refreshTick={refreshTick}
           prefillSearch={prefillResetPhone}
           onClearPrefill={() => setPrefillResetPhone('')}
           onMetaChanged={onMetaChanged}
@@ -486,6 +487,7 @@ export const CompetitionsAdminView: React.FC<CompetitionsAdminViewProps> = ({
         <AdminUsersSupportTab
           section="support"
           currentUser={currentUser}
+          refreshTick={refreshTick}
           prefillSearch=""
           onClearPrefill={() => {}}
           onMetaChanged={() => {
@@ -498,6 +500,7 @@ export const CompetitionsAdminView: React.FC<CompetitionsAdminViewProps> = ({
         <AdminUsersSupportTab
           section="settings"
           currentUser={currentUser}
+          refreshTick={refreshTick}
           prefillSearch=""
           onClearPrefill={() => {}}
           onMetaChanged={onMetaChanged}

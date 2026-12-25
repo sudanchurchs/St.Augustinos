@@ -6,6 +6,8 @@ import {
   DatabaseBackup,
   KeyRound,
   MessageSquareHeart,
+  Pencil,
+  Phone,
   Search,
   Settings,
   Shield,
@@ -25,7 +27,10 @@ import type {
 } from '../../../types/competitions';
 import { competitionsApi } from '../../../utils/competitionsApi';
 import {
+  buildCallUrl,
+  buildWhatsAppUrl,
   canDeleteCompetitionUser,
+  canEditCompetitionUser,
   canResetCompetitionUserPassword,
   canToggleCompetitionUserActive,
   copyTextToClipboard,
@@ -33,10 +38,12 @@ import {
   SUPPORT_STATUS_LABELS,
   SUPPORT_TYPE_LABELS,
 } from '../../../utils/competitionsShared';
+import { WhatsAppLogo } from '../WhatsAppLogo';
 
 interface AdminUsersSupportTabProps {
   section: 'users' | 'support' | 'settings';
   currentUser: CompetitionUserPublic;
+  refreshTick?: number;
   prefillSearch: string;
   onClearPrefill: () => void;
   onMetaChanged: () => void;
@@ -46,6 +53,7 @@ interface AdminUsersSupportTabProps {
 export const AdminUsersSupportTab: React.FC<AdminUsersSupportTabProps> = ({
   section,
   currentUser,
+  refreshTick = 0,
   prefillSearch,
   onClearPrefill,
   onMetaChanged,
@@ -63,6 +71,17 @@ export const AdminUsersSupportTab: React.FC<AdminUsersSupportTabProps> = ({
   const [deleteTarget, setDeleteTarget] = useState<CompetitionUserPublic | null>(null);
   const [deletingUser, setDeletingUser] = useState(false);
   const [busyUserId, setBusyUserId] = useState<string | null>(null);
+
+  // Edit User modal (Primary Admin only)
+  const [editTarget, setEditTarget] = useState<CompetitionUserPublic | null>(null);
+  const [editName, setEditName] = useState('');
+  const [editPhone, setEditPhone] = useState('');
+  const [editRole, setEditRole] = useState<'admin' | 'participant'>('participant');
+  const [editActive, setEditActive] = useState(true);
+  const [editPassword, setEditPassword] = useState('');
+  const [copiedEditPw, setCopiedEditPw] = useState(false);
+  const [editError, setEditError] = useState('');
+  const [editSubmitting, setEditSubmitting] = useState(false);
 
   // Create User / Additional Admin modal
   const isActorPrimaryAdmin = Boolean(currentUser.isPrimaryAdmin);
@@ -132,6 +151,27 @@ export const AdminUsersSupportTab: React.FC<AdminUsersSupportTabProps> = ({
     if (section === 'settings') loadSettingsAndLogs();
   }, [section, loadUsers, loadSupport, loadSettingsAndLogs]);
 
+  // Live silent refresh when server broadcasts a sync update (e.g. from GitHub Pages / Google Sheets)
+  useEffect(() => {
+    if (!refreshTick) return;
+    if (busyUserId || deletingUser || createOpen || resetTarget || deleteTarget || editTarget) return;
+    if (section === 'users') void loadUsers();
+    else if (section === 'support') void loadSupport();
+    else if (section === 'settings') void loadSettingsAndLogs();
+  }, [
+    refreshTick,
+    section,
+    busyUserId,
+    deletingUser,
+    createOpen,
+    resetTarget,
+    deleteTarget,
+    editTarget,
+    loadUsers,
+    loadSupport,
+    loadSettingsAndLogs,
+  ]);
+
   const handleResetPw = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!resetTarget) return;
@@ -158,6 +198,62 @@ export const AdminUsersSupportTab: React.FC<AdminUsersSupportTabProps> = ({
     setCreateConfirm('');
     setCreateError('');
     setCreateOpen(true);
+  };
+
+  const openEditModal = (u: CompetitionUserPublic) => {
+    if (!canEditCompetitionUser(currentUser, u)) return;
+    setEditTarget(u);
+    setEditName(u.fullName);
+    setEditPhone(u.rawPhone || '');
+    setEditRole(u.role);
+    setEditActive(u.isActive);
+    setEditPassword('');
+    setCopiedEditPw(false);
+    setEditError('');
+  };
+
+  const handleSaveEditUser = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editTarget || editSubmitting) return;
+    setEditError('');
+    setEditSubmitting(true);
+    setBusyUserId(editTarget.id);
+    try {
+      const payload: {
+        fullName: string;
+        phone?: string;
+        role?: 'admin' | 'participant';
+        isActive?: boolean;
+        newPassword?: string;
+      } = {
+        fullName: editName,
+        phone: editPhone.trim(),
+      };
+      if (!editTarget.isPrimaryAdmin && editTarget.id !== currentUser.id) {
+        payload.role = editRole;
+        payload.isActive = editActive;
+      }
+      if (editPassword.trim()) {
+        payload.newPassword = editPassword;
+      }
+      const res = await competitionsApi.adminUpdateUser(editTarget.id, payload);
+      setUsers((prev) =>
+        sortUsersList(prev.map((item) => (item.id === res.user.id ? { ...item, ...res.user } : item)))
+      );
+      setFeedback({
+        tone: 'ok',
+        text: `تم تحديث بيانات "${res.user.fullName}" وحفظها ومزامنتها فوراً.`,
+      });
+      setEditTarget(null);
+      setEditPassword('');
+      setCopiedEditPw(false);
+      onMetaChanged();
+    } catch (err) {
+      setEditError(err instanceof Error ? err.message : 'تعذر تعديل بيانات الحساب.');
+    } finally {
+      setEditSubmitting(false);
+      setBusyUserId(null);
+    }
   };
 
   const sortUsersList = useCallback((list: CompetitionUserPublic[]) => {
@@ -421,21 +517,28 @@ export const AdminUsersSupportTab: React.FC<AdminUsersSupportTabProps> = ({
             <table className="w-full text-xs border-collapse">
               <thead className="bg-[#FCF9F2] dark:bg-slate-950">
                 <tr>
-                  <th className="p-3 text-start font-bold">الاسم الثلاثي</th>
-                  <th className="p-3 text-start font-bold">الصلاحية</th>
-                  <th className="p-3 text-start font-bold">رقم التليفون</th>
-                  <th className="p-3 text-start font-bold">الحالة</th>
-                  <th className="p-3 text-start font-bold">المحاولات</th>
-                  <th className="p-3 text-center font-bold">إجراءات</th>
+                  <th className="p-3 text-start font-bold whitespace-nowrap">الاسم الثلاثي</th>
+                  <th className="p-3 text-start font-bold whitespace-nowrap">الصلاحية</th>
+                  <th className="p-3 text-start font-bold whitespace-nowrap">رقم التليفون</th>
+                  <th className="p-3 text-center font-bold whitespace-nowrap">التواصل</th>
+                  <th className="p-3 text-center font-bold whitespace-nowrap">الحالة</th>
+                  <th className="p-3 text-center font-bold whitespace-nowrap">المحاولات</th>
+                  <th className="p-3 text-center font-bold whitespace-nowrap">إجراءات</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
                 {filteredUsers.map((u) => {
                   const isSelf = u.id === currentUser.id;
                   const isPrimary = Boolean(u.isPrimaryAdmin);
+                  const callUrl = buildCallUrl(u.rawPhone, u.phone);
+                  const waUrl = buildWhatsAppUrl(
+                    u.rawPhone,
+                    u.phone,
+                    `سلام ونعمة يا ${u.fullName}، بخصوص مسابقات أسرة القديس أغسطينوس`
+                  );
                   return (
-                    <tr key={u.id}>
-                      <td className="p-3 font-bold">
+                    <tr key={u.id} className="align-middle">
+                      <td className="p-3 font-bold whitespace-nowrap">
                         <span>{u.fullName}</span>
                         {isSelf && (
                           <span className="ms-1.5 px-1.5 py-0.5 rounded bg-blue-100 text-blue-800 dark:bg-blue-950/60 dark:text-blue-200 text-[10px]">
@@ -448,7 +551,7 @@ export const AdminUsersSupportTab: React.FC<AdminUsersSupportTabProps> = ({
                           </span>
                         )}
                       </td>
-                      <td className="p-3">
+                      <td className="p-3 whitespace-nowrap">
                         {isPrimary ? (
                           <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[#0E2A47] text-[#F2D17B] text-[10px] font-bold whitespace-nowrap">
                             <ShieldCheck className="w-3 h-3" /> الأدمن الرئيسي
@@ -463,10 +566,57 @@ export const AdminUsersSupportTab: React.FC<AdminUsersSupportTabProps> = ({
                           </span>
                         )}
                       </td>
-                      <td className="p-3 font-mono" dir="ltr">
-                        {u.rawPhone || '—'}
+                      <td className="p-3 whitespace-nowrap">
+                        {!u.rawPhone && !callUrl ? (
+                          <span className="font-mono text-slate-400">—</span>
+                        ) : (
+                          <span
+                            className="inline-block font-mono text-[11px] font-semibold tabular-nums whitespace-nowrap"
+                            dir="ltr"
+                          >
+                            {u.rawPhone || u.phone}
+                          </span>
+                        )}
                       </td>
-                      <td className="p-3">
+                      <td className="p-3 whitespace-nowrap">
+                        {callUrl || waUrl ? (
+                          <div className="flex items-center justify-center gap-1.5 whitespace-nowrap">
+                            {callUrl ? (
+                              <a
+                                href={callUrl}
+                                data-testid={`call-user-${u.id}`}
+                                title={`اتصال بـ ${u.fullName}`}
+                                aria-label={`اتصال بـ ${u.fullName}`}
+                                className="inline-flex items-center justify-center gap-1 min-w-[68px] px-2.5 py-1 rounded-lg bg-sky-50 hover:bg-sky-100 text-sky-800 border border-sky-200 dark:bg-sky-950/50 dark:text-sky-200 dark:border-sky-800 text-[10px] font-bold whitespace-nowrap shrink-0"
+                              >
+                                <Phone className="w-3 h-3 shrink-0" />
+                                <span>اتصال</span>
+                              </a>
+                            ) : (
+                              <span className="inline-block min-w-[68px]" aria-hidden="true" />
+                            )}
+                            {waUrl ? (
+                              <a
+                                href={waUrl}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                data-testid={`wa-user-${u.id}`}
+                                title={`مراسلة ${u.fullName} على واتساب`}
+                                aria-label={`مراسلة ${u.fullName} على واتساب`}
+                                className="inline-flex items-center justify-center gap-1 min-w-[74px] px-2.5 py-1 rounded-lg bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 dark:bg-emerald-950/50 dark:text-emerald-200 dark:border-emerald-800 text-[10px] font-bold whitespace-nowrap shrink-0"
+                              >
+                                <WhatsAppLogo className="w-3.5 h-3.5 shrink-0" />
+                                <span>واتساب</span>
+                              </a>
+                            ) : (
+                              <span className="inline-block min-w-[74px]" aria-hidden="true" />
+                            )}
+                          </div>
+                        ) : (
+                          <span className="block text-center font-mono text-slate-400">—</span>
+                        )}
+                      </td>
+                      <td className="p-3 text-center whitespace-nowrap">
                         <span
                           className={`px-2 py-0.5 rounded text-[10px] font-bold ${
                             u.isActive
@@ -477,9 +627,21 @@ export const AdminUsersSupportTab: React.FC<AdminUsersSupportTabProps> = ({
                           {u.isActive ? 'نشط' : 'موقوف'}
                         </span>
                       </td>
-                      <td className="p-3 font-mono">{u.attemptCount ?? 0}</td>
+                      <td className="p-3 text-center font-mono whitespace-nowrap">{u.attemptCount ?? 0}</td>
                       <td className="p-3">
                         <div className="flex flex-wrap items-center justify-center gap-1.5">
+                          {canEditCompetitionUser(currentUser, u) && (
+                            <button
+                              type="button"
+                              disabled={busyUserId === u.id}
+                              data-testid={`edit-user-${u.id}`}
+                              onClick={() => openEditModal(u)}
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-amber-300 bg-amber-50 hover:bg-amber-100 text-[#0E2A47] dark:border-amber-700 dark:bg-amber-950/40 dark:text-[#F2D17B] text-[11px] font-bold cursor-pointer disabled:opacity-60 whitespace-nowrap"
+                            >
+                              <Pencil className="w-3 h-3" /> تعديل
+                            </button>
+                          )}
+
                           {canResetCompetitionUserPassword(currentUser, u) && (
                             <button
                               type="button"
@@ -586,6 +748,36 @@ export const AdminUsersSupportTab: React.FC<AdminUsersSupportTabProps> = ({
                     </div>
 
                     <div className="flex flex-wrap items-center gap-2">
+                      {(() => {
+                        const callUrl = buildCallUrl(t.phone);
+                        const waUrl = buildWhatsAppUrl(
+                          t.phone,
+                          null,
+                          `سلام ونعمة يا ${t.fullName}، ردًا على رسالتك في دعم المسابقات`
+                        );
+                        return (
+                          <>
+                            {callUrl && (
+                              <a
+                                href={callUrl}
+                                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-sky-50 hover:bg-sky-100 text-sky-800 border border-sky-200 dark:bg-sky-950/50 dark:text-sky-200 dark:border-sky-800 text-[11px] font-bold"
+                              >
+                                <Phone className="w-3 h-3" /> اتصال
+                              </a>
+                            )}
+                            {waUrl && (
+                              <a
+                                href={waUrl}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 dark:bg-emerald-950/50 dark:text-emerald-200 dark:border-emerald-800 text-[11px] font-bold"
+                              >
+                                <WhatsAppLogo className="w-3.5 h-3.5" /> واتساب
+                              </a>
+                            )}
+                          </>
+                        );
+                      })()}
                       {t.type === 'forgot_password' && (
                         <button
                           type="button"
@@ -987,6 +1179,161 @@ export const AdminUsersSupportTab: React.FC<AdminUsersSupportTabProps> = ({
                   : createRole === 'admin'
                   ? 'إنشاء حساب الأدمن'
                   : 'إنشاء حساب المشارك'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Edit User Modal (Primary Admin Only) */}
+      {editTarget && (
+        <div
+          data-testid="admin-edit-user-modal"
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/65 overflow-y-auto"
+          role="dialog"
+          aria-modal="true"
+        >
+          <form
+            onSubmit={handleSaveEditUser}
+            noValidate
+            className="w-full max-w-md bg-white dark:bg-slate-900 border border-amber-300/80 dark:border-slate-700 rounded-2xl p-5 space-y-4 shadow-2xl my-auto"
+          >
+            <div className="flex items-start justify-between gap-2">
+              <div>
+                <h3 className="text-base font-bold text-[#0E2A47] dark:text-slate-100">
+                  تعديل بيانات الحساب
+                </h3>
+                <p className="text-[11px] text-slate-500 mt-0.5">
+                  تُطبّق التعديلات فوراً على الحساب والمحاولات وقاعدة البيانات ورابط GitHub.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setEditTarget(null)}
+                aria-label="إغلاق"
+                className="p-1 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div>
+              <label className="block text-xs font-bold mb-1">
+                {editRole === 'admin' ? 'اسم الأدمن' : 'الاسم الكامل / الثلاثي'}
+              </label>
+              <input
+                type="text"
+                required
+                data-testid="edit-user-name-input"
+                value={editName}
+                onChange={(e) => setEditName(e.target.value)}
+                className="w-full px-3 py-2 text-sm bg-[#FCF9F2]/60 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-xl"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-bold mb-1">
+                رقم التليفون{' '}
+                {editTarget.isPrimaryAdmin && (
+                  <span className="font-normal text-amber-700 dark:text-amber-300">
+                    (الحساب الرئيسي يبقى بدون رقم تليفون)
+                  </span>
+                )}
+              </label>
+              <input
+                type="tel"
+                dir="ltr"
+                disabled={Boolean(editTarget.isPrimaryAdmin)}
+                data-testid="edit-user-phone-input"
+                value={editPhone}
+                onChange={(e) => setEditPhone(e.target.value)}
+                placeholder={editTarget.isPrimaryAdmin ? 'بدون رقم تليفون' : '01XXXXXXXXX / +2499XXXXXXXX'}
+                className="w-full px-3 py-2 text-sm text-left font-mono bg-[#FCF9F2]/60 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-xl disabled:opacity-60"
+              />
+            </div>
+
+            {!editTarget.isPrimaryAdmin && editTarget.id !== currentUser.id && (
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-bold mb-1">الصلاحية</label>
+                  <select
+                    data-testid="edit-user-role-select"
+                    value={editRole}
+                    onChange={(e) => setEditRole(e.target.value as 'admin' | 'participant')}
+                    className="w-full px-3 py-2 text-xs font-bold bg-[#FCF9F2]/60 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-xl"
+                  >
+                    <option value="participant">مشارك</option>
+                    <option value="admin">أدمن إضافي</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs font-bold mb-1">حالة الحساب</label>
+                  <select
+                    data-testid="edit-user-active-select"
+                    value={editActive ? 'active' : 'inactive'}
+                    onChange={(e) => setEditActive(e.target.value === 'active')}
+                    className="w-full px-3 py-2 text-xs font-bold bg-[#FCF9F2]/60 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-xl"
+                  >
+                    <option value="active">نشط</option>
+                    <option value="inactive">موقوف</option>
+                  </select>
+                </div>
+              </div>
+            )}
+
+            <div>
+              <label className="block text-xs font-bold mb-1">
+                كلمة مرور جديدة <span className="font-normal text-slate-400">(اختياري — اتركها فارغة لعدم التغيير)</span>
+              </label>
+              <div className="flex items-center gap-2">
+                <input
+                  type="text"
+                  data-testid="edit-user-password-input"
+                  value={editPassword}
+                  onChange={(e) => {
+                    setEditPassword(e.target.value);
+                    setCopiedEditPw(false);
+                  }}
+                  placeholder={editRole === 'admin' ? '8 أحرف على الأقل' : '6 أحرف على الأقل'}
+                  className="flex-1 px-3 py-2 text-sm bg-[#FCF9F2]/60 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-xl"
+                />
+                <button
+                  type="button"
+                  disabled={!editPassword}
+                  onClick={async () => {
+                    const ok = await copyTextToClipboard(editPassword);
+                    if (ok) setCopiedEditPw(true);
+                  }}
+                  className="inline-flex items-center gap-1 px-3 py-2 text-xs font-bold rounded-xl border border-amber-300 bg-amber-50 text-[#0E2A47] hover:bg-amber-100 disabled:opacity-50 cursor-pointer whitespace-nowrap"
+                >
+                  {copiedEditPw ? <Check className="w-3.5 h-3.5 text-emerald-700" /> : <Copy className="w-3.5 h-3.5" />}
+                  {copiedEditPw ? 'تم' : 'نسخ'}
+                </button>
+              </div>
+            </div>
+
+            {editError && (
+              <p role="alert" className="p-2.5 rounded-xl bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900 text-xs font-bold text-red-700 dark:text-red-300">
+                {editError}
+              </p>
+            )}
+
+            <div className="flex justify-end gap-2 pt-1">
+              <button
+                type="button"
+                disabled={editSubmitting}
+                onClick={() => setEditTarget(null)}
+                className="px-4 py-2 text-xs font-bold rounded-xl border border-slate-300 dark:border-slate-700 cursor-pointer"
+              >
+                إلغاء
+              </button>
+              <button
+                type="submit"
+                disabled={editSubmitting}
+                data-testid="edit-user-submit-btn"
+                className="px-5 py-2 text-xs font-bold rounded-xl bg-gradient-to-l from-[#0E2A47] to-[#1E3A8A] text-white cursor-pointer disabled:opacity-60"
+              >
+                {editSubmitting ? 'جاري الحفظ...' : 'حفظ التعديلات'}
               </button>
             </div>
           </form>

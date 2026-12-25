@@ -203,11 +203,22 @@ export function hashPassword(password: string): string {
  */
 export function verifyPassword(password: string, storedHash: string): boolean {
   if (!password || !storedHash || !storedHash.includes(':')) return false;
-  const parts = storedHash.split(':');
-  if (parts.length !== 2) return false;
-  const [salt, expectedHex] = parts;
-  if (!salt || !expectedHex) return false;
+  const idx = storedHash.indexOf(':');
+  if (idx <= 0) return false;
+  const salt = storedHash.slice(0, idx);
+  const expectedHex = storedHash.slice(idx + 1);
+  if (!salt || !expectedHex || expectedHex.includes(':')) return false;
   try {
+    // Support accounts synced from the static GitHub Pages client store (local_*/st_aug_*:sha256hex)
+    if (
+      (salt.startsWith('local_') || salt.startsWith('st_aug_')) &&
+      /^[0-9a-f]{64}$/i.test(expectedHex)
+    ) {
+      const derived = crypto.createHash('sha256').update(`${salt}:${password}`).digest();
+      const expected = Buffer.from(expectedHex, 'hex');
+      if (derived.length !== expected.length) return false;
+      return crypto.timingSafeEqual(derived, expected);
+    }
     const derived = crypto.scryptSync(password, salt, 64);
     const expected = Buffer.from(expectedHex, 'hex');
     if (derived.length !== expected.length) return false;

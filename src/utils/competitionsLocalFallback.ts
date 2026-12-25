@@ -26,6 +26,7 @@ import {
   getCompetitionSlugAliases,
   isWrittenAnswerCorrect,
   normalizeQuestionImageFit,
+  resolvePrimaryAdminId,
 } from './competitionsShared';
 import { clampMaxViolations, computeAiCheatRiskAssessment } from './antiCheat';
 import {
@@ -1842,10 +1843,7 @@ export async function handleLocalCompetitionsRequest(
     }
     if (pathname === '/admin/users' && method === 'GET') {
       const q = (params.get('search') || '').trim().toLowerCase();
-      const primaryId =
-        db.users.find((u) => u.role === 'admin' && u.isPrimaryAdmin)?.id ||
-        db.users.find((u) => u.role === 'admin' && normalizeName(u.fullName).startsWith('جرجس سمير'))?.id ||
-        null;
+      const primaryId = resolvePrimaryAdminId(db.users);
       const users = db.users
         .filter((u) => !q || u.fullName.toLowerCase().includes(q) || u.rawPhone.includes(q))
         .map((u) => {
@@ -1853,7 +1851,7 @@ export async function handleLocalCompetitionsRequest(
             u,
             db.attempts.filter((a) => a.userId === u.id && a.status !== 'in_progress').length
           );
-          pub.isPrimaryAdmin = Boolean(u.isPrimaryAdmin) || (primaryId !== null && u.id === primaryId);
+          pub.isPrimaryAdmin = primaryId !== null && u.id === primaryId;
           return pub;
         })
         .sort((a, b) => {
@@ -1863,13 +1861,9 @@ export async function handleLocalCompetitionsRequest(
         });
       return { ok: true, users };
     }
-    const primaryAdminIdLocal =
-      db.users.find((u) => u.role === 'admin' && u.isPrimaryAdmin)?.id ||
-      db.users.find((u) => u.role === 'admin' && normalizeName(u.fullName).startsWith('جرجس سمير'))?.id ||
-      null;
+    const primaryAdminIdLocal = resolvePrimaryAdminId(db.users);
     const actorIsPrimaryLocal =
-      Boolean(adminUser.isPrimaryAdmin) ||
-      (primaryAdminIdLocal !== null && adminUser.id === primaryAdminIdLocal);
+      primaryAdminIdLocal !== null && adminUser.id === primaryAdminIdLocal;
     if (pathname === '/admin/users' && method === 'POST') {
       const role = body.role === 'admin' ? 'admin' : 'participant';
       if (role === 'admin' && !actorIsPrimaryLocal) {
@@ -1912,6 +1906,133 @@ export async function handleLocalCompetitionsRequest(
       saveDbImmediateBackground(db);
       return { ok: true, user: toPublicUser(newUser, 0) };
     }
+    const userEditMatch = pathname.match(/^\/admin\/users\/([^/]+)$/);
+    if (userEditMatch && method === 'PATCH') {
+      if (!actorIsPrimaryLocal) {
+        fail('تعديل بيانات المشاركين والأدمن متاح فقط للأدمن الرئيسي (جرجس سمير).', 403);
+      }
+      const targetId = decodeURIComponent(userEditMatch[1]);
+      const target = db.users.find((u) => u.id === targetId);
+      if (!target) fail('الحساب غير موجود.', 404);
+      const targetIsPrimary = primaryAdminIdLocal !== null && target.id === primaryAdminIdLocal;
+
+      let nextRole: 'admin' | 'participant' = target.role;
+      if (body.role !== undefined) {
+        if (body.role !== 'admin' && body.role !== 'participant') fail('نوع الصلاحية غير صالح.', 400);
+        if (targetIsPrimary && body.role !== 'admin') fail('لا يمكن تغيير صلاحية الأدمن الرئيسي.', 403);
+        if (target.id === adminUser.id && body.role !== target.role) fail('لا يمكنك تعديل صلاحية حسابك الحالي.', 400);
+        nextRole = body.role;
+      }
+
+      let nextActive = target.isActive;
+      if (body.isActive !== undefined) {
+        if (targetIsPrimary && !body.isActive) fail('لا يمكن إيقاف حساب الأدمن الرئيسي.', 403);
+        if (target.id === adminUser.id && !body.isActive) fail('لا يمكنك إيقاف حسابك الحالي.', 400);
+        nextActive = Boolean(body.isActive);
+      }
+
+      const rawFullName = body.fullName !== undefined ? String(body.fullName) : target.fullName;
+      const isNameChanged = normalizeName(rawFullName) !== normalizeName(target.fullName);
+      let finalFullName = target.fullName;
+      if (isNameChanged || !target.fullName) {
+        const nc =
+          nextRole === 'admin'
+            ? validateAdminName(rawFullName)
+            : validateTripartiteName(rawFullName);
+        if (!nc.ok) fail(nc.error, 400);
+        const dup = db.users.find(
+          (u) => u.id !== target.id && !u.isImportedPlaceholder && normalizeName(u.fullName) === normalizeName(nc.fullName)
+        );
+        if (dup && !targetIsPrimary) fail('يوجد حساب مسجل بهذا الاسم بالفعل.', 409);
+        finalFullName = nc.fullName;
+      }
+
+      const oldRawPhone = target.rawPhone;
+      let finalPhone = target.phone;
+      let finalRawPhone = target.rawPhone;
+      if (body.phone !== undefined) {
+        const rawPhoneInput = String(body.phone ?? '').trim();
+        if (rawPhoneInput !== String(target.rawPhone || '').trim()) {
+          if (targetIsPrimary && rawPhoneInput.length > 0) {
+            fail('الحساب الرئيسي (جرجس سمير) يجب أن يبقى بدون رقم تليفون لتمييزه عن باقي الحسابات.', 400);
+          }
+          if (!rawPhoneInput) {
+            finalRawPhone = '';
+            finalPhone = targetIsPrimary ? 'admin-primary-gerges' : makeId('ph');
+          } else {
+            const pc = normalizePhone(rawPhoneInput);
+            if (!pc.ok) fail(pc.error, 400);
+            const dupPhone = db.users.find(
+              (u) => u.id !== target.id && !u.isImportedPlaceholder && u.phone === pc.phone
+            );
+            if (dupPhone) fail('رقم التليفون مستخدم بالفعل بحساب آخر.', 409);
+            finalPhone = pc.phone;
+            finalRawPhone = pc.rawPhone;
+          }
+        }
+      }
+
+      let passwordChanged = false;
+      const newPw = body.newPassword !== undefined ? String(body.newPassword) : '';
+      if (newPw) {
+        const minLen = nextRole === 'admin' ? 8 : 6;
+        if (newPw.length < minLen) {
+          fail(
+            nextRole === 'admin'
+              ? 'كلمة مرور الأدمن يجب أن تكون 8 أحرف على الأقل.'
+              : 'كلمة مرور المشارك يجب أن تكون 6 أحرف على الأقل.',
+            400
+          );
+        }
+        target.passwordHash = await hashPassword(newPw);
+        target.isImportedPlaceholder = false;
+        passwordChanged = true;
+      }
+
+      const nameChangedReal = target.fullName !== finalFullName;
+      const phoneChangedReal = target.rawPhone !== finalRawPhone || target.phone !== finalPhone;
+      target.fullName = finalFullName;
+      target.phone = finalPhone;
+      target.rawPhone = finalRawPhone;
+      target.role = nextRole;
+      target.isActive = nextActive;
+      target.isPrimaryAdmin = targetIsPrimary;
+      target.updatedAt = nextMonotonicIso(target.updatedAt, target.createdAt, db.updatedAt);
+
+      if (nameChangedReal || phoneChangedReal) {
+        for (const att of db.attempts) {
+          if (att.userId === target.id) {
+            att.userFullName = finalFullName;
+            att.userPhone = finalRawPhone || finalPhone;
+            att.lastSavedAt = target.updatedAt;
+          }
+        }
+        for (const tkt of db.supportTickets) {
+          if ((oldRawPhone && tkt.phone === oldRawPhone) || tkt.userId === target.id) {
+            tkt.fullName = finalFullName;
+            if (finalRawPhone) tkt.phone = finalRawPhone;
+            tkt.updatedAt = target.updatedAt;
+          }
+        }
+      }
+
+      db.auditLogs.unshift({
+        id: makeId('log'),
+        action: 'تعديل بيانات حساب',
+        entityType: 'user',
+        entityId: target.id,
+        entityTitle: target.fullName,
+        actorId: adminUser.id,
+        actorName: adminUser.fullName,
+        actorRole: adminUser.role,
+        details: `${finalRawPhone ? `الهاتف: ${finalRawPhone} · ` : ''}الصلاحية: ${nextRole === 'admin' ? (targetIsPrimary ? 'أدمن رئيسي' : 'أدمن إضافي') : 'مشارك'} · الحالة: ${nextActive ? 'نشط' : 'موقوف'}${passwordChanged ? ' · تم تغيير كلمة المرور' : ''}`,
+        createdAt: target.updatedAt,
+      });
+      saveDbImmediateBackground(db);
+      const pub = toPublicUser(target, db.attempts.filter((a) => a.userId === target.id && a.status !== 'in_progress').length);
+      pub.isPrimaryAdmin = targetIsPrimary;
+      return { ok: true, user: pub };
+    }
     const userRoleMatch = pathname.match(/^\/admin\/users\/([^/]+)\/role$/);
     if (userRoleMatch && method === 'PATCH') {
       if (!actorIsPrimaryLocal) {
@@ -1919,11 +2040,12 @@ export async function handleLocalCompetitionsRequest(
       }
       const target = db.users.find((u) => u.id === decodeURIComponent(userRoleMatch[1]));
       if (!target) fail('الحساب غير موجود.', 404);
-      if (target.isPrimaryAdmin || target.id === primaryAdminIdLocal) {
+      if (primaryAdminIdLocal !== null && target.id === primaryAdminIdLocal) {
         fail('لا يمكن تغيير صلاحية الأدمن الرئيسي.', 400);
       }
       const nextRole = body.role === 'admin' ? 'admin' : 'participant';
       target.role = nextRole;
+      target.isPrimaryAdmin = false;
       target.updatedAt = nextMonotonicIso(target.updatedAt, target.createdAt, db.updatedAt);
       db.auditLogs.unshift({
         id: makeId('log'),
@@ -1947,7 +2069,7 @@ export async function handleLocalCompetitionsRequest(
     if (userResetPwMatch && method === 'POST') {
       const target = db.users.find((u) => u.id === decodeURIComponent(userResetPwMatch[1]));
       if (!target) fail('الحساب غير موجود.', 404);
-      const targetIsPrimary = Boolean(target.isPrimaryAdmin) || target.id === primaryAdminIdLocal;
+      const targetIsPrimary = primaryAdminIdLocal !== null && target.id === primaryAdminIdLocal;
       if ((targetIsPrimary || target.role === 'admin') && target.id !== adminUser.id && !actorIsPrimaryLocal) {
         fail('إعادة تعيين كلمة مرور الأدمن الرئيسي أو أي أدمن آخر متاحة للأدمن الرئيسي (جرجس سمير) فقط.', 403);
       }
@@ -1982,7 +2104,7 @@ export async function handleLocalCompetitionsRequest(
     if (userToggleMatch && method === 'PATCH') {
       const target = db.users.find((u) => u.id === decodeURIComponent(userToggleMatch[1]));
       if (!target) fail('الحساب غير موجود.', 404);
-      if (target.isPrimaryAdmin || target.id === primaryAdminIdLocal) {
+      if (primaryAdminIdLocal !== null && target.id === primaryAdminIdLocal) {
         fail('لا يمكن إيقاف حساب الأدمن الرئيسي.', 403);
       }
       if (target.id === adminUser.id) fail('لا يمكنك إيقاف حسابك الحالي.', 400);
@@ -2016,7 +2138,7 @@ export async function handleLocalCompetitionsRequest(
       if (idx === -1) fail('الحساب غير موجود.', 404);
       const target = db.users[idx];
       if (target.id === adminUser.id) fail('لا يمكنك حذف حسابك الحالي.', 400);
-      if (target.isPrimaryAdmin || target.id === primaryAdminIdLocal) {
+      if (primaryAdminIdLocal !== null && target.id === primaryAdminIdLocal) {
         fail('لا يمكن حذف حساب الأدمن الرئيسي (جرجس سمير).', 403);
       }
       if (target.role === 'admin' && !actorIsPrimaryLocal) {

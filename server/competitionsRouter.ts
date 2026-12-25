@@ -24,6 +24,7 @@ import {
   clampQuestionImageMaxHeight,
   clampQuestionImageWidth,
   normalizeQuestionImageFit,
+  resolvePrimaryAdminId,
 } from '../src/utils/competitionsShared.ts';
 import {
   appendAuditLog,
@@ -35,6 +36,8 @@ import {
   isAdminConfigured,
   isGateSessionValid,
   loadCompetitionsDb,
+  markDbDeleted,
+  nextMonotonicIso,
   revokeAllUserSessions,
   revokeGateSession,
   revokeSession,
@@ -42,6 +45,7 @@ import {
   toPublicUser,
   verifyCompetitionsGatePassword,
 } from './competitionsDb.ts';
+import { ensureSheetsPullFresh } from './competitionsSheetsBridge.ts';
 import {
   buildCompetitionSlug,
   computeExactPercentage,
@@ -287,24 +291,13 @@ function ensureEnvAdminUserInDb(): CompetitionUser | null {
 }
 
 function getPrimaryAdminId(users: CompetitionUser[]): string | null {
-  const explicit = users.find((u) => u.role === 'admin' && u.isPrimaryAdmin);
-  if (explicit) return explicit.id;
-  const gergesAdmin = users.find(
-    (u) =>
-      u.role === 'admin' &&
-      normalizeCompetitionName(u.fullName).startsWith('جرجس سمير')
-  );
-  if (gergesAdmin) return gergesAdmin.id;
-  const admins = users
-    .filter((u) => u.role === 'admin')
-    .sort((a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime());
-  return admins[0]?.id ?? null;
+  return resolvePrimaryAdminId(users);
 }
 
 function isActorPrimaryAdmin(actor: CompetitionUser, users: CompetitionUser[]): boolean {
   if (actor.role !== 'admin') return false;
   const primaryId = getPrimaryAdminId(users);
-  return actor.id === primaryId || Boolean(actor.isPrimaryAdmin);
+  return primaryId !== null && actor.id === primaryId;
 }
 
 function buildPublicCompetitionSummary(
@@ -691,7 +684,7 @@ export function createCompetitionsRouter(): express.Router {
     });
   });
 
-  router.post('/auth/login', (req, res) => {
+  router.post('/auth/login', async (req, res) => {
     const ip = getClientIp(req);
     const rawName = String(req.body?.fullName || '');
     const normalizedName = normalizeCompetitionName(rawName);
@@ -710,6 +703,7 @@ export function createCompetitionsRouter(): express.Router {
       return;
     }
 
+    await ensureSheetsPullFresh(1500).catch(() => {});
     const db = loadCompetitionsDb();
 
     // Check env-configured admin credentials first (overrides any fallback hash)
@@ -1411,7 +1405,8 @@ export function createCompetitionsRouter(): express.Router {
   const admin = express.Router();
   admin.use(requireAdmin);
 
-  admin.get('/overview', (_req, res) => {
+  admin.get('/overview', async (_req, res) => {
+    await ensureSheetsPullFresh(1500).catch(() => {});
     const db = loadCompetitionsDb();
     const completed = db.attempts.filter((a) => a.status !== 'in_progress').map(hydrateAttemptStarFields);
     const avgStars =
@@ -1537,6 +1532,7 @@ export function createCompetitionsRouter(): express.Router {
       return;
     }
     db.series.splice(idx, 1);
+    markDbDeleted(db, item.id, item.updatedAt, item.createdAt);
     appendAuditLog(db, {
       actorId: req.compUser!.id,
       actorName: req.compUser!.fullName,
@@ -1944,7 +1940,12 @@ export function createCompetitionsRouter(): express.Router {
       return;
     }
     const comp = db.competitions[idx];
+    const removedQuestions = db.questions.filter((q) => q.competitionId === comp.id);
+    const removedAttempts = db.attempts.filter((a) => a.competitionId === comp.id);
     db.competitions.splice(idx, 1);
+    markDbDeleted(db, comp.id, comp.updatedAt, comp.createdAt);
+    for (const q of removedQuestions) markDbDeleted(db, q.id, q.updatedAt, q.createdAt);
+    for (const a of removedAttempts) markDbDeleted(db, a.id, a.submittedAt, a.lastSavedAt, a.startedAt);
     db.questions = db.questions.filter((q) => q.competitionId !== comp.id);
     db.attempts = db.attempts.filter((a) => a.competitionId !== comp.id);
     appendAuditLog(db, {
@@ -2176,6 +2177,7 @@ export function createCompetitionsRouter(): express.Router {
     }
 
     db.questions.splice(idx, 1);
+    markDbDeleted(db, q.id, q.updatedAt, q.createdAt);
     const siblings = db.questions
       .filter((item) => item.competitionId === q.competitionId)
       .sort((a, b) => a.sortOrder - b.sortOrder);
@@ -2323,6 +2325,7 @@ export function createCompetitionsRouter(): express.Router {
       return;
     }
     const [removed] = db.attempts.splice(idx, 1);
+    markDbDeleted(db, removed.id, removed.submittedAt, removed.lastSavedAt, removed.startedAt);
     const reason = String(req.body?.reason || req.query.reason || 'حذف إداري / سماح بإعادة الحل').trim();
     appendAuditLog(db, {
       actorId: req.compUser!.id,
@@ -2366,7 +2369,8 @@ export function createCompetitionsRouter(): express.Router {
   });
 
   // ---- USERS & ADMINS ----
-  admin.get('/users', (req, res) => {
+  admin.get('/users', async (req, res) => {
+    await ensureSheetsPullFresh(1500).catch(() => {});
     const db = loadCompetitionsDb();
     const primaryAdminId = getPrimaryAdminId(db.users);
     const rawSearch = String(req.query.search || '').trim();
@@ -2504,6 +2508,196 @@ export function createCompetitionsRouter(): express.Router {
     res.status(201).json({ ok: true, user: toPublicUser(newUser, 0) });
   });
 
+  admin.patch('/users/:id', (req: AuthedRequest, res) => {
+    const db = loadCompetitionsDb();
+    if (!isActorPrimaryAdmin(req.compUser!, db.users)) {
+      res.status(403).json({
+        ok: false,
+        error: 'تعديل بيانات المشاركين والأدمن متاح فقط للأدمن الرئيسي (جرجس سمير).',
+      });
+      return;
+    }
+    const primaryAdminId = getPrimaryAdminId(db.users);
+    const user = db.users.find((u) => u.id === req.params.id);
+    if (!user) {
+      res.status(404).json({ ok: false, error: 'الحساب غير موجود.' });
+      return;
+    }
+    const targetIsPrimary = primaryAdminId !== null && user.id === primaryAdminId;
+
+    // Role validation (cannot demote primary admin)
+    let nextRole: 'admin' | 'participant' = user.role;
+    if (req.body?.role !== undefined) {
+      if (!['admin', 'participant'].includes(String(req.body.role))) {
+        res.status(400).json({ ok: false, error: 'نوع الصلاحية غير صالح.' });
+        return;
+      }
+      if (targetIsPrimary && req.body.role !== 'admin') {
+        res.status(403).json({ ok: false, error: 'لا يمكن تغيير صلاحية الأدمن الرئيسي.' });
+        return;
+      }
+      if (user.id === req.compUser!.id && req.body.role !== user.role) {
+        res.status(400).json({ ok: false, error: 'لا يمكنك تعديل صلاحية حسابك الحالي.' });
+        return;
+      }
+      nextRole = req.body.role;
+    }
+
+    // Active status validation (cannot deactivate primary admin or self)
+    let nextActive = user.isActive;
+    if (req.body?.isActive !== undefined) {
+      if (targetIsPrimary && !req.body.isActive) {
+        res.status(403).json({ ok: false, error: 'لا يمكن إيقاف حساب الأدمن الرئيسي.' });
+        return;
+      }
+      if (user.id === req.compUser!.id && !req.body.isActive) {
+        res.status(400).json({ ok: false, error: 'لا يمكنك إيقاف حسابك الحالي.' });
+        return;
+      }
+      nextActive = Boolean(req.body.isActive);
+    }
+
+    // Full name validation
+    const rawFullName = req.body?.fullName !== undefined ? String(req.body.fullName) : user.fullName;
+    const cleanInputName = rawFullName.replace(/\s+/g, ' ').trim();
+    const isNameChanged = normalizeCompetitionName(cleanInputName) !== normalizeCompetitionName(user.fullName);
+    let finalFullName = user.fullName;
+    if (isNameChanged || !user.fullName) {
+      const nameCheck =
+        nextRole === 'admin'
+          ? validateCompetitionAdminName(rawFullName)
+          : validateTripartiteCompetitionName(rawFullName);
+      if (!nameCheck.ok) {
+        res.status(400).json({ ok: false, error: nameCheck.error });
+        return;
+      }
+      const dupName = db.users.find(
+        (u) =>
+          u.id !== user.id &&
+          !u.isImportedPlaceholder &&
+          normalizeCompetitionName(u.fullName) === nameCheck.normalized
+      );
+      if (dupName && !targetIsPrimary) {
+        res.status(409).json({ ok: false, error: 'هذا الاسم مستخدم بالفعل بحساب آخر.' });
+        return;
+      }
+      finalFullName = nameCheck.clean;
+    }
+
+    // Phone validation (optional; keep existing untouched legacy format if unchanged)
+    let finalPhone = user.phone;
+    let finalRawPhone = user.rawPhone;
+    const oldRawPhone = user.rawPhone;
+    if (req.body?.phone !== undefined) {
+      const rawPhoneInput = String(req.body.phone || '').trim();
+      if (rawPhoneInput !== String(user.rawPhone || '').trim()) {
+        if (targetIsPrimary && rawPhoneInput.length > 0) {
+          res.status(400).json({
+            ok: false,
+            error: 'الحساب الرئيسي (جرجس سمير) يجب أن يبقى بدون رقم تليفون لتمييزه عن باقي الحسابات.',
+          });
+          return;
+        }
+        if (!rawPhoneInput) {
+          finalRawPhone = '';
+          finalPhone = targetIsPrimary ? 'admin-primary-gerges' : `nophone-${createEntityId('ph')}`;
+        } else {
+          const phoneCheck = normalizeAndValidateCompetitionPhone(rawPhoneInput);
+          if (!phoneCheck.ok) {
+            res.status(400).json({ ok: false, error: phoneCheck.error });
+            return;
+          }
+          const phoneTaken = db.users.find(
+            (u) => u.id !== user.id && !u.isImportedPlaceholder && u.phone === phoneCheck.canonical
+          );
+          if (phoneTaken) {
+            res.status(409).json({ ok: false, error: 'رقم التليفون مستخدم بالفعل بحساب آخر.' });
+            return;
+          }
+          finalPhone = phoneCheck.canonical;
+          finalRawPhone = phoneCheck.display;
+        }
+      }
+    }
+
+    // Optional password change
+    const newPassword = req.body?.newPassword !== undefined ? String(req.body.newPassword) : '';
+    let passwordChanged = false;
+    if (newPassword) {
+      const minLen = nextRole === 'admin' ? 8 : 6;
+      if (newPassword.length < minLen) {
+        res.status(400).json({
+          ok: false,
+          error:
+            nextRole === 'admin'
+              ? 'كلمة مرور الأدمن يجب أن تكون 8 أحرف على الأقل.'
+              : 'كلمة مرور المشارك يجب أن تكون 6 أحرف على الأقل.',
+        });
+        return;
+      }
+      user.passwordHash = hashPassword(newPassword);
+      user.isImportedPlaceholder = false;
+      passwordChanged = true;
+    }
+
+    const roleChanged = user.role !== nextRole;
+    const activeChanged = user.isActive !== nextActive;
+    const nameChangedReal = user.fullName !== finalFullName;
+    const phoneChangedReal = user.rawPhone !== finalRawPhone || user.phone !== finalPhone;
+
+    user.fullName = finalFullName;
+    user.phone = finalPhone;
+    user.rawPhone = finalRawPhone;
+    user.role = nextRole;
+    user.isActive = nextActive;
+    user.isPrimaryAdmin = targetIsPrimary;
+    user.updatedAt = nextMonotonicIso(user.updatedAt, user.createdAt, db.updatedAt);
+
+    // Cascade updated name & phone to attempts and support tickets so the whole site stays consistent
+    if (nameChangedReal || phoneChangedReal) {
+      for (const att of db.attempts) {
+        if (att.userId === user.id) {
+          att.userFullName = finalFullName;
+          att.userPhone = finalRawPhone || finalPhone;
+          att.lastSavedAt = user.updatedAt;
+        }
+      }
+      for (const tkt of db.supportTickets) {
+        if (
+          (oldRawPhone && tkt.phone === oldRawPhone) ||
+          (tkt.userId && tkt.userId === user.id)
+        ) {
+          tkt.fullName = finalFullName;
+          if (finalRawPhone) tkt.phone = finalRawPhone;
+          tkt.updatedAt = user.updatedAt;
+        }
+      }
+    }
+
+    if (roleChanged || activeChanged || passwordChanged) {
+      if (user.id !== req.compUser!.id) {
+        revokeAllUserSessions(user.id);
+      }
+    }
+
+    appendAuditLog(db, {
+      actorId: req.compUser!.id,
+      actorName: req.compUser!.fullName,
+      actorRole: 'admin',
+      action: 'تعديل بيانات حساب',
+      entityType: 'user',
+      entityId: user.id,
+      entityTitle: user.fullName,
+      details: `${finalRawPhone ? `الهاتف: ${finalRawPhone} · ` : ''}الصلاحية: ${nextRole === 'admin' ? (targetIsPrimary ? 'أدمن رئيسي' : 'أدمن إضافي') : 'مشارك'} · الحالة: ${nextActive ? 'نشط' : 'موقوف'}${passwordChanged ? ' · تم تغيير كلمة المرور' : ''}`,
+    });
+
+    saveCompetitionsDb(db);
+    const attCount = db.attempts.filter((a) => a.userId === user.id && a.status !== 'in_progress').length;
+    const pub = toPublicUser(user, attCount);
+    pub.isPrimaryAdmin = targetIsPrimary;
+    res.json({ ok: true, user: pub });
+  });
+
   admin.patch('/users/:id/role', (req: AuthedRequest, res) => {
     const targetRole: 'admin' | 'participant' =
       req.body?.role === 'admin' ? 'admin' : req.body?.role === 'participant' ? 'participant' : ('' as 'participant');
@@ -2552,7 +2746,7 @@ export function createCompetitionsRouter(): express.Router {
     if (targetRole === 'admin' && user.id !== primaryAdminId) {
       user.isPrimaryAdmin = false;
     }
-    user.updatedAt = new Date().toISOString();
+    user.updatedAt = nextMonotonicIso(user.updatedAt, user.createdAt, db.updatedAt);
     revokeAllUserSessions(user.id);
     appendAuditLog(db, {
       actorId: req.compUser!.id,
@@ -2579,7 +2773,7 @@ export function createCompetitionsRouter(): express.Router {
       res.status(404).json({ ok: false, error: 'المستخدم غير موجود.' });
       return;
     }
-    const targetIsPrimary = user.id === primaryAdminId || Boolean(user.isPrimaryAdmin);
+    const targetIsPrimary = primaryAdminId !== null && user.id === primaryAdminId;
     if (
       user.id !== req.compUser!.id &&
       (targetIsPrimary || user.role === 'admin') &&
@@ -2604,7 +2798,7 @@ export function createCompetitionsRouter(): express.Router {
     }
     user.passwordHash = hashPassword(newPassword);
     user.isImportedPlaceholder = false;
-    user.updatedAt = new Date().toISOString();
+    user.updatedAt = nextMonotonicIso(user.updatedAt, user.createdAt, db.updatedAt);
     revokeAllUserSessions(user.id);
     appendAuditLog(db, {
       actorId: req.compUser!.id,
@@ -2632,7 +2826,7 @@ export function createCompetitionsRouter(): express.Router {
       res.status(400).json({ ok: false, error: 'لا يمكنك تعطيل حساب المسؤول الخاص بك.' });
       return;
     }
-    if (user.id === primaryAdminId || user.isPrimaryAdmin) {
+    if (primaryAdminId !== null && user.id === primaryAdminId) {
       res.status(403).json({ ok: false, error: 'لا يمكن تعطيل حساب الأدمن الرئيسي.' });
       return;
     }
@@ -2644,7 +2838,7 @@ export function createCompetitionsRouter(): express.Router {
       return;
     }
     user.isActive = !user.isActive;
-    user.updatedAt = new Date().toISOString();
+    user.updatedAt = nextMonotonicIso(user.updatedAt, user.createdAt, db.updatedAt);
     if (!user.isActive) {
       revokeAllUserSessions(user.id);
     }
@@ -2677,7 +2871,7 @@ export function createCompetitionsRouter(): express.Router {
       res.status(400).json({ ok: false, error: 'لا يمكنك حذف حسابك الحالي.' });
       return;
     }
-    if (target.id === primaryAdminId || target.isPrimaryAdmin) {
+    if (primaryAdminId !== null && target.id === primaryAdminId) {
       res.status(403).json({ ok: false, error: 'لا يمكن حذف حساب الأدمن الرئيسي (جرجس سمير).' });
       return;
     }
@@ -2690,6 +2884,7 @@ export function createCompetitionsRouter(): express.Router {
     }
 
     db.users.splice(idx, 1);
+    markDbDeleted(db, target.id, target.updatedAt, target.createdAt);
     revokeAllUserSessions(target.id);
     appendAuditLog(db, {
       actorId: req.compUser!.id,
