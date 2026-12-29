@@ -4,9 +4,9 @@
  */
 var STATE_SHEET = '_AppStateJSON';
 var CHUNK_SIZE = 40000;
-var CACHE_CHUNK_SIZE = 85000;
+var CACHE_CHUNK_SIZE = 32000; // آمن 100% تحت حد 100KB UTF-8 لكل مفتاح في CacheService حتى مع النصوص العربية
 var CACHE_TTL_SEC = 21600; // 6 ساعات
-var CACHE_PREFIX = 'st_aug_rt_v3_';
+var CACHE_PREFIX = 'st_aug_rt_v4_';
 
 // =========================================================================
 // 1) إعدادات بوت التليجرام (@staugustinos_bot) — مجاني 100% ومباشر
@@ -19,7 +19,7 @@ var TELEGRAM_CHAT_IDS = [];
 // رابط Web App الخاص بمشروعك (محفوظ مسبقاً):
 var WEB_APP_URL = 'https://script.google.com/macros/s/AKfycbwa52cb5kJIOhtEI2Us07KZYuT7JCK00jU5xUSkBATMt6pbTUPIq3j4qN3Un0Ujtm7A/exec';
 var TELEGRAM_SUBS_SHEET = 'مشتركي التليجرام';
-var BOT_SCRIPT_VERSION = 'v19-member-merge-telegram-whatsapp';
+var BOT_SCRIPT_VERSION = 'v20-utf8-safe-cache-atomic-merge';
 var BOT_LITE_CACHE_KEY = 'tg_bot_lite_v2';
 var BOT_SUBS_CACHE_KEY = 'tg_subs_v2';
 var BOT_TRACE_CACHE_KEY = 'tg_trace_v5';
@@ -1180,11 +1180,13 @@ function getOrCreateSheet_(ss, name) {
 }
 
 function saveFastCache_(rawJson, lastUpdated) {
+  var cache = CacheService.getScriptCache();
+  var ts = String(lastUpdated || Date.now());
   try {
-    var cache = CacheService.getScriptCache();
     var count = Math.ceil(rawJson.length / CACHE_CHUNK_SIZE);
     var map = {};
-    map[CACHE_PREFIX + 'lastUpdated'] = String(lastUpdated || Date.now());
+    map[CACHE_PREFIX + 'lastUpdated'] = ts;
+    map[CACHE_PREFIX + 'dataTs'] = ts;
     map[CACHE_PREFIX + 'count'] = String(count);
     for (var i = 0; i < count; i++) {
       map[CACHE_PREFIX + 'c_' + i] = rawJson.substring(
@@ -1194,13 +1196,12 @@ function saveFastCache_(rawJson, lastUpdated) {
     }
     cache.putAll(map, CACHE_TTL_SEC);
   } catch (e) {
-    // في حال تجاوز حجم الكاش نحفظ lastUpdated على الأقل ونستمر بالحفظ المباشر في الشيت
+    // عند أي فشل في حفظ أجزاء الكاش، امسح dataTs و count فوراً حتى لا تُقرأ نسخة قديمة أبداً!
     try {
-      CacheService.getScriptCache().put(
-        CACHE_PREFIX + 'lastUpdated',
-        String(lastUpdated || Date.now()),
-        CACHE_TTL_SEC
-      );
+      cache.removeAll([CACHE_PREFIX + 'count', CACHE_PREFIX + 'dataTs']);
+    } catch (eClear) {}
+    try {
+      cache.put(CACHE_PREFIX + 'lastUpdated', ts, CACHE_TTL_SEC);
     } catch (e2) {}
   }
 }
@@ -1217,8 +1218,16 @@ function readFastLastUpdated_() {
 function readFastCache_() {
   try {
     var cache = CacheService.getScriptCache();
-    var countStr = cache.get(CACHE_PREFIX + 'count');
-    if (!countStr) return null;
+    var meta = cache.getAll([
+      CACHE_PREFIX + 'lastUpdated',
+      CACHE_PREFIX + 'dataTs',
+      CACHE_PREFIX + 'count'
+    ]);
+    var lastUpdated = meta[CACHE_PREFIX + 'lastUpdated'];
+    var dataTs = meta[CACHE_PREFIX + 'dataTs'];
+    var countStr = meta[CACHE_PREFIX + 'count'];
+    if (!dataTs || !countStr) return null;
+    if (lastUpdated && String(dataTs) !== String(lastUpdated)) return null;
     var count = Number(countStr);
     if (!count || count < 1) return null;
     var keys = [];
@@ -1307,12 +1316,13 @@ function safeCellText_(val, maxLen) {
 }
 
 function saveCompFastCache_(rawJson, lastUpdated) {
+  var cache = CacheService.getScriptCache();
+  var ts = String(lastUpdated || Date.now());
   try {
-    var cache = CacheService.getScriptCache();
-    var ts = String(lastUpdated || Date.now());
     var count = Math.ceil(rawJson.length / CACHE_CHUNK_SIZE);
     var map = {};
     map[COMP_CACHE_PREFIX + 'lastUpdated'] = ts;
+    map[COMP_CACHE_PREFIX + 'dataTs'] = ts;
     map[COMP_CACHE_PREFIX + 'count'] = String(count);
     for (var i = 0; i < count; i++) {
       map[COMP_CACHE_PREFIX + 'c_' + i] = rawJson.substring(
@@ -1323,11 +1333,10 @@ function saveCompFastCache_(rawJson, lastUpdated) {
     cache.putAll(map, CACHE_TTL_SEC);
   } catch (e) {
     try {
-      CacheService.getScriptCache().put(
-        COMP_CACHE_PREFIX + 'lastUpdated',
-        String(lastUpdated || Date.now()),
-        CACHE_TTL_SEC
-      );
+      cache.removeAll([COMP_CACHE_PREFIX + 'count', COMP_CACHE_PREFIX + 'dataTs']);
+    } catch (eClear) {}
+    try {
+      cache.put(COMP_CACHE_PREFIX + 'lastUpdated', ts, CACHE_TTL_SEC);
     } catch (e2) {}
   }
 }
@@ -1344,8 +1353,16 @@ function readCompFastLastUpdated_() {
 function readCompFastCache_() {
   try {
     var cache = CacheService.getScriptCache();
-    var countStr = cache.get(COMP_CACHE_PREFIX + 'count');
-    if (!countStr) return null;
+    var meta = cache.getAll([
+      COMP_CACHE_PREFIX + 'lastUpdated',
+      COMP_CACHE_PREFIX + 'dataTs',
+      COMP_CACHE_PREFIX + 'count'
+    ]);
+    var lastUpdated = meta[COMP_CACHE_PREFIX + 'lastUpdated'];
+    var dataTs = meta[COMP_CACHE_PREFIX + 'dataTs'];
+    var countStr = meta[COMP_CACHE_PREFIX + 'count'];
+    if (!dataTs || !countStr) return null;
+    if (lastUpdated && String(dataTs) !== String(lastUpdated)) return null;
     var count = Number(countStr);
     if (!count || count < 1) return null;
     var keys = [];
@@ -2285,7 +2302,7 @@ function doPost(e) {
     pLock.waitLock(15000);
     try {
       var ssP = SpreadsheetApp.getActiveSpreadsheet();
-      var rawP = readFastCache_() || readChunkedState_(ssP);
+      var rawP = readChunkedState_(ssP) || readFastCache_();
       if (!rawP) return { persisted: false, lastUpdated: '', membersCount: 0 };
       var dbP = JSON.parse(rawP);
       var cleanM = {
@@ -2784,9 +2801,9 @@ function doGet(e) {
       ).setMimeType(ContentService.MimeType.JSON);
     }
 
-    // قراءة فورية للبيانات الكاملة من الكاش السريع (أقل من 300ms بدون فتح الشيت)
-    var cachedRaw = readFastCache_();
+    // قراءة فورية للبيانات الكاملة من الكاش السريع (مع التحقق من تطابق dataTs مع lastUpdated)
     var fastTs = readFastLastUpdated_() || '';
+    var cachedRaw = readFastCache_();
     if (cachedRaw) {
       return ContentService.createTextOutput(
         '{"ok":true,"lastUpdated":' + JSON.stringify(fastTs) + ',"data":' + cachedRaw + '}'
