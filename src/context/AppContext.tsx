@@ -35,6 +35,7 @@ import {
   computeAdaptivePollDelayMs,
   DEFAULT_CLOUD_WEB_APP_URL,
   evaluateAutoNotificationResponse,
+  evaluateNotificationChannels,
   type NewMemberAddSource,
   type NewMemberWhatsAppNotification,
   extractCloudPayload,
@@ -49,6 +50,8 @@ import {
   getSimpleCollectionSignature,
   collectMemberDataIssuesForDraft,
   getUsersCollectionSignature,
+  mergeAttendanceForSync,
+  mergeMembersForSync,
   normalizeArabic,
   normalizeHolidayDatesList,
   normalizeImportedGender,
@@ -100,6 +103,10 @@ const STORAGE_KEYS = {
   holidays: 'st_aug_holidays_v4',
   cloudSync: 'st_aug_cloud_sync_v4',
   theme: 'st_aug_theme_v4',
+  deletedMemberIds: 'st_aug_deleted_member_ids_v4',
+  deletedAttendanceKeys: 'st_aug_deleted_att_keys_v4',
+  pendingSync: 'st_aug_pending_sync_v4',
+  pendingReplaceMembers: 'st_aug_replace_members_v4',
 };
 
 interface AppContextValue {
@@ -320,9 +327,24 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     return resolveInitialCloudSyncConfig(stored, DEFAULT_CLOUD_WEB_APP_URL);
   });
 
-  // Realtime Multi-Device Sync Lifecycle (epoch-based: 100% immune to clock skew & race conditions)
-  const localEditEpochRef = useRef<number>(0);
+  // Realtime Multi-Device Sync Lifecycle (epoch-based + tombstones + merge-before-push)
+  const localEditEpochRef = useRef<number>(
+    typeof window !== 'undefined' && localStorage.getItem(STORAGE_KEYS.pendingSync) === '1' ? 1 : 0
+  );
   const pushedEditEpochRef = useRef<number>(0);
+  const deletedMemberIdsRef = useRef<string[]>(
+    typeof window !== 'undefined'
+      ? safeParseJson<string[]>(localStorage.getItem(STORAGE_KEYS.deletedMemberIds), []).slice(-500)
+      : []
+  );
+  const deletedAttendanceKeysRef = useRef<string[]>(
+    typeof window !== 'undefined'
+      ? safeParseJson<string[]>(localStorage.getItem(STORAGE_KEYS.deletedAttendanceKeys), []).slice(-500)
+      : []
+  );
+  const pendingReplaceMembersRef = useRef<boolean>(
+    typeof window !== 'undefined' && localStorage.getItem(STORAGE_KEYS.pendingReplaceMembers) === '1'
+  );
   const localPushTimerRef = useRef<number | null>(null);
   const isPushingCloudRef = useRef<boolean>(false);
   const pendingCloudPushRef = useRef<boolean>(false);
@@ -339,9 +361,82 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const consecutiveFailuresRef = useRef<number>(0);
   const syncNowToCloudRef = useRef<(silent?: boolean) => Promise<boolean>>(async () => false);
 
-  const markLocalEdit = useCallback(() => {
+  const persistSyncMeta = useCallback(() => {
+    try {
+      if (deletedMemberIdsRef.current.length > 0) {
+        localStorage.setItem(
+          STORAGE_KEYS.deletedMemberIds,
+          JSON.stringify(deletedMemberIdsRef.current.slice(-500))
+        );
+      } else {
+        localStorage.removeItem(STORAGE_KEYS.deletedMemberIds);
+      }
+      if (deletedAttendanceKeysRef.current.length > 0) {
+        localStorage.setItem(
+          STORAGE_KEYS.deletedAttendanceKeys,
+          JSON.stringify(deletedAttendanceKeysRef.current.slice(-500))
+        );
+      } else {
+        localStorage.removeItem(STORAGE_KEYS.deletedAttendanceKeys);
+      }
+      if (pendingReplaceMembersRef.current) {
+        localStorage.setItem(STORAGE_KEYS.pendingReplaceMembers, '1');
+      } else {
+        localStorage.removeItem(STORAGE_KEYS.pendingReplaceMembers);
+      }
+    } catch {
+      // ignore storage quota errors
+    }
+  }, []);
+
+  const recordDeletedMemberId = useCallback(
+    (id: string) => {
+      if (!id) return;
+      if (!deletedMemberIdsRef.current.includes(id)) {
+        deletedMemberIdsRef.current = [...deletedMemberIdsRef.current.slice(-499), id];
+      }
+      persistSyncMeta();
+    },
+    [persistSyncMeta]
+  );
+
+  const clearDeletedMemberId = useCallback(
+    (id: string) => {
+      if (!id || !deletedMemberIdsRef.current.includes(id)) return;
+      deletedMemberIdsRef.current = deletedMemberIdsRef.current.filter((x) => x !== id);
+      persistSyncMeta();
+    },
+    [persistSyncMeta]
+  );
+
+  const recordDeletedAttendanceKey = useCallback(
+    (key: string) => {
+      if (!key) return;
+      if (!deletedAttendanceKeysRef.current.includes(key)) {
+        deletedAttendanceKeysRef.current = [...deletedAttendanceKeysRef.current.slice(-499), key];
+      }
+      persistSyncMeta();
+    },
+    [persistSyncMeta]
+  );
+
+  const clearDeletedAttendanceKey = useCallback(
+    (key: string) => {
+      if (!key || !deletedAttendanceKeysRef.current.includes(key)) return;
+      deletedAttendanceKeysRef.current = deletedAttendanceKeysRef.current.filter((x) => x !== key);
+      persistSyncMeta();
+    },
+    [persistSyncMeta]
+  );
+
+  const markLocalEdit = useCallback((forceImmediateCloudPush = false) => {
     localEditEpochRef.current += 1;
     pushRetryCountRef.current = 0;
+    try {
+      localStorage.setItem(STORAGE_KEYS.pendingSync, '1');
+    } catch {
+      // ignore storage quota errors
+    }
 
     if (localPushTimerRef.current !== null) {
       window.clearTimeout(localPushTimerRef.current);
@@ -362,7 +457,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       }
 
       const cfg = latestStateRef.current.cloudSync;
-      if (cfg.autoSync && cfg.webAppUrl.trim()) {
+      const targetUrl = cfg.webAppUrl.trim() || DEFAULT_CLOUD_WEB_APP_URL;
+      if ((forceImmediateCloudPush || cfg.autoSync) && targetUrl) {
         void syncNowToCloudRef.current(true);
       }
     }, 30);
@@ -1034,8 +1130,18 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         id: `mem-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
         isVisited: false,
       };
-      setMembers((prev) => sortMembersAlphabetically([...prev, newMember]));
-      markLocalEdit();
+      clearDeletedMemberId(newMember.id);
+      const nextMembers = sortMembersAlphabetically([...currentMembers, newMember]);
+      latestPayloadRef.current = { ...latestPayloadRef.current, members: nextMembers };
+      latestStateRef.current = { ...latestStateRef.current, members: nextMembers };
+      setMembers(nextMembers);
+      // Persist immediately to localStorage too so quick tab close cannot lose the new member
+      try {
+        localStorage.setItem(STORAGE_KEYS.members, JSON.stringify(nextMembers));
+      } catch {
+        // ignore storage quota errors
+      }
+      markLocalEdit(true);
       const addedIssues = collectMemberDataIssuesForDraft(newMember);
       if (addedIssues.length > 0) {
         const summaryLabels = addedIssues.map((i) => i.shortLabel).join('، ');
@@ -1061,6 +1167,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           void (async () => {
             const requestBody = JSON.stringify({
               action: 'notify_new_member',
+              member: newMember,
               message: notification.message,
               memberName: notification.memberName,
               phone: notification.phone,
@@ -1071,6 +1178,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               addedByRole: notification.addedByRole,
               source: notification.source,
             });
+            let lastChannels = evaluateNotificationChannels(null);
             for (let attempt = 0; attempt < 2; attempt++) {
               try {
                 const controller = new AbortController();
@@ -1087,14 +1195,45 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                 if (res.ok) {
                   const json = await res.json().catch(() => null);
                   const delivery = evaluateAutoNotificationResponse(json);
-                  if (delivery.delivered) {
-                    const channelMsg =
-                      delivery.channel === 'both'
-                        ? `تم إرسال إشعار المخدوم الجديد تلقائياً إلى بوت التليجرام (\u2066${TELEGRAM_BOT_USERNAME}\u2069) وواتساب بنجاح ✅`
-                        : delivery.channel === 'telegram'
-                        ? `تم إرسال إشعار المخدوم الجديد تلقائياً إلى بوت التليجرام (\u2066${TELEGRAM_BOT_USERNAME}\u2069) بنجاح ✅`
-                        : 'تم إرسال بيانات المخدوم الجديد تلقائياً عبر واتساب بنجاح ✅';
-                    pushToast(channelMsg, 'success');
+                  lastChannels = evaluateNotificationChannels(json);
+                  if (lastChannels.persistedMember && lastChannels.lastUpdated) {
+                    lastSeenCloudUpdatedRef.current = lastChannels.lastUpdated;
+                  }
+                  if (lastChannels.telegramDelivered && lastChannels.whatsappDelivered) {
+                    pushToast(
+                      `تم إرسال إشعار المخدوم الجديد تلقائياً إلى بوت التليجرام (\u2066${TELEGRAM_BOT_USERNAME}\u2069) وواتساب بنجاح ✅`,
+                      'success'
+                    );
+                    return;
+                  }
+                  if (delivery.delivered && lastChannels.telegramDelivered) {
+                    pushToast(
+                      `تم إرسال إشعار المخدوم تلقائياً إلى التليجرام (\u2066${TELEGRAM_BOT_USERNAME}\u2069) ✅ — يرجى إرسال رسالة الواتساب`,
+                      'info'
+                    );
+                    setPendingWhatsAppNotification({
+                      ...notification,
+                      telegramDelivered: true,
+                      whatsappDelivered: false,
+                      whatsappConfigured: lastChannels.whatsappConfigured,
+                      whatsappError: lastChannels.whatsappError,
+                      welcomeSent: lastChannels.welcomeSent,
+                    });
+                    return;
+                  }
+                  if (delivery.delivered && lastChannels.whatsappDelivered) {
+                    pushToast(
+                      'تم إرسال إشعار واتساب تلقائياً ✅ — يرجى التحقق من اشتراك قناة التليجرام',
+                      'warning'
+                    );
+                    setPendingWhatsAppNotification({
+                      ...notification,
+                      telegramDelivered: false,
+                      whatsappDelivered: true,
+                      whatsappConfigured: true,
+                      telegramError: lastChannels.telegramError,
+                      welcomeSent: lastChannels.welcomeSent,
+                    });
                     return;
                   }
                 }
@@ -1105,7 +1244,15 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                 await new Promise((r) => window.setTimeout(r, 900));
               }
             }
-            setPendingWhatsAppNotification(notification);
+            setPendingWhatsAppNotification({
+              ...notification,
+              telegramDelivered: lastChannels.telegramDelivered,
+              whatsappDelivered: lastChannels.whatsappDelivered,
+              whatsappConfigured: lastChannels.whatsappConfigured,
+              telegramError: lastChannels.telegramError,
+              whatsappError: lastChannels.whatsappError,
+              welcomeSent: lastChannels.welcomeSent,
+            });
           })();
         } else {
           setPendingWhatsAppNotification(notification);
@@ -1113,7 +1260,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       }
       return { ok: true };
     },
-    [markLocalEdit, pushToast]
+    [clearDeletedMemberId, markLocalEdit, pushToast]
   );
 
   const updateMember = useCallback(
@@ -1156,9 +1303,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         birthDate: updated.birthDate?.trim() ?? '',
         stage: updated.stage?.trim() ?? '',
       };
-      setMembers((prev) =>
-        sortMembersAlphabetically(prev.map((m) => (m.id === cleanUpdated.id ? cleanUpdated : m)))
+      const nextMembers = sortMembersAlphabetically(
+        currentMembers.map((m) => (m.id === cleanUpdated.id ? cleanUpdated : m))
       );
+      latestPayloadRef.current = { ...latestPayloadRef.current, members: nextMembers };
+      latestStateRef.current = { ...latestStateRef.current, members: nextMembers };
+      setMembers(nextMembers);
       markLocalEdit();
       pushToast(`تم تحديث بيانات ${cleanUpdated.fullName}`, 'success');
       return { ok: true };
@@ -1180,8 +1330,21 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           return;
         }
       }
-      setMembers((prev) => prev.filter((m) => m.id !== id));
-      setAttendanceRecords((prev) => prev.filter((r) => r.memberId !== id));
+      recordDeletedMemberId(id);
+      const nextMembers = currentMembers.filter((m) => m.id !== id);
+      const nextAttendance = latestStateRef.current.attendanceRecords.filter((r) => r.memberId !== id);
+      latestPayloadRef.current = {
+        ...latestPayloadRef.current,
+        members: nextMembers,
+        attendanceRecords: nextAttendance,
+      };
+      latestStateRef.current = {
+        ...latestStateRef.current,
+        members: nextMembers,
+        attendanceRecords: nextAttendance,
+      };
+      setMembers(nextMembers);
+      setAttendanceRecords(nextAttendance);
       setVisitationAssignments((prev) => prev.filter((a) => a.memberId !== id));
       setSpecialAssignments((prev) =>
         prev
@@ -1197,7 +1360,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       markLocalEdit();
       pushToast(`تم حذف ${found?.fullName ?? 'المخدوم'} وكافة سجلاته ومزامنة التغيير فوراً`, 'info');
     },
-    [markLocalEdit, pushToast]
+    [markLocalEdit, pushToast, recordDeletedMemberId]
   );
 
   const importMembersBulk = useCallback(
@@ -1223,10 +1386,26 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           });
         });
         const fresh = sortMembersAlphabetically(deduped);
+        pendingReplaceMembersRef.current = true;
+        deletedMemberIdsRef.current = [];
+        deletedAttendanceKeysRef.current = [];
+        persistSyncMeta();
+        latestPayloadRef.current = {
+          ...latestPayloadRef.current,
+          members: fresh,
+          attendanceRecords: [],
+          visitationAssignments: [],
+        };
+        latestStateRef.current = {
+          ...latestStateRef.current,
+          members: fresh,
+          attendanceRecords: [],
+          visitationAssignments: [],
+        };
         setMembers(fresh);
         setAttendanceRecords([]);
         setVisitationAssignments([]);
-        markLocalEdit();
+        markLocalEdit(true);
         pushToast(`تم استبدال قاعدة البيانات واستيراد ${fresh.length} مخدوم بدون تكرار بنجاح`, 'success');
         return fresh.length;
       }
@@ -1282,6 +1461,16 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         }
       }
       const res = toggleMemberAttendance(currentAtt, memberId, dateUTC, cu);
+      const pairKey = `${memberId}::${dateUTC}`;
+      if (res.added) {
+        clearDeletedAttendanceKey(pairKey);
+      } else {
+        const removed = currentAtt.find((r) => r.memberId === memberId && r.dateUTC === dateUTC);
+        if (removed?.id) recordDeletedAttendanceKey(removed.id);
+        recordDeletedAttendanceKey(pairKey);
+      }
+      latestPayloadRef.current = { ...latestPayloadRef.current, attendanceRecords: res.nextRecords };
+      latestStateRef.current = { ...latestStateRef.current, attendanceRecords: res.nextRecords };
       setAttendanceRecords(res.nextRecords);
       markLocalEdit();
       if (res.added) {
@@ -1291,7 +1480,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       }
       return res.added;
     },
-    [markLocalEdit, pushToast]
+    [clearDeletedAttendanceKey, markLocalEdit, pushToast, recordDeletedAttendanceKey]
   );
 
   const quickManualCheckIn = useCallback(
@@ -1334,7 +1523,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           recordedById: cu.id,
           recordedByName: cu.fullName,
         };
-        setAttendanceRecords((prev) => [newRec, ...prev]);
+        const pairKey = `${matched.id}::${dateUTC}`;
+        clearDeletedAttendanceKey(pairKey);
+        const nextAtt = [newRec, ...currentAtt];
+        latestPayloadRef.current = { ...latestPayloadRef.current, attendanceRecords: nextAtt };
+        latestStateRef.current = { ...latestStateRef.current, attendanceRecords: nextAtt };
+        setAttendanceRecords(nextAtt);
         markLocalEdit();
         pushToast(`تم تسجيل حضور ${matched.fullName} بنجاح ✅`, 'success');
         return { status: 'checked_in', memberName: matched.fullName };
@@ -1375,22 +1569,43 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         recordedByName: cu.fullName,
       };
 
-      setMembers((prev) => sortMembersAlphabetically([...prev, newMember]));
-      setAttendanceRecords((prev) => [newRec, ...prev]);
-      markLocalEdit();
+      clearDeletedMemberId(newMember.id);
+      clearDeletedAttendanceKey(`${newMember.id}::${dateUTC}`);
+      const nextMembers = sortMembersAlphabetically([...currentMembers, newMember]);
+      const nextAtt = [newRec, ...currentAtt];
+      latestPayloadRef.current = {
+        ...latestPayloadRef.current,
+        members: nextMembers,
+        attendanceRecords: nextAtt,
+      };
+      latestStateRef.current = {
+        ...latestStateRef.current,
+        members: nextMembers,
+        attendanceRecords: nextAtt,
+      };
+      setMembers(nextMembers);
+      setAttendanceRecords(nextAtt);
+      markLocalEdit(true);
       pushToast(`تمت إضافة وتسجيل حضور ${cleanName} في كشف اليوم بنجاح ✅`, 'success');
       return { status: 'added_and_checked_in', memberName: cleanName };
     },
-    [markLocalEdit, pushToast]
+    [clearDeletedAttendanceKey, clearDeletedMemberId, markLocalEdit, pushToast]
   );
 
   const deleteAttendanceRecord = useCallback(
     (recordId: string) => {
-      setAttendanceRecords((prev) => prev.filter((r) => r.id !== recordId));
+      const currentAtt = latestStateRef.current.attendanceRecords;
+      const target = currentAtt.find((r) => r.id === recordId);
+      recordDeletedAttendanceKey(recordId);
+      if (target) recordDeletedAttendanceKey(`${target.memberId}::${target.dateUTC}`);
+      const nextAtt = currentAtt.filter((r) => r.id !== recordId);
+      latestPayloadRef.current = { ...latestPayloadRef.current, attendanceRecords: nextAtt };
+      latestStateRef.current = { ...latestStateRef.current, attendanceRecords: nextAtt };
+      setAttendanceRecords(nextAtt);
       markLocalEdit();
       pushToast('تم حذف سجل الحضور وإعادة احتساب الإحصائيات', 'info');
     },
-    [markLocalEdit, pushToast]
+    [markLocalEdit, pushToast, recordDeletedAttendanceKey]
   );
 
   const importAttendanceHits = useCallback(
@@ -1457,11 +1672,19 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       });
 
       if (newMembers.length > 0) {
-        setMembers((prev) => sortMembersAlphabetically([...prev, ...newMembers]));
+        for (const nm of newMembers) clearDeletedMemberId(nm.id);
+        const nextMembers = sortMembersAlphabetically([...currentMembers, ...newMembers]);
+        latestPayloadRef.current = { ...latestPayloadRef.current, members: nextMembers };
+        latestStateRef.current = { ...latestStateRef.current, members: nextMembers };
+        setMembers(nextMembers);
       }
       if (newRecords.length > 0) {
-        setAttendanceRecords((prev) => [...newRecords, ...prev]);
-        markLocalEdit();
+        for (const nr of newRecords) clearDeletedAttendanceKey(`${nr.memberId}::${nr.dateUTC}`);
+        const nextAtt = [...newRecords, ...currentAtt];
+        latestPayloadRef.current = { ...latestPayloadRef.current, attendanceRecords: nextAtt };
+        latestStateRef.current = { ...latestStateRef.current, attendanceRecords: nextAtt };
+        setAttendanceRecords(nextAtt);
+        markLocalEdit(true);
         const extraMembersNote =
           newMembers.length > 0 ? ` وإضافة ${newMembers.length} مخدوم جديد` : '';
         pushToast(
@@ -1469,7 +1692,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           'success'
         );
       } else {
-        if (newMembers.length > 0) markLocalEdit();
+        if (newMembers.length > 0) markLocalEdit(true);
         pushToast('جميع علامات الحضور (✔) في الملف مسجلة بالفعل بنفس التواريخ', 'info');
       }
 
@@ -1479,7 +1702,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         newMembersCount: newMembers.length,
       };
     },
-    [markLocalEdit, pushToast]
+    [clearDeletedAttendanceKey, clearDeletedMemberId, markLocalEdit, pushToast]
   );
 
   const runAutoDistribution = useCallback(
@@ -2391,7 +2614,111 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         const now = new Date();
         const nowMs = now.getTime();
         const syncId = `${tabInstanceIdRef.current}-${nowMs}-${sentEpoch}`;
-        const snap = latestPayloadRef.current;
+        let snap = latestPayloadRef.current;
+        const replaceMembers = pendingReplaceMembersRef.current;
+
+        // Merge-before-push: guarantees concurrent check-ins or new member registrations
+        // on other devices are NEVER overwritten — works even against older Apps Script versions!
+        if (!replaceMembers) {
+          let needsRemoteMerge = !lastSeenCloudUpdatedRef.current;
+          if (!needsRemoteMerge) {
+            try {
+              const pingCtrl = new AbortController();
+              const pingTimer = window.setTimeout(() => pingCtrl.abort(), 3500);
+              const pingRes = await fetch(buildPingCloudUrl(url, ++pollSeqRef.current), {
+                method: 'GET',
+                cache: 'no-store',
+                signal: pingCtrl.signal,
+              });
+              window.clearTimeout(pingTimer);
+              if (pingRes.ok) {
+                const pingJson = await pingRes.json();
+                const parsedPing = extractCloudPingLastUpdated(pingJson);
+                if (
+                  parsedPing.kind === 'ping' &&
+                  parsedPing.lastUpdated &&
+                  parsedPing.lastUpdated !== lastSeenCloudUpdatedRef.current
+                ) {
+                  needsRemoteMerge = true;
+                }
+              }
+            } catch {
+              // Offline / ping timeout — continue with local snapshot
+            }
+          }
+          if (needsRemoteMerge) {
+            try {
+              const getCtrl = new AbortController();
+              const getTimer = window.setTimeout(() => getCtrl.abort(), 6000);
+              const getRes = await fetch(buildCacheBustedCloudUrl(url, ++pollSeqRef.current), {
+                method: 'GET',
+                cache: 'no-store',
+                signal: getCtrl.signal,
+              });
+              window.clearTimeout(getTimer);
+              if (getRes.ok) {
+                const remoteJson = await getRes.json();
+                const remoteData = extractCloudPayload(remoteJson);
+                if (remoteData) {
+                  const remoteMembers = Array.isArray(remoteData.members)
+                    ? (remoteData.members as Member[])
+                    : [];
+                  const remoteAtt = Array.isArray(remoteData.attendanceRecords)
+                    ? (remoteData.attendanceRecords as AttendanceRecord[])
+                    : [];
+                  const mergedMembers = mergeMembersForSync({
+                    localMembers: snap.members,
+                    remoteMembers,
+                    deletedMemberIds: deletedMemberIdsRef.current,
+                    replaceMembers: false,
+                  });
+                  const mergedAttendance = mergeAttendanceForSync({
+                    localRecords: snap.attendanceRecords,
+                    remoteRecords: remoteAtt,
+                    deletedAttendanceKeys: deletedAttendanceKeysRef.current,
+                    deletedMemberIds: deletedMemberIdsRef.current,
+                  });
+                  const prevMembers = snap.members;
+                  const prevAtt = snap.attendanceRecords;
+                  snap = {
+                    ...snap,
+                    members: mergedMembers,
+                    attendanceRecords: mergedAttendance,
+                  };
+                  latestPayloadRef.current = snap;
+                  latestStateRef.current = {
+                    ...latestStateRef.current,
+                    members: mergedMembers,
+                    attendanceRecords: mergedAttendance,
+                  };
+                  if (
+                    getMembersCollectionSignature(
+                      mergedMembers as unknown as Record<string, unknown>[]
+                    ) !==
+                    getMembersCollectionSignature(
+                      prevMembers as unknown as Record<string, unknown>[]
+                    )
+                  ) {
+                    setMembers(mergedMembers);
+                  }
+                  if (
+                    getAttendanceCollectionSignature(
+                      mergedAttendance as unknown as Record<string, unknown>[]
+                    ) !==
+                    getAttendanceCollectionSignature(
+                      prevAtt as unknown as Record<string, unknown>[]
+                    )
+                  ) {
+                    setAttendanceRecords(mergedAttendance);
+                  }
+                }
+              }
+            } catch {
+              // Proceed with local snapshot; server v19 also merges atomically under lock
+            }
+          }
+        }
+
         const payload = {
           syncId,
           rev: nowMs,
@@ -2407,6 +2734,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           visitationMode: snap.visitationMode,
           confidentialNotes: snap.confidentialNotes,
           holidayDates: snap.holidayDates,
+          replaceMembers,
+          deletedMemberIds: replaceMembers ? [] : deletedMemberIdsRef.current.slice(-200),
+          deletedAttendanceKeys: replaceMembers ? [] : deletedAttendanceKeysRef.current.slice(-200),
         };
         const res = await fetch(url, {
           method: 'POST',
@@ -2435,6 +2765,17 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         succeeded = true;
         pushRetryCountRef.current = 0;
         pushedEditEpochRef.current = Math.max(pushedEditEpochRef.current, sentEpoch);
+        if (replaceMembers) {
+          pendingReplaceMembersRef.current = false;
+          persistSyncMeta();
+        }
+        if (localEditEpochRef.current <= pushedEditEpochRef.current) {
+          try {
+            localStorage.removeItem(STORAGE_KEYS.pendingSync);
+          } catch {
+            // ignore
+          }
+        }
         lastAppliedSignatureRef.current = getCloudSnapshotSignature(payload);
         lastSeenCloudUpdatedRef.current = serverLastUpdated;
         setCloudSync((prev) => ({
@@ -2473,7 +2814,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         }
       }
     },
-    [cloudSync.webAppUrl, pushToast]
+    [cloudSync.webAppUrl, persistSyncMeta, pushToast]
   );
 
   const loadFromCloud = useCallback(
@@ -2694,7 +3035,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     const runLoop = async () => {
       if (!cancelled && (typeof navigator === 'undefined' || navigator.onLine !== false)) {
-        await loadFromCloud(true);
+        if (localEditEpochRef.current > pushedEditEpochRef.current) {
+          await syncNowToCloud(true);
+        } else {
+          await loadFromCloud(true);
+        }
       }
 
       while (!cancelled) {

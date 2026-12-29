@@ -47,7 +47,7 @@ var TELEGRAM_CHAT_IDS = [];
 // رابط Web App الخاص بمشروعك (محفوظ مسبقاً):
 var WEB_APP_URL = 'https://script.google.com/macros/s/AKfycbwa52cb5kJIOhtEI2Us07KZYuT7JCK00jU5xUSkBATMt6pbTUPIq3j4qN3Un0Ujtm7A/exec';
 var TELEGRAM_SUBS_SHEET = 'مشتركي التليجرام';
-var BOT_SCRIPT_VERSION = 'v18-competitions-single-primary-edit';
+var BOT_SCRIPT_VERSION = 'v19-member-merge-telegram-whatsapp';
 var BOT_LITE_CACHE_KEY = 'tg_bot_lite_v2';
 var BOT_SUBS_CACHE_KEY = 'tg_subs_v2';
 var BOT_TRACE_CACHE_KEY = 'tg_trace_v5';
@@ -76,14 +76,99 @@ var CALLMEBOT_TARGETS = [
 var ULTRAMSG_INSTANCE_ID = '';
 var ULTRAMSG_TOKEN = '';
 
-function getTelegramToken_() {
-  var inlineToken = String(TELEGRAM_BOT_TOKEN || '').trim();
-  if (inlineToken) return inlineToken;
+function getScriptProp_(key) {
   try {
-    return String(PropertiesService.getScriptProperties().getProperty('TELEGRAM_BOT_TOKEN') || '').trim();
+    return String(PropertiesService.getScriptProperties().getProperty(key) || '').trim();
   } catch (e) {
     return '';
   }
+}
+
+function getTelegramToken_() {
+  var inlineToken = String(TELEGRAM_BOT_TOKEN || '').trim();
+  if (inlineToken) return inlineToken;
+  return getScriptProp_('TELEGRAM_BOT_TOKEN');
+}
+
+function getTelegramChatIdsConfig_() {
+  var out = {};
+  if (Array.isArray(TELEGRAM_CHAT_IDS)) {
+    for (var i = 0; i < TELEGRAM_CHAT_IDS.length; i++) {
+      var fixed = String(TELEGRAM_CHAT_IDS[i] || '').trim();
+      if (fixed) out[fixed] = true;
+    }
+  }
+  var propIds = getScriptProp_('TELEGRAM_CHAT_IDS');
+  if (propIds) {
+    var parts = propIds.split(/[\\s,;]+/);
+    for (var j = 0; j < parts.length; j++) {
+      var p = String(parts[j] || '').trim();
+      if (p) out[p] = true;
+    }
+  }
+  return Object.keys(out);
+}
+
+function getGreenApiConfig_() {
+  return {
+    idInstance: String(GREEN_API_ID_INSTANCE || '').trim() || getScriptProp_('GREEN_API_ID_INSTANCE'),
+    tokenInstance: String(GREEN_API_TOKEN_INSTANCE || '').trim() || getScriptProp_('GREEN_API_TOKEN_INSTANCE'),
+    apiUrl: String(GREEN_API_URL || '').trim() || getScriptProp_('GREEN_API_URL')
+  };
+}
+
+function getUltraMsgConfig_() {
+  return {
+    instanceId: String(ULTRAMSG_INSTANCE_ID || '').trim() || getScriptProp_('ULTRAMSG_INSTANCE_ID'),
+    token: String(ULTRAMSG_TOKEN || '').trim() || getScriptProp_('ULTRAMSG_TOKEN')
+  };
+}
+
+function getWhatsAppRecipients_() {
+  var list = [];
+  if (Array.isArray(AUTO_WHATSAPP_RECIPIENTS)) {
+    for (var i = 0; i < AUTO_WHATSAPP_RECIPIENTS.length; i++) {
+      var r = String(AUTO_WHATSAPP_RECIPIENTS[i] || '').trim();
+      if (r && list.indexOf(r) === -1) list.push(r);
+    }
+  }
+  var propRec = getScriptProp_('AUTO_WHATSAPP_RECIPIENTS');
+  if (propRec) {
+    var parts = propRec.split(/[\\s,;]+/);
+    for (var j = 0; j < parts.length; j++) {
+      var p = String(parts[j] || '').trim();
+      if (p && list.indexOf(p) === -1) list.push(p);
+    }
+  }
+  return list.length > 0 ? list : ['249911382966'];
+}
+
+function getCallMeBotTargets_() {
+  var targets = [];
+  if (Array.isArray(CALLMEBOT_TARGETS)) {
+    for (var i = 0; i < CALLMEBOT_TARGETS.length; i++) {
+      var t = CALLMEBOT_TARGETS[i];
+      if (!t) continue;
+      var phone = String(t.phone || '').trim();
+      var apikey = String(t.apikey || '').trim() || getScriptProp_('CALLMEBOT_APIKEY_' + phone.replace(/\\D/g, ''));
+      if (phone && apikey) targets.push({ phone: phone, apikey: apikey });
+    }
+  }
+  return targets;
+}
+
+function getFamilyGroupLink_() {
+  return String(FAMILY_WHATSAPP_GROUP_LINK || '').trim() || getScriptProp_('FAMILY_WHATSAPP_GROUP_LINK');
+}
+
+function getWhatsAppProviderInfo_() {
+  var g = getGreenApiConfig_();
+  if (g.idInstance && g.tokenInstance) return { configured: true, provider: 'greenapi' };
+  var u = getUltraMsgConfig_();
+  if (u.instanceId && u.token) return { configured: true, provider: 'ultramsg' };
+  var cb = getCallMeBotTargets_();
+  if (cb.length > 0) return { configured: true, provider: 'callmebot' };
+  return { configured: false, provider: 'none' };
 }
 
 // شغّل هذه الدالة مرة واحدة من زر Run بعد وضع TELEGRAM_BOT_TOKEN ونشر New version لربط البوت ومسح أي طابور عالق
@@ -102,32 +187,51 @@ function setupTelegramWebhook() {
 
   var targetUrl =
     String(WEB_APP_URL || '').trim() ||
-    String(PropertiesService.getScriptProperties().getProperty('WEB_APP_URL') || '').trim() ||
+    getScriptProp_('WEB_APP_URL') ||
     ScriptApp.getService().getUrl();
   if (!targetUrl) {
     throw new Error('لم يتم العثور على رابط Web App — ضعه في WEB_APP_URL ثم أعد التشغيل');
   }
   try {
-    PropertiesService.getScriptProperties().setProperties({
+    var propsToSave = {
       TELEGRAM_BOT_TOKEN: token,
       WEB_APP_URL: targetUrl
-    });
+    };
+    var cfgChats = getTelegramChatIdsConfig_();
+    if (cfgChats.length > 0) propsToSave.TELEGRAM_CHAT_IDS = cfgChats.join(',');
+    var gCfg = getGreenApiConfig_();
+    if (gCfg.idInstance) propsToSave.GREEN_API_ID_INSTANCE = gCfg.idInstance;
+    if (gCfg.tokenInstance) propsToSave.GREEN_API_TOKEN_INSTANCE = gCfg.tokenInstance;
+    if (gCfg.apiUrl) propsToSave.GREEN_API_URL = gCfg.apiUrl;
+    var uCfg = getUltraMsgConfig_();
+    if (uCfg.instanceId) propsToSave.ULTRAMSG_INSTANCE_ID = uCfg.instanceId;
+    if (uCfg.token) propsToSave.ULTRAMSG_TOKEN = uCfg.token;
+    var grpLink = getFamilyGroupLink_();
+    if (grpLink) propsToSave.FAMILY_WHATSAPP_GROUP_LINK = grpLink;
+    if (Array.isArray(CALLMEBOT_TARGETS)) {
+      for (var cbi = 0; cbi < CALLMEBOT_TARGETS.length; cbi++) {
+        var cbt = CALLMEBOT_TARGETS[cbi];
+        if (cbt && cbt.phone && cbt.apikey) {
+          propsToSave['CALLMEBOT_APIKEY_' + String(cbt.phone).replace(/\\D/g, '')] = String(cbt.apikey).trim();
+        }
+      }
+    }
+    PropertiesService.getScriptProperties().setProperties(propsToSave);
   } catch (e) {}
-  // مسح أي Webhook قديم أو خطأ 302 عالق ثم إعادة الربط النظيف فوراً
+  // مسح أي Webhook قديم أو خطأ 302 عالق ثم إعادة الربط النظيف فوراً (مع دعم القنوات والمجموعات!)
   try {
     UrlFetchApp.fetch(
       'https://api.telegram.org/bot' + token + '/deleteWebhook?drop_pending_updates=true',
       { muteHttpExceptions: true }
     );
   } catch (eDel) {}
-  // drop_pending_updates=true يمسح فوراً أي رسائل متراكمة أو معلّقة في تليجرام
   var res = UrlFetchApp.fetch(
     'https://api.telegram.org/bot' +
       token +
       '/setWebhook?url=' +
       encodeURIComponent(targetUrl) +
       '&drop_pending_updates=true&allowed_updates=' +
-      encodeURIComponent('["message","callback_query"]'),
+      encodeURIComponent('["message","callback_query","channel_post","my_chat_member"]'),
     { muteHttpExceptions: true }
   );
   tgApi_('setMyCommands', {
@@ -205,19 +309,25 @@ function saveBotSubsCache_(chatIds) {
 }
 
 function getAllTelegramChatIds_(forceRefresh) {
+  var idMap = {};
+  var cfgIds = getTelegramChatIdsConfig_();
+  for (var i = 0; i < cfgIds.length; i++) {
+    idMap[cfgIds[i]] = true;
+  }
   if (!forceRefresh) {
     try {
       var cached = CacheService.getScriptCache().get(BOT_SUBS_CACHE_KEY);
       if (cached) {
         var parsedIds = JSON.parse(cached);
-        if (Array.isArray(parsedIds) && parsedIds.length > 0) return parsedIds;
+        if (Array.isArray(parsedIds) && parsedIds.length > 0) {
+          for (var c = 0; c < parsedIds.length; c++) {
+            var cc = String(parsedIds[c] || '').trim();
+            if (cc) idMap[cc] = true;
+          }
+          return Object.keys(idMap);
+        }
       }
     } catch (e0) {}
-  }
-  var idMap = {};
-  for (var i = 0; i < TELEGRAM_CHAT_IDS.length; i++) {
-    var fixed = String(TELEGRAM_CHAT_IDS[i] || '').trim();
-    if (fixed) idMap[fixed] = true;
   }
   try {
     var ss = SpreadsheetApp.getActiveSpreadsheet();
@@ -578,6 +688,45 @@ function handleTelegramUpdate_(update) {
     return { ok: true, deduped: true };
   }
 
+  // 0.5) تسجيل تلقائي لأي قناة تليجرام أو مجموعة بمجرد إضافة البوت كأدمن أو نشر رسالة فيها
+  if (update.my_chat_member && update.my_chat_member.chat) {
+    var mcm = update.my_chat_member;
+    var mcmChat = mcm.chat;
+    var mcmStatus = mcm.new_chat_member ? String(mcm.new_chat_member.status || '') : '';
+    var mcmTitle = String(mcmChat.title || mcmChat.first_name || mcmChat.username || 'قناة/مجموعة');
+    var mcmUser = mcmChat.username ? '@' + mcmChat.username : '';
+    if (mcmStatus === 'administrator' || mcmStatus === 'member' || mcmStatus === 'creator') {
+      upsertTelegramSubscriber_(mcmChat.id, mcmTitle, mcmUser, 'مفعّل', false);
+      recordBotTrace_({ kind: 'channel', input: String(mcmChat.id), matched: 'my_chat_member_active', ok: true, err: '' });
+      if (mcmChat.type === 'channel' || mcmChat.type === 'supergroup' || mcmChat.type === 'group') {
+        try {
+          tgApi_('sendMessage', {
+            chat_id: mcmChat.id,
+            text: '✅ تم ربط هذه القناة/المجموعة بإشعارات أسرة القديس أغسطينوس بنجاح!\\nستصل هنا تلقائياً بيانات كل مخدوم جديد يُضاف من الموقع.'
+          });
+        } catch (eWelcomeCh) {}
+      }
+    } else if (mcmStatus === 'left' || mcmStatus === 'kicked') {
+      upsertTelegramSubscriber_(mcmChat.id, mcmTitle, mcmUser, 'موقوف', false);
+      recordBotTrace_({ kind: 'channel', input: String(mcmChat.id), matched: 'my_chat_member_removed', ok: true, err: '' });
+    }
+    return { ok: true };
+  }
+
+  if (update.channel_post && update.channel_post.chat) {
+    var cpChat = update.channel_post.chat;
+    var cpTitle = String(cpChat.title || cpChat.username || 'قناة تليجرام');
+    var cpUser = cpChat.username ? '@' + cpChat.username : '';
+    var cpText = String(update.channel_post.text || '').trim().toLowerCase();
+    if (cpText === '/stop') {
+      upsertTelegramSubscriber_(cpChat.id, cpTitle, cpUser, 'موقوف', false);
+    } else {
+      upsertTelegramSubscriber_(cpChat.id, cpTitle, cpUser, 'مفعّل', true);
+    }
+    recordBotTrace_({ kind: 'channel', input: String(cpChat.id), matched: 'channel_post', ok: true, err: '' });
+    return { ok: true };
+  }
+
   // 1) الأزرار المدمجة (Inline Callback — تدعم كل الأزرار الحالية والقديمة cmd:* و page:*)
   if (update.callback_query) {
     var cb = update.callback_query;
@@ -801,12 +950,12 @@ function handleTelegramUpdate_(update) {
 }
 
 function sendAutoTelegram_(message) {
-  if (!getTelegramToken_()) return { sent: 0, errors: ['missing_token'] };
+  if (!getTelegramToken_()) return { sent: 0, attempted: 0, errors: ['missing_token'] };
   var chatIds = getAllTelegramChatIds_(false);
   if (chatIds.length === 0) {
     chatIds = getAllTelegramChatIds_(true);
   }
-  if (chatIds.length === 0) return { sent: 0, errors: ['no_subscribers'] };
+  if (chatIds.length === 0) return { sent: 0, attempted: 0, errors: ['no_subscribers'] };
   var sent = 0;
   var errors = [];
   for (var i = 0; i < chatIds.length; i++) {
@@ -824,11 +973,12 @@ function sendAutoTelegram_(message) {
       errors.push('tg:' + chatIds[i] + ':' + String(e));
     }
   }
-  return { sent: sent, errors: errors };
+  return { sent: sent, attempted: chatIds.length, errors: errors };
 }
 
 function resolveGreenApiBaseUrls_(idInstance) {
-  var custom = String(GREEN_API_URL || '').trim().replace(/\\/+$/, '');
+  var gCfg = getGreenApiConfig_();
+  var custom = String(gCfg.apiUrl || '').trim().replace(/\\/+$/, '');
   if (custom) return [custom];
   var cleanId = String(idInstance || '').replace(/\\D/g, '');
   var urls = [];
@@ -863,8 +1013,9 @@ function formatGreenApiChatId_(recipient) {
 }
 
 function sendSingleGreenApiMessage_(chatId, message) {
-  var idInst = String(GREEN_API_ID_INSTANCE || '').trim();
-  var tokenInst = String(GREEN_API_TOKEN_INSTANCE || '').trim();
+  var gCfg = getGreenApiConfig_();
+  var idInst = gCfg.idInstance;
+  var tokenInst = gCfg.tokenInstance;
   if (!idInst || !tokenInst || !chatId || !message) {
     return { ok: false, error: 'missing_config_or_chatId' };
   }
@@ -900,26 +1051,28 @@ function sendSingleGreenApiMessage_(chatId, message) {
 }
 
 function sendViaGreenApi_(message) {
-  var idInst = String(GREEN_API_ID_INSTANCE || '').trim();
-  var tokenInst = String(GREEN_API_TOKEN_INSTANCE || '').trim();
-  if (!idInst || !tokenInst) return { sent: 0, errors: [] };
+  var gCfg = getGreenApiConfig_();
+  if (!gCfg.idInstance || !gCfg.tokenInstance) {
+    return { sent: 0, configured: false, provider: 'none', errors: [] };
+  }
 
   var sentCount = 0;
   var errors = [];
+  var recipients = getWhatsAppRecipients_();
 
-  for (var i = 0; i < AUTO_WHATSAPP_RECIPIENTS.length; i++) {
-    var chatId = formatGreenApiChatId_(AUTO_WHATSAPP_RECIPIENTS[i]);
+  for (var i = 0; i < recipients.length; i++) {
+    var chatId = formatGreenApiChatId_(recipients[i]);
     if (!chatId) continue;
     var r = sendSingleGreenApiMessage_(chatId, message);
     if (r.ok) sentCount++;
     else errors.push('greenapi:' + chatId + ':' + r.error);
   }
-  return { sent: sentCount, errors: errors };
+  return { sent: sentCount, configured: true, provider: 'greenapi', errors: errors };
 }
 
 function buildNewMemberWelcomeMessage_(memberName) {
   var cleanName = String(memberName || '').trim() || 'صديقنا';
-  var groupLink = String(FAMILY_WHATSAPP_GROUP_LINK || '').trim();
+  var groupLink = getFamilyGroupLink_();
   var baseMsg =
     'أهلاً بيك يا ' +
     cleanName +
@@ -929,9 +1082,8 @@ function buildNewMemberWelcomeMessage_(memberName) {
 
 function sendWelcomeToNewMemberViaGreenApi_(memberName, memberPhone) {
   if (!SEND_WELCOME_TO_NEW_MEMBER) return { sent: false, skipped: 'disabled' };
-  var idInst = String(GREEN_API_ID_INSTANCE || '').trim();
-  var tokenInst = String(GREEN_API_TOKEN_INSTANCE || '').trim();
-  if (!idInst || !tokenInst) return { sent: false, skipped: 'missing_greenapi_config' };
+  var gCfg = getGreenApiConfig_();
+  if (!gCfg.idInstance || !gCfg.tokenInstance) return { sent: false, skipped: 'missing_greenapi_config' };
 
   var chatId = formatGreenApiChatId_(memberPhone);
   if (!chatId) return { sent: false, skipped: 'invalid_member_phone' };
@@ -958,58 +1110,74 @@ function testWhatsAppGreenApi() {
 function sendAutoWhatsApp_(message) {
   var sentCount = 0;
   var errors = [];
+  var gCfg = getGreenApiConfig_();
 
-  if (String(GREEN_API_ID_INSTANCE || '').trim() && String(GREEN_API_TOKEN_INSTANCE || '').trim()) {
+  if (gCfg.idInstance && gCfg.tokenInstance) {
     return sendViaGreenApi_(message);
   }
 
-  if (ULTRAMSG_INSTANCE_ID && ULTRAMSG_TOKEN) {
-    for (var i = 0; i < AUTO_WHATSAPP_RECIPIENTS.length; i++) {
+  var uCfg = getUltraMsgConfig_();
+  if (uCfg.instanceId && uCfg.token) {
+    var recipients = getWhatsAppRecipients_();
+    for (var i = 0; i < recipients.length; i++) {
       try {
-        var url = 'https://api.ultramsg.com/' + encodeURIComponent(ULTRAMSG_INSTANCE_ID) + '/messages/chat';
+        var url = 'https://api.ultramsg.com/' + encodeURIComponent(uCfg.instanceId) + '/messages/chat';
         var res = UrlFetchApp.fetch(url, {
           method: 'post',
           muteHttpExceptions: true,
           payload: {
-            token: ULTRAMSG_TOKEN,
-            to: '+' + AUTO_WHATSAPP_RECIPIENTS[i],
+            token: uCfg.token,
+            to: '+' + String(recipients[i]).replace(/\\D/g, ''),
             body: message
           }
         });
         if (res.getResponseCode() >= 200 && res.getResponseCode() < 300) sentCount++;
-        else errors.push('wa:' + AUTO_WHATSAPP_RECIPIENTS[i] + ':HTTP ' + res.getResponseCode());
+        else errors.push('wa:' + recipients[i] + ':HTTP ' + res.getResponseCode());
       } catch (err1) {
-        errors.push('wa:' + AUTO_WHATSAPP_RECIPIENTS[i] + ':' + String(err1));
+        errors.push('wa:' + recipients[i] + ':' + String(err1));
       }
     }
-    return { sent: sentCount, errors: errors };
+    return { sent: sentCount, configured: true, provider: 'ultramsg', errors: errors };
   }
 
-  for (var j = 0; j < CALLMEBOT_TARGETS.length; j++) {
-    var target = CALLMEBOT_TARGETS[j];
-    if (!target.apikey) continue;
-    try {
-      var cbUrl =
-        'https://api.callmebot.com/whatsapp.php?phone=' +
-        encodeURIComponent(target.phone) +
-        '&text=' +
-        encodeURIComponent(message) +
-        '&apikey=' +
-        encodeURIComponent(target.apikey);
-      var cbRes = UrlFetchApp.fetch(cbUrl, { muteHttpExceptions: true });
-      if (cbRes.getResponseCode() >= 200 && cbRes.getResponseCode() < 300) sentCount++;
-      else errors.push('wa:' + target.phone + ':HTTP ' + cbRes.getResponseCode());
-    } catch (err2) {
-      errors.push('wa:' + target.phone + ':' + String(err2));
+  var cbTargets = getCallMeBotTargets_();
+  if (cbTargets.length > 0) {
+    for (var j = 0; j < cbTargets.length; j++) {
+      var target = cbTargets[j];
+      try {
+        var cbUrl =
+          'https://api.callmebot.com/whatsapp.php?phone=' +
+          encodeURIComponent(target.phone) +
+          '&text=' +
+          encodeURIComponent(message) +
+          '&apikey=' +
+          encodeURIComponent(target.apikey);
+        var cbRes = UrlFetchApp.fetch(cbUrl, { muteHttpExceptions: true });
+        if (cbRes.getResponseCode() >= 200 && cbRes.getResponseCode() < 300) sentCount++;
+        else errors.push('wa:' + target.phone + ':HTTP ' + cbRes.getResponseCode());
+      } catch (err2) {
+        errors.push('wa:' + target.phone + ':' + String(err2));
+      }
     }
+    return { sent: sentCount, configured: true, provider: 'callmebot', errors: errors };
   }
-  return { sent: sentCount, errors: errors };
+
+  return { sent: 0, configured: false, provider: 'none', errors: [] };
 }
 
 function sendAutoNotifications_(message) {
   var text = String(message || '').trim();
   if (!text) {
-    return { ok: false, autoSent: false, sentCount: 0, telegramSent: 0, whatsappSent: 0 };
+    return {
+      ok: false,
+      autoSent: false,
+      sentCount: 0,
+      telegramSent: 0,
+      whatsappSent: 0,
+      whatsappConfigured: getWhatsAppProviderInfo_().configured,
+      whatsappProvider: getWhatsAppProviderInfo_().provider,
+      errors: ['empty_message']
+    };
   }
   var tg = sendAutoTelegram_(text);
   var wa = sendAutoWhatsApp_(text);
@@ -1026,7 +1194,10 @@ function sendAutoNotifications_(message) {
     provider: provider,
     autoSent: tg.sent > 0 || wa.sent > 0,
     telegramSent: tg.sent,
+    telegramAttempted: tg.attempted || 0,
     whatsappSent: wa.sent,
+    whatsappConfigured: Boolean(wa.configured),
+    whatsappProvider: wa.provider || 'none',
     sentCount: tg.sent + wa.sent,
     errors: tg.errors.concat(wa.errors)
   };
@@ -2047,9 +2218,163 @@ function doPost(e) {
     ).setMimeType(ContentService.MimeType.JSON);
   }
 
-  // 0) إرسال إشعار تلقائي إجباري عند إضافة مخدوم جديد (تليجرام + واتساب) + رسالة ترحيب تلقائية للمخدوم الجديد
+  function mergeMembersServer_(existingList, incomingList, deletedIds, replaceAll) {
+    var inc = Array.isArray(incomingList) ? incomingList : [];
+    if (replaceAll) return inc;
+    var ex = Array.isArray(existingList) ? existingList : [];
+    var delMap = {};
+    if (Array.isArray(deletedIds)) {
+      for (var di = 0; di < deletedIds.length; di++) {
+        if (deletedIds[di]) delMap[String(deletedIds[di])] = true;
+      }
+    }
+    var byId = {};
+    var idByNorm = {};
+    function reg(m, isInc) {
+      if (!m || !m.id || delMap[String(m.id)]) return;
+      var idStr = String(m.id);
+      var norm = normalizeArabicServer_(m.fullName || '');
+      if (byId[idStr]) {
+        if (isInc) {
+          var prevNorm = normalizeArabicServer_(byId[idStr].fullName || '');
+          if (prevNorm && idByNorm[prevNorm] === idStr) delete idByNorm[prevNorm];
+          byId[idStr] = m;
+          if (norm) idByNorm[norm] = idStr;
+        }
+        return;
+      }
+      if (norm && idByNorm[norm]) {
+        if (isInc) {
+          var oldId = idByNorm[norm];
+          var oldM = byId[oldId];
+          var merged = {};
+          var k1;
+          for (k1 in oldM) merged[k1] = oldM[k1];
+          for (k1 in m) merged[k1] = m[k1];
+          if ((!m.phone || m.phone === '—') && oldM.phone) merged.phone = oldM.phone;
+          if (!m.birthDate && oldM.birthDate) merged.birthDate = oldM.birthDate;
+          if (!m.stage && oldM.stage) merged.stage = oldM.stage;
+          delete byId[oldId];
+          byId[idStr] = merged;
+          idByNorm[norm] = idStr;
+        }
+        return;
+      }
+      byId[idStr] = m;
+      if (norm) idByNorm[norm] = idStr;
+    }
+    for (var ei = 0; ei < ex.length; ei++) reg(ex[ei], false);
+    for (var ii = 0; ii < inc.length; ii++) reg(inc[ii], true);
+    var out = [];
+    for (var idKey in byId) out.push(byId[idKey]);
+    out.sort(function (a, b) {
+      return String(a.fullName || '').localeCompare(String(b.fullName || ''), 'ar');
+    });
+    return out;
+  }
+
+  function mergeAttendanceServer_(existingAtt, incomingAtt, deletedKeys, deletedMemberIds) {
+    var ex = Array.isArray(existingAtt) ? existingAtt : [];
+    var inc = Array.isArray(incomingAtt) ? incomingAtt : [];
+    var delAttMap = {};
+    if (Array.isArray(deletedKeys)) {
+      for (var ak = 0; ak < deletedKeys.length; ak++) {
+        if (deletedKeys[ak]) delAttMap[String(deletedKeys[ak])] = true;
+      }
+    }
+    var delMemMap = {};
+    if (Array.isArray(deletedMemberIds)) {
+      for (var dm = 0; dm < deletedMemberIds.length; dm++) {
+        if (deletedMemberIds[dm]) delMemMap[String(deletedMemberIds[dm])] = true;
+      }
+    }
+    var byPair = {};
+    function regA(r) {
+      if (!r || !r.id || !r.memberId || !r.dateUTC) return;
+      var pair = String(r.memberId) + '::' + String(r.dateUTC);
+      if (delMemMap[String(r.memberId)] || delAttMap[String(r.id)] || delAttMap[pair]) return;
+      byPair[pair] = r;
+    }
+    for (var i1 = 0; i1 < ex.length; i1++) regA(ex[i1]);
+    for (var i2 = 0; i2 < inc.length; i2++) regA(inc[i2]);
+    var out = [];
+    for (var pk in byPair) out.push(byPair[pk]);
+    out.sort(function (a, b) {
+      return String(b.timestampUTC || '').localeCompare(String(a.timestampUTC || ''));
+    });
+    return out;
+  }
+
+  function persistSingleMemberAtomic_(memberObj) {
+    if (!memberObj || !memberObj.id || !memberObj.fullName) {
+      return { persisted: false, lastUpdated: '', membersCount: 0 };
+    }
+    var pLock = LockService.getScriptLock();
+    pLock.waitLock(15000);
+    try {
+      var ssP = SpreadsheetApp.getActiveSpreadsheet();
+      var rawP = readFastCache_() || readChunkedState_(ssP);
+      if (!rawP) return { persisted: false, lastUpdated: '', membersCount: 0 };
+      var dbP = JSON.parse(rawP);
+      var cleanM = {
+        id: String(memberObj.id),
+        fullName: String(memberObj.fullName || '').replace(/\\s+/g, ' ').trim(),
+        phone: String(memberObj.phone || '').trim(),
+        birthDate: String(memberObj.birthDate || '').trim(),
+        gender: memberObj.gender === 'female' ? 'female' : 'male',
+        stage: String(memberObj.stage || '').trim(),
+        isVisited: Boolean(memberObj.isVisited)
+      };
+      dbP.members = mergeMembersServer_(dbP.members || [], [cleanM], [], false);
+      var tsNow = String(Date.now());
+      dbP.lastUpdated = tsNow;
+      dbP.rev = Number(tsNow);
+      var outRaw = JSON.stringify(dbP);
+      saveFastCache_(outRaw, tsNow);
+      saveBotLiteCache_(dbP.members, Array.isArray(dbP.attendanceRecords) ? dbP.attendanceRecords.length : 0);
+      saveChunkedState_(ssP, dbP, outRaw, tsNow);
+
+      var spPinned = {};
+      (dbP.specialAssignments || []).forEach(function (a) {
+        if (!a || !a.isPinned) return;
+        (a.members || []).forEach(function (item) {
+          if (item && item.memberId && !spPinned[item.memberId]) spPinned[item.memberId] = a.servantName || '';
+        });
+      });
+      writeTable_(
+        ssP,
+        'قاعدة البيانات',
+        ['المعرف', 'الاسم الكامل', 'رقم التليفون', 'تاريخ الميلاد', 'القطاع', 'المرحلة', 'تم الافتقاد', 'تاريخ الافتقاد', 'بواسطة', 'الخادم المثبت'],
+        dbP.members.map(function (m) {
+          return [
+            m.id || '',
+            m.fullName || '',
+            m.phone || '',
+            m.birthDate || '',
+            m.gender === 'female' ? 'شابات' : 'شباب',
+            m.stage || '',
+            m.isVisited ? 'نعم' : 'لا',
+            m.visitedAtUTC || '',
+            m.visitedByServantName || '',
+            spPinned[m.id] || ''
+          ];
+        })
+      );
+      return { persisted: true, lastUpdated: tsNow, membersCount: dbP.members.length };
+    } catch (pErr) {
+      return { persisted: false, lastUpdated: '', membersCount: 0, error: String(pErr) };
+    } finally {
+      pLock.releaseLock();
+    }
+  }
+
+  // 0) حفظ المخدوم الجديد ذرياً في قاعدة البيانات + إرسال إشعار تلقائي (تليجرام + واتساب) + رسالة ترحيب
   if (quickParse && quickParse.action === 'notify_new_member') {
     try {
+      var persistRes = { persisted: false, lastUpdated: '', membersCount: 0 };
+      if (quickParse.member && typeof quickParse.member === 'object') {
+        persistRes = persistSingleMemberAtomic_(quickParse.member);
+      }
       var notifyRes = sendAutoNotifications_(quickParse.message || '');
       var welcomeRes = { sent: false, skipped: 'not_attempted' };
       try {
@@ -2060,6 +2385,9 @@ function doPost(e) {
       } catch (wErr) {
         welcomeRes = { sent: false, error: String(wErr) };
       }
+      notifyRes.persistedMember = Boolean(persistRes && persistRes.persisted);
+      notifyRes.lastUpdated = (persistRes && persistRes.lastUpdated) || '';
+      notifyRes.membersCount = (persistRes && persistRes.membersCount) || 0;
       notifyRes.welcomeSent = Boolean(welcomeRes && welcomeRes.sent);
       notifyRes.welcomeResult = welcomeRes;
       recordBotTrace_({
@@ -2068,6 +2396,7 @@ function doPost(e) {
         matched: 'notify_new_member',
         ok: !!(notifyRes && (notifyRes.telegramSent > 0 || notifyRes.whatsappSent > 0)),
         err: [
+          persistRes && persistRes.error ? 'persist:' + persistRes.error : '',
           notifyRes && notifyRes.errors && notifyRes.errors.length ? notifyRes.errors.join('; ') : '',
           welcomeRes && welcomeRes.error ? 'welcome:' + welcomeRes.error : ''
         ].filter(Boolean).join(' | ')
@@ -2089,13 +2418,14 @@ function doPost(e) {
     }
   }
 
-  // 0.5) رسائل وأزرار بوت التليجرام (@staugustinos_bot)
-  // الحل الجذري النهائي: HtmlService.createHtmlOutput('OK') يعيد HTTP 200 OK مباشرة بدون 302 Found الذي كان يجمّد طابور أزرار تليجرام!
+  // 0.5) رسائل وأزرار وقنوات بوت التليجرام (@staugustinos_bot)
   var isTelegramUpdate =
     quickParse &&
     (quickParse.update_id !== undefined ||
       (quickParse.message && typeof quickParse.message === 'object') ||
-      (quickParse.callback_query && typeof quickParse.callback_query === 'object'));
+      (quickParse.callback_query && typeof quickParse.callback_query === 'object') ||
+      (quickParse.channel_post && typeof quickParse.channel_post === 'object') ||
+      (quickParse.my_chat_member && typeof quickParse.my_chat_member === 'object'));
   if (isTelegramUpdate) {
     if (!quickParse.health_probe) {
       try {
@@ -2112,23 +2442,51 @@ function doPost(e) {
     serverLastUpdated = String(quickParse.lastUpdated);
   }
 
-  // 1. تحديث الكاش اللحظي + كاش البوت الخفيف (<20ms) قبل انتظار قفل الشيت
-  saveFastCache_(rawBody, serverLastUpdated);
-  if (quickParse && Array.isArray(quickParse.members)) {
-    saveBotLiteCache_(
-      quickParse.members,
-      Array.isArray(quickParse.attendanceRecords) ? quickParse.attendanceRecords.length : 0
-    );
-  }
-
   var lock = LockService.getScriptLock();
   lock.waitLock(20000);
   try {
     var data = JSON.parse(rawBody);
     var ss = SpreadsheetApp.getActiveSpreadsheet();
 
-    // 2. حفظ النسخة الكاملة المقسّمة + lastUpdated في _AppStateJSON أولاً
-    saveChunkedState_(ss, data, rawBody, serverLastUpdated);
+    // 1. دمج ذري آمن مع الحالة الحالية في الشيت لمنع فقدان أي مخدوم جديد أو تحضير متزامن بين الأجهزة
+    if (!data.replaceMembers) {
+      var existingRawState = readChunkedState_(ss) || readFastCache_();
+      if (existingRawState) {
+        try {
+          var existingState = JSON.parse(existingRawState);
+          data.members = mergeMembersServer_(
+            existingState.members || [],
+            data.members || [],
+            data.deletedMemberIds || [],
+            false
+          );
+          data.attendanceRecords = mergeAttendanceServer_(
+            existingState.attendanceRecords || [],
+            data.attendanceRecords || [],
+            data.deletedAttendanceKeys || [],
+            data.deletedMemberIds || []
+          );
+        } catch (mErr) {}
+      }
+    }
+    delete data.replaceMembers;
+    delete data.deletedMemberIds;
+    delete data.deletedAttendanceKeys;
+
+    serverLastUpdated = String(Math.max(Number(serverLastUpdated) || 0, Date.now()));
+    data.lastUpdated = serverLastUpdated;
+    data.rev = Number(serverLastUpdated);
+    var finalRawBody = JSON.stringify(data);
+
+    // 2. تحديث الكاش اللحظي + كاش البوت الخفيف + النسخة المقسّمة في _AppStateJSON بعد الدمج الآمن
+    saveFastCache_(finalRawBody, serverLastUpdated);
+    if (Array.isArray(data.members)) {
+      saveBotLiteCache_(
+        data.members,
+        Array.isArray(data.attendanceRecords) ? data.attendanceRecords.length : 0
+      );
+    }
+    saveChunkedState_(ss, data, finalRawBody, serverLastUpdated);
 
     var members = data.members || [];
     var attendance = data.attendanceRecords || [];
@@ -2403,6 +2761,12 @@ function doGet(e) {
         if (liveH.members[hi].gender === 'female') fCnt++;
         else mCnt++;
       }
+      var subIdsH = getAllTelegramChatIds_(false);
+      var channelsCnt = 0;
+      for (var si = 0; si < subIdsH.length; si++) {
+        if (String(subIdsH[si]).indexOf('-100') === 0) channelsCnt++;
+      }
+      var waInfoH = getWhatsAppProviderInfo_();
       return ContentService.createTextOutput(
         JSON.stringify({
           ok: true,
@@ -2416,7 +2780,13 @@ function doGet(e) {
           membersCount: liveH.members.length,
           maleCount: mCnt,
           femaleCount: fCnt,
-          subscribersCount: getAllTelegramChatIds_(false).length,
+          subscribersCount: subIdsH.length,
+          channelsCount: channelsCnt,
+          telegramConfiguredChatsCount: getTelegramChatIdsConfig_().length,
+          whatsappConfigured: waInfoH.configured,
+          whatsappProvider: waInfoH.provider,
+          welcomeEnabled: Boolean(SEND_WELCOME_TO_NEW_MEMBER),
+          familyGroupLinkSet: Boolean(getFamilyGroupLink_()),
           lastTrace: readBotTrace_()
         })
       ).setMimeType(ContentService.MimeType.JSON);

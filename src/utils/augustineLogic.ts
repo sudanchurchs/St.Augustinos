@@ -3333,6 +3333,118 @@ export function shouldApplyRemoteCloudSnapshot(params: {
   return true;
 }
 
+/**
+ * Conflict-free union merge for `members` across concurrent devices:
+ * - Preserves newly added members from BOTH `local` and `remote` so a servant checking in
+ *   attendance on a stale device can never wipe out a newly registered member.
+ * - Respects explicit deletion tombstones (`deletedMemberIds`).
+ * - When `replaceMembers` is true (intentional Excel/CSV replace import), local wins as-is.
+ * - Deduplicates by `id` first, then by normalized Arabic `fullName` (keeping local on conflict).
+ */
+export function mergeMembersForSync(params: {
+  localMembers: Member[];
+  remoteMembers: Member[];
+  deletedMemberIds?: string[];
+  replaceMembers?: boolean;
+}): Member[] {
+  const { localMembers, remoteMembers, deletedMemberIds = [], replaceMembers = false } = params;
+  if (replaceMembers) {
+    return sortMembersAlphabetically(localMembers);
+  }
+  const deletedSet = new Set(deletedMemberIds.filter(Boolean));
+  const byId = new Map<string, Member>();
+  const idByNormName = new Map<string, string>();
+
+  const registerMember = (m: Member, isLocal: boolean) => {
+    if (!m || !m.id || deletedSet.has(m.id)) return;
+    const normName = normalizeArabic(m.fullName || '');
+    if (byId.has(m.id)) {
+      if (isLocal) {
+        const prev = byId.get(m.id)!;
+        const prevNorm = normalizeArabic(prev.fullName || '');
+        if (prevNorm && idByNormName.get(prevNorm) === m.id) {
+          idByNormName.delete(prevNorm);
+        }
+        byId.set(m.id, m);
+        if (normName) idByNormName.set(normName, m.id);
+      }
+      return;
+    }
+    if (normName && idByNormName.has(normName)) {
+      const existingId = idByNormName.get(normName)!;
+      if (isLocal) {
+        const existing = byId.get(existingId);
+        // Keep the existing remote record only if local has no extra contact/birth info, else prefer local
+        const merged: Member = {
+          ...(existing ?? m),
+          ...m,
+          phone: m.phone && m.phone !== '—' ? m.phone : existing?.phone ?? m.phone,
+          birthDate: m.birthDate || existing?.birthDate || '',
+          stage: m.stage || existing?.stage || '',
+        };
+        byId.delete(existingId);
+        byId.set(m.id, merged);
+        idByNormName.set(normName, m.id);
+      }
+      return;
+    }
+    byId.set(m.id, m);
+    if (normName) idByNormName.set(normName, m.id);
+  };
+
+  for (const r of remoteMembers) {
+    registerMember(r, false);
+  }
+  for (const l of localMembers) {
+    registerMember(l, true);
+  }
+  return sortMembersAlphabetically(Array.from(byId.values()));
+}
+
+/**
+ * Conflict-free union merge for `attendanceRecords` across concurrent devices:
+ * - Preserves simultaneous check-ins made on different phones for different members/dates.
+ * - Respects explicit deletion/uncheck tombstones (`deletedAttendanceKeys` containing either
+ *   record `id` or `memberId::dateUTC`) and deleted members (`deletedMemberIds`).
+ */
+export function mergeAttendanceForSync(params: {
+  localRecords: AttendanceRecord[];
+  remoteRecords: AttendanceRecord[];
+  deletedAttendanceKeys?: string[];
+  deletedMemberIds?: string[];
+}): AttendanceRecord[] {
+  const {
+    localRecords,
+    remoteRecords,
+    deletedAttendanceKeys = [],
+    deletedMemberIds = [],
+  } = params;
+  const deletedAttSet = new Set(deletedAttendanceKeys.filter(Boolean));
+  const deletedMemSet = new Set(deletedMemberIds.filter(Boolean));
+  const byPairKey = new Map<string, AttendanceRecord>();
+
+  const isDeleted = (r: AttendanceRecord) =>
+    !r ||
+    !r.id ||
+    !r.memberId ||
+    !r.dateUTC ||
+    deletedMemSet.has(r.memberId) ||
+    deletedAttSet.has(r.id) ||
+    deletedAttSet.has(`${r.memberId}::${r.dateUTC}`);
+
+  for (const r of remoteRecords) {
+    if (isDeleted(r)) continue;
+    byPairKey.set(`${r.memberId}::${r.dateUTC}`, r);
+  }
+  for (const l of localRecords) {
+    if (isDeleted(l)) continue;
+    byPairKey.set(`${l.memberId}::${l.dateUTC}`, l);
+  }
+  return Array.from(byPairKey.values()).sort((a, b) =>
+    String(b.timestampUTC || '').localeCompare(String(a.timestampUTC || ''))
+  );
+}
+
 export interface OrderedAttendanceEntry {
   /** Global 1-based arrival order across ALL members (males & females) on that date */
   arrivalNumber: number;
@@ -3664,6 +3776,13 @@ export interface NewMemberWhatsAppNotification {
   source: NewMemberAddSource;
   message: string;
   targets: NewMemberWhatsAppTarget[];
+  /** Optional server-side auto-delivery diagnostics shown in fallback modal */
+  telegramDelivered?: boolean;
+  whatsappDelivered?: boolean;
+  whatsappConfigured?: boolean;
+  telegramError?: string;
+  whatsappError?: string;
+  welcomeSent?: boolean;
 }
 
 /**
@@ -3819,6 +3938,75 @@ export function evaluateAutoNotificationResponse(
   if (tgOk) return { delivered: true, channel: 'telegram' };
   if (waOk) return { delivered: true, channel: 'whatsapp' };
   return { delivered: false, channel: 'none' };
+}
+
+export interface NotificationChannelDiagnostics {
+  telegramDelivered: boolean;
+  whatsappDelivered: boolean;
+  telegramSent: number;
+  whatsappSent: number;
+  whatsappConfigured: boolean;
+  telegramError: string;
+  whatsappError: string;
+  welcomeSent: boolean;
+  persistedMember: boolean;
+  lastUpdated: string;
+}
+
+/**
+ * Detailed per-channel evaluator for `notify_new_member` responses so the UI
+ * never silently hides a failed/unconfigured WhatsApp or Telegram notification.
+ */
+export function evaluateNotificationChannels(
+  responseJson: unknown,
+  expectedWhatsAppTargets: number = NEW_MEMBER_WHATSAPP_RECIPIENTS.length
+): NotificationChannelDiagnostics {
+  if (!responseJson || typeof responseJson !== 'object') {
+    return {
+      telegramDelivered: false,
+      whatsappDelivered: false,
+      telegramSent: 0,
+      whatsappSent: 0,
+      whatsappConfigured: false,
+      telegramError: 'no_response',
+      whatsappError: 'no_response',
+      welcomeSent: false,
+      persistedMember: false,
+      lastUpdated: '',
+    };
+  }
+  const obj = responseJson as Record<string, unknown>;
+  const provider = String(obj.provider ?? '');
+  const telegramSent = Number(
+    obj.telegramSent ?? (provider === 'telegram' ? obj.sentCount ?? 0 : 0)
+  );
+  const whatsappSent = Number(
+    obj.whatsappSent ??
+      (provider !== 'telegram' && provider !== 'none' ? obj.sentCount ?? 0 : 0)
+  );
+  const errors = Array.isArray(obj.errors) ? obj.errors.map((e) => String(e)) : [];
+  const telegramErrors = errors.filter((e) => e.startsWith('tg:') || e === 'missing_token' || e === 'no_subscribers');
+  const whatsappErrors = errors.filter((e) => e.startsWith('wa:') || e.startsWith('greenapi:'));
+  const whatsappConfigured =
+    typeof obj.whatsappConfigured === 'boolean'
+      ? obj.whatsappConfigured
+      : whatsappSent > 0 || whatsappErrors.length > 0;
+
+  return {
+    telegramDelivered: obj.ok === true && Number.isFinite(telegramSent) && telegramSent >= 1,
+    whatsappDelivered:
+      obj.ok === true &&
+      Number.isFinite(whatsappSent) &&
+      whatsappSent >= expectedWhatsAppTargets,
+    telegramSent: Number.isFinite(telegramSent) ? telegramSent : 0,
+    whatsappSent: Number.isFinite(whatsappSent) ? whatsappSent : 0,
+    whatsappConfigured,
+    telegramError: telegramErrors.join(' | ') || (obj.ok === false ? String(obj.error || '') : ''),
+    whatsappError: whatsappErrors.join(' | '),
+    welcomeSent: Boolean(obj.welcomeSent),
+    persistedMember: Boolean(obj.persistedMember),
+    lastUpdated: obj.lastUpdated != null ? String(obj.lastUpdated).trim() : '',
+  };
 }
 
 /**

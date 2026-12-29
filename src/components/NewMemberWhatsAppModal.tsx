@@ -33,6 +33,11 @@ export const NewMemberWhatsAppModal: React.FC = React.memo(() => {
     source,
     message,
     targets,
+    telegramDelivered,
+    whatsappDelivered,
+    whatsappConfigured,
+    telegramError,
+    whatsappError,
   } = pendingWhatsAppNotification;
 
   const sentCount = targets.filter((t) => sentPhones[t.phone]).length;
@@ -75,7 +80,9 @@ export const NewMemberWhatsAppModal: React.FC = React.memo(() => {
                 إرسال بيانات المخدوم الجديد عبر واتساب
               </h3>
               <p className="text-[11px] text-emerald-100/90 mt-0.5">
-                تم الحفظ بنجاح · اضغط لإرسال الرسالة الجاهزة عبر واتساب فوراً
+                {telegramDelivered
+                  ? 'تم الحفظ وإرسال تليجرام تلقائياً · أرسل واتساب بضغطة واحدة الآن'
+                  : 'تم الحفظ بنجاح · اضغط لإرسال الرسالة الجاهزة عبر واتساب فوراً'}
               </p>
             </div>
           </div>
@@ -91,6 +98,33 @@ export const NewMemberWhatsAppModal: React.FC = React.memo(() => {
 
         {/* Body */}
         <div className="p-5 space-y-4 overflow-y-auto">
+          {/* Live Per-Channel Delivery Status */}
+          {(telegramDelivered || telegramError || whatsappError || whatsappConfigured === false) && (
+            <div
+              data-testid="notification-channel-status"
+              className="rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 p-3 space-y-1.5 text-[11px] font-semibold"
+            >
+              {telegramDelivered ? (
+                <p className="text-emerald-700 dark:text-emerald-400">
+                  ✅ تم إرسال إشعار المخدوم تلقائياً إلى التليجرام (<span dir="ltr" className="font-mono">{TELEGRAM_BOT_USERNAME}</span>) بنجاح.
+                </p>
+              ) : (
+                <p className="text-amber-800 dark:text-amber-300">
+                  ⚠️ لم يصل الإشعار التلقائي إلى التليجرام{telegramError ? ` (${telegramError})` : ''} — تأكد من إضافة البوت للقناة وتفعيل /start.
+                </p>
+              )}
+              {!whatsappDelivered && whatsappConfigured === false ? (
+                <p className="text-amber-800 dark:text-amber-300">
+                  ⚠️ الإرسال التلقائي للواتساب غير مُعدّ بعد في Apps Script (محتاج بيانات GREEN-API أو CallMeBot أو UltraMsg) — اضغط الزر بالأسفل لإرساله يدوياً الآن.
+                </p>
+              ) : !whatsappDelivered && whatsappError ? (
+                <p className="text-red-700 dark:text-red-300">
+                  ⚠️ تعذر الإرسال التلقائي للواتساب ({whatsappError}) — اضغط الزر بالأسفل لإرساله فوراً.
+                </p>
+              ) : null}
+            </div>
+          )}
+
           {/* Member Summary Card */}
           <div className="bg-[#FCF9F2] dark:bg-slate-950 border border-amber-200/80 dark:border-slate-800 rounded-xl p-3.5 space-y-2 text-xs">
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
@@ -240,7 +274,9 @@ export const NewMemberWhatsAppModal: React.FC = React.memo(() => {
                     )
                   </span>
                   <span className="block text-[11px] text-slate-600 dark:text-slate-400">
-                    فعّل التوكن في Apps Script ليصل الإشعار تلقائياً بدون هذه النافذة
+                    {telegramDelivered
+                      ? 'تم الإرسال للبوت والقنوات المربوطة بنجاح — أضف البوت كأدمن في القناة لتصلها الإشعارات'
+                      : 'فعّل التوكن وأضف البوت كأدمن في القناة ليصل الإشعار تلقائياً'}
                   </span>
                 </span>
               </span>

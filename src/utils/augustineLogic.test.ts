@@ -27,6 +27,9 @@ import {
   doesMemberMatchSector,
   doesSpecialAssignmentBelongToUser,
   evaluateAutoNotificationResponse,
+  evaluateNotificationChannels,
+  mergeAttendanceForSync,
+  mergeMembersForSync,
   NEW_MEMBER_WHATSAPP_RECIPIENTS,
   TELEGRAM_BOT_URL,
   extractCloudPayload,
@@ -2255,6 +2258,137 @@ test('prioritizeUserSpecialAssignments places logged-in admin assignments strict
   );
 });
 
+test('mergeMembersForSync preserves concurrent new members, dedupes normalized Arabic names, respects tombstones, and honors replaceMembers', () => {
+  const mA: Member = { id: 'm1', fullName: 'أحمد إبراهيم علي', phone: '+201011111111', birthDate: '2000-01-01', gender: 'male', isVisited: false };
+  const mNewRemote: Member = { id: 'm-new', fullName: 'انسطاسيا ايليا ابراهيم', phone: '+249911111111', birthDate: '2002-05-05', gender: 'female', isVisited: false };
+  const mDeleted: Member = { id: 'm-del', fullName: 'شخص محذوف', phone: '01200000000', birthDate: '', gender: 'male', isVisited: false };
 
+  // Remote has newly registered member; stale local device only has m1 + edited phone -> BOTH must survive!
+  const merged = mergeMembersForSync({
+    localMembers: [{ ...mA, phone: '+201022222222' }, mDeleted],
+    remoteMembers: [mA, mNewRemote, mDeleted],
+    deletedMemberIds: ['m-del'],
+    replaceMembers: false,
+  });
+  assert.deepEqual(merged.map((m) => m.id).sort(), ['m-new', 'm1']);
+  assert.equal(merged.find((m) => m.id === 'm1')?.phone, '+201022222222');
 
+  // Normalized Arabic name dedupe keeps richest phone/birthDate/stage when local lacks them
+  const dupMerged = mergeMembersForSync({
+    localMembers: [{ id: 'm-local-dup', fullName: 'احمد ابراهيم علي', phone: '—', birthDate: '', gender: 'male', isVisited: false }],
+    remoteMembers: [{ ...mA, stage: 'خريج' }],
+  });
+  assert.equal(dupMerged.length, 1);
+  assert.equal(dupMerged[0].id, 'm-local-dup');
+  assert.equal(dupMerged[0].phone, '+201011111111');
+  assert.equal(dupMerged[0].birthDate, '2000-01-01');
+  assert.equal(dupMerged[0].stage, 'خريج');
 
+  // Intentional replaceMembers replaces remote completely
+  const replaced = mergeMembersForSync({
+    localMembers: [mA],
+    remoteMembers: [mA, mNewRemote],
+    replaceMembers: true,
+  });
+  assert.deepEqual(replaced.map((m) => m.id), ['m1']);
+});
+
+test('mergeAttendanceForSync preserves concurrent check-ins across devices while respecting attendance and member tombstones', () => {
+  const rRemote: AttendanceRecord = {
+    id: 'att-r1',
+    memberId: 'm1',
+    dateUTC: '2026-12-29',
+    timestampUTC: '2026-12-29T18:25:59.000Z',
+    recordedById: 'srv1',
+    recordedByName: 'جيد نشأت',
+  };
+  const rLocal: AttendanceRecord = {
+    id: 'att-l1',
+    memberId: 'm2',
+    dateUTC: '2026-12-29',
+    timestampUTC: '2026-12-29T18:26:53.000Z',
+    recordedById: 'srv2',
+    recordedByName: 'لافين رضا',
+  };
+  const rUnchecked: AttendanceRecord = {
+    id: 'att-del',
+    memberId: 'm3',
+    dateUTC: '2026-12-29',
+    timestampUTC: '2026-12-29T18:20:00.000Z',
+    recordedById: 'srv1',
+    recordedByName: 'جيد نشأت',
+  };
+  const rOfDeletedMember: AttendanceRecord = {
+    id: 'att-m4',
+    memberId: 'm-deleted',
+    dateUTC: '2026-12-29',
+    timestampUTC: '2026-12-29T18:10:00.000Z',
+    recordedById: 'srv1',
+    recordedByName: 'جيد نشأت',
+  };
+
+  const merged = mergeAttendanceForSync({
+    localRecords: [rLocal],
+    remoteRecords: [rRemote, rUnchecked, rOfDeletedMember],
+    deletedAttendanceKeys: ['m3::2026-12-29'],
+    deletedMemberIds: ['m-deleted'],
+  });
+  assert.deepEqual(merged.map((r) => r.id), ['att-l1', 'att-r1']);
+});
+
+test('evaluateNotificationChannels separates Telegram and WhatsApp delivery cleanly and reads persistedMember + lastUpdated', () => {
+  // Telegram succeeded, WhatsApp NOT configured -> MUST report telegramDelivered=true, whatsappDelivered=false, whatsappConfigured=false
+  const tgOnly = evaluateNotificationChannels({
+    ok: true,
+    provider: 'telegram',
+    telegramSent: 2,
+    whatsappSent: 0,
+    whatsappConfigured: false,
+    persistedMember: true,
+    lastUpdated: '1798569000000',
+    errors: [],
+  });
+  assert.equal(tgOnly.telegramDelivered, true);
+  assert.equal(tgOnly.whatsappDelivered, false);
+  assert.equal(tgOnly.whatsappConfigured, false);
+  assert.equal(tgOnly.telegramSent, 2);
+  assert.equal(tgOnly.persistedMember, true);
+  assert.equal(tgOnly.lastUpdated, '1798569000000');
+
+  // Both channels succeeded
+  const bothOk = evaluateNotificationChannels({
+    ok: true,
+    provider: 'telegram+whatsapp',
+    telegramSent: 3,
+    whatsappSent: 1,
+    whatsappConfigured: true,
+    welcomeSent: true,
+    persistedMember: true,
+    lastUpdated: '1798569000001',
+    errors: [],
+  }, 1);
+  assert.equal(bothOk.telegramDelivered, true);
+  assert.equal(bothOk.whatsappDelivered, true);
+  assert.equal(bothOk.whatsappConfigured, true);
+  assert.equal(bothOk.welcomeSent, true);
+
+  // WhatsApp configured but provider returned HTTP error
+  const waFailed = evaluateNotificationChannels({
+    ok: true,
+    provider: 'telegram',
+    telegramSent: 1,
+    whatsappSent: 0,
+    whatsappConfigured: true,
+    errors: ['greenapi:249911382966@c.us:HTTP 401 unauthorized'],
+  }, 1);
+  assert.equal(waFailed.telegramDelivered, true);
+  assert.equal(waFailed.whatsappDelivered, false);
+  assert.equal(waFailed.whatsappConfigured, true);
+  assert.match(waFailed.whatsappError, /401/);
+
+  // Null/network failure
+  const missing = evaluateNotificationChannels(null);
+  assert.equal(missing.telegramDelivered, false);
+  assert.equal(missing.whatsappDelivered, false);
+  assert.equal(missing.telegramError, 'no_response');
+});
